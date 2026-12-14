@@ -19,11 +19,13 @@ PLATFORM_CERT="$ROOT_DIR/cardesk/platform-key/platform.x509.pem"
 
 BASE_APK="$PROJ_DIR/oem-base/XCSystemUIPlugin-820a.apk"
 OUT_APK="$PROJ_DIR/dist/XCSystemUIPlugin-820A-thirdparty-dock.apk"
+TARGET_VERSION_CODE="20261214"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --base) BASE_APK="$2"; shift 2 ;;
     --out)  OUT_APK="$2"; shift 2 ;;
+    --version-code) TARGET_VERSION_CODE="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -404,7 +406,47 @@ open(nbv_path, "w", encoding="utf-8").write(nbv)
 print("  [patch] NavigationBarView.smali OK")
 PYEOF
 
-echo "==> [4/5] Rebuilding APK and injecting classes2.dex..."
+echo "==> [4/5] Patching manifest versionCode=$TARGET_VERSION_CODE, rebuilding APK and injecting classes2.dex..."
+python3 - "$WORK/dec/AndroidManifest.xml" "$TARGET_VERSION_CODE" <<'PYEOF'
+import struct, sys
+
+manifest_path = sys.argv[1]
+new_vc = int(sys.argv[2])
+data = bytearray(open(manifest_path, "rb").read())
+
+# Android binary XML (AXML) parser: locate resource-id 0x0101021b (android:versionCode)
+# in RES_XML_RESOURCE_MAP_TYPE (0x0180), then patch its int32 attribute value in <manifest>.
+pos = 8
+res_ids = []
+patched = 0
+while pos + 8 <= len(data):
+    ctype, hsize, csize = struct.unpack_from("<HHI", data, pos)
+    if csize <= 0 or pos + csize > len(data):
+        break
+    if ctype == 0x0180:  # RES_XML_RESOURCE_MAP_TYPE
+        cnt = (csize - hsize) // 4
+        res_ids = list(struct.unpack_from(f"<{cnt}I", data, pos + hsize))
+    elif ctype == 0x0102:  # RES_XML_START_ELEMENT_TYPE
+        attr_start, attr_size, attr_count = struct.unpack_from("<HHH", data, pos + hsize + 8)
+        attr_base = pos + hsize + attr_start
+        for i in range(attr_count):
+            off = attr_base + i * attr_size
+            name_idx = struct.unpack_from("<I", data, off + 4)[0]
+            val_type = data[off + 15]
+            if name_idx < len(res_ids) and res_ids[name_idx] == 0x0101021B and val_type in (0x10, 0x11):
+                old_vc = struct.unpack_from("<i", data, off + 16)[0]
+                struct.pack_into("<i", data, off + 16, new_vc)
+                patched += 1
+                print(f"  [manifest] android:versionCode {old_vc} -> {new_vc}")
+                break
+        if patched:
+            break
+    pos += csize
+
+assert patched == 1, f"Failed to patch android:versionCode in binary AndroidManifest.xml (patched={patched})"
+open(manifest_path, "wb").write(data)
+PYEOF
+
 apktool b "$WORK/dec" -o "$WORK/unsigned.apk" >/dev/null
 python3 - "$WORK/unsigned.apk" "$WORK/dex/classes.dex" <<'PYEOF'
 import sys, zipfile
@@ -423,5 +465,8 @@ mkdir -p "$(dirname "$OUT_APK")"
   --out "$OUT_APK" \
   "$WORK/aligned.apk"
 "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK" | grep -E "Signer #1 certificate (DN|SHA-1)"
+BADGING="$("$BUILD_TOOLS/aapt2" dump badging "$OUT_APK" | awk 'NR==1{print}')"
+echo "  [badging] $BADGING"
+echo "$BADGING" | grep -q "versionCode='$TARGET_VERSION_CODE'" || { echo "ERROR: versionCode verification failed!" >&2; exit 1; }
 ls -lh "$OUT_APK"
 echo "DONE: $OUT_APK"
