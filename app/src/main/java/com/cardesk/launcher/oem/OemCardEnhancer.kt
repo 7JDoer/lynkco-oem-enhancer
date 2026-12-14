@@ -172,6 +172,8 @@ object OemCardEnhancer {
 
     fun isDockGlassOverlayEnabled(): Boolean = dockRroEnabled
 
+    private const val PREFS_OEM_DOCK = "cardesk_oem_dock"
+    private const val KEY_DOCK_RRO_PENDING_SYSUI_PID = "rro_pending_sysui_pid"
     private const val VEHICLE_PAGE_SCREEN_ID = 9000L
     private const val SCENE_PAGE_SCREEN_ID = 9001L
     private const val SPLIT_HOME_SCREEN_ID = 9002L
@@ -1536,7 +1538,8 @@ object OemCardEnhancer {
             }
             appDockBackdrop.bindHost(appCtx)
             dockHomeButton.onAlreadyHome = { snapWorkspaceToFirstPage() }
-            dockHomeButton.bindHost(appCtx)
+            // 不在此处无条件 bindHost(dockHomeButton)：必须等 ensureOemDockGlassOverlay 严格确认
+            // RRO v9 已处于 STATE_ENABLED 且 SystemUI 已加载透明 ic_panel_app 后才挂载，彻底杜绝抽屉图标重叠。
             scheduleWallpaperCarouselIfEnabled(appCtx)
             activeScenePageRef?.get()?.reloadStyleAndLayout(force = true)
             activeVehicleCardRef?.get()?.refreshNow()
@@ -1830,12 +1833,25 @@ object OemCardEnhancer {
                 val sm = Class.forName("android.os.ServiceManager")
                 val binder = sm.getMethod("getService", String::class.java).invoke(null, "overlay") ?: run {
                     Logx.w(LogTags.HOME, "OverlayManager 服务不可用")
+                    dockRroInstalled = false
+                    dockRroEnabled = false
+                    mainHandler.post { dockHomeButton.release() }
                     return@runCatching
                 }
                 val stub = Class.forName("android.content.om.IOverlayManager\$Stub")
                 val om = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching
-                // RRO 始终保持启用：XCSystemUIPlugin 只在 SystemUI 启动时读一次 navibar_bg，
-                // 运行时来回切换不生效且每次触发 OverlayManager 重算（实测主线程慢派发 170ms+）。
+                val getInfoMethod = om.javaClass.getMethod("getOverlayInfo", String::class.java, Int::class.javaPrimitiveType)
+                fun readOverlayEnabled(): Boolean = runCatching {
+                    val infoObj = getInfoMethod.invoke(om, pkg, 0) ?: return@runCatching false
+                    val enabled = runCatching {
+                        infoObj.javaClass.getMethod("isEnabled").invoke(infoObj) as? Boolean
+                    }.getOrNull()
+                    enabled ?: infoObj.toString().contains("STATE_ENABLED")
+                }.getOrDefault(false)
+
+                val wasEnabledBefore = installedVer >= targetVer && readOverlayEnabled()
+                // RRO 始终保持启用：XCSystemUIPlugin 只在 SystemUI 启动时读一次 navibar_bg / ic_panel_app，
+                // 运行时来回切换不生效且每次触发 OverlayManager 重算。
                 val wantActive = true
                 val ok = om.javaClass.getMethod(
                     "setEnabled",
@@ -1843,24 +1859,75 @@ object OemCardEnhancer {
                     Boolean::class.javaPrimitiveType,
                     Int::class.javaPrimitiveType,
                 ).invoke(om, pkg, wantActive, 0) as? Boolean
-                val info = runCatching {
-                    om.javaClass.getMethod("getOverlayInfo", String::class.java, Int::class.javaPrimitiveType)
-                        .invoke(om, pkg, 0)?.toString()
-                }.getOrNull()
-                val available = info != null || ok == true
-                dockRroInstalled = available
+                val finalVer = runCatching {
+                    @Suppress("DEPRECATION")
+                    appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
+                }.getOrDefault(0)
+                val isNowEnabled = readOverlayEnabled()
+                val available = finalVer >= targetVer && isNowEnabled
+                dockRroInstalled = finalVer >= targetVer
                 dockRroEnabled = available
-                mainHandler.post { activeWallpaperRef?.get()?.refresh() }
-                if (available) mainHandler.post { appDockBackdrop.ensureBelowNavBar() }
-                Logx.i(LogTags.HOME, "Dock毛玻璃RRO启用结果", "ok" to ok, "available" to available, "wantActive" to wantActive, "overlayInfo" to (info ?: "null"))
+
+                // 校验 SystemUI 是否已在 RRO v9 启用之后启动（避免首次安装/升级当次运行在缓存的旧 ic_panel_app 上叠绘）
+                val curSysUiPid = readProcessPid("com.android.systemui")
+                val sp = appCtx.getSharedPreferences(PREFS_OEM_DOCK, Context.MODE_PRIVATE)
+                val pendingSysUiPid = sp.getInt(KEY_DOCK_RRO_PENDING_SYSUI_PID, -1)
+                val rroLoadedBySystemUi = when {
+                    !available -> false
+                    !wasEnabledBefore -> {
+                        // 本次刚完成 RRO 安装或首次启用：记录当前 SystemUI PID，等待车机重启/SystemUI 重载后再挂 Home 键
+                        if (curSysUiPid > 0) sp.edit().putInt(KEY_DOCK_RRO_PENDING_SYSUI_PID, curSysUiPid).apply()
+                        false
+                    }
+                    pendingSysUiPid > 0 && curSysUiPid == pendingSysUiPid -> {
+                        // 仍处于首次安装同一次 SystemUI 生命周期（尚未重启车机），暂不叠加避免抽屉图标重叠
+                        false
+                    }
+                    else -> {
+                        if (pendingSysUiPid > 0) sp.edit().remove(KEY_DOCK_RRO_PENDING_SYSUI_PID).apply()
+                        true
+                    }
+                }
+
+                mainHandler.post {
+                    activeWallpaperRef?.get()?.refresh()
+                    if (rroLoadedBySystemUi) {
+                        dockHomeButton.bindHost(appCtx)
+                    } else {
+                        dockHomeButton.release()
+                    }
+                }
+                if (available && OemTargetProfile.targetId != "820a") {
+                    mainHandler.post { appDockBackdrop.ensureBelowNavBar() }
+                }
+                Logx.i(
+                    LogTags.HOME,
+                    "Dock毛玻璃RRO启用结果",
+                    "ok" to ok,
+                    "finalVer" to finalVer,
+                    "isNowEnabled" to isNowEnabled,
+                    "wasEnabledBefore" to wasEnabledBefore,
+                    "rroLoadedBySystemUi" to rroLoadedBySystemUi,
+                    "curSysUiPid" to curSysUiPid,
+                )
             }.onFailure {
                 dockRroInstalled = false
                 dockRroEnabled = false
-                mainHandler.post { activeWallpaperRef?.get()?.refresh() }
-                Logx.w(LogTags.HOME, "Dock毛玻璃RRO安装或启用失败（实车若签名不一致需确认overlay状态）", it)
+                mainHandler.post {
+                    activeWallpaperRef?.get()?.refresh()
+                    dockHomeButton.release()
+                }
+                Logx.w(LogTags.HOME, "Dock毛玻璃RRO安装或启用失败（保持原厂底栏不叠加）", it)
             }
         }.start()
     }
+
+    private fun readProcessPid(processName: String): Int = runCatching {
+        val p = Runtime.getRuntime().exec(arrayOf("/system/bin/pidof", processName))
+        val out = p.inputStream.bufferedReader().readText().trim()
+        p.waitFor()
+        out.split(Regex("\\s+")).firstOrNull()?.toIntOrNull() ?: -1
+    }.getOrDefault(-1)
 
     private val appDockBackdrop = OemAppDockBackdrop()
     private val dockHomeButton = OemDockHomeButton()

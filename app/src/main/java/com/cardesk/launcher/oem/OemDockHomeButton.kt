@@ -62,11 +62,10 @@ internal class OemDockHomeButton {
         ensureAboveNavBar(force = true)
     }
 
-    /** 宿主回到前台 / 主题切换时刷新图标颜色并校验层级。 */
+    /** 宿主回到前台 / 主题切换时刷新图标颜色并校验层级（仅在已绑定且允许显示时生效）。 */
     fun refresh() {
         if (!isEnabledForTarget()) return
-        val ctx = hostCtx ?: return
-        if (!attached) attach(ctx)
+        if (!attached) return
         view?.invalidate()
         ensureAboveNavBar(force = false)
     }
@@ -373,8 +372,8 @@ internal class OemDockHomeButton {
             val baseColor = if (night) NIGHT_ICON_COLOR else DAY_ICON_COLOR
 
             val scale = (h / 96f).coerceIn(0.6f, 2f)
-            val iconSize = 38f * scale
-            strokePaint.strokeWidth = 3.2f * scale
+            val iconSize = 46f * scale
+            strokePaint.strokeWidth = 3.6f * scale
 
             // 实车 112px 底栏中原厂 DockIconView（360 / 座椅 / 空调）垂直中心在 y=1032px（顶起 64px = h/2 + 8px）；
             // 模拟器 96px 底栏垂直中心也在 y=1032px（h/2 = 48px），据此对齐整条底栏中轴线。

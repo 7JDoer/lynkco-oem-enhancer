@@ -187,6 +187,10 @@ public final class ThirdPartyDockHelper {
             if (divR != null) {
                 divR.setTranslationY(-8.0f);
             }
+            android.view.View dockApp1 = navBar.findViewById(0x7f07004d); // id/dock_app_1 (360)
+            if (dockApp1 != null) {
+                dockApp1.setTranslationY(6.0f);
+            }
         } catch (Throwable ignored) {
         }
     }

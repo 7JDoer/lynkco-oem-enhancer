@@ -241,8 +241,12 @@ internal class OemAppDockBackdrop {
         }.start()
     }
 
-    /** 让底栏重排：SystemUI 重启后 `CarNavigationBar` 会重新加入窗口栈，落到本窗口之上。 */
+    /** 让底栏重排：仅在非 820A 目标使用；820A 上 `am crash` 会触发 SystemUI PluginManagerImpl 崩溃保护导致 XCSystemUIPlugin/360 图标消失，严禁调用。 */
     private fun restartSystemUi() {
+        if (OemTargetProfile.targetId == "820a") {
+            Log.i(TAG, "skip am crash SystemUI on 820a to protect XCSystemUIPlugin / 360 icon")
+            return
+        }
         Thread {
             runCatching {
                 Runtime.getRuntime().exec(arrayOf("/system/bin/am", "crash", "com.android.systemui")).waitFor()
