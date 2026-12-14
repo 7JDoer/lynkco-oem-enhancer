@@ -911,6 +911,9 @@ object OfficialMediaBridge {
             reason = if (registered) "" else "原车媒体注册未返回令牌"
             if (registered) {
                 invoke("updateMediaSourceTypeList", token, intArrayOf(ONLINE))
+                // E03 的 CtrlCollectDelegate 校验当前活跃播放 token 本身是否声明了可收藏类型 0，
+                // 而本桥已升级为直通 AIDL IMusicClient（原生支持 txn15 onCollect），直接声明即可。
+                runCatching { invoke("declareSupportCollectTypes", token, intArrayOf(0)) }
                 // 注册成功就**主动 claim 一次**（对齐「启用即 claim」）。
                 //
                 // 没有这一步，「没打开播放器」时原车认为当前音源还是爱趣听 →
