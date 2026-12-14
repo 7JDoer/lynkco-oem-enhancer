@@ -51,7 +51,6 @@ import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.update.AppUpdate
 import com.cardesk.launcher.ui.anim.Motion
 import com.cardesk.launcher.ui.anim.MotionSpec
-import com.cardesk.launcher.ui.widget.CardStylePreviewView
 import com.cardesk.launcher.ui.widget.QrCodeView
 import com.cardesk.launcher.ui.widget.SpectrumView
 import com.cardesk.launcher.ui.widget.WallpaperThumbView
@@ -191,9 +190,6 @@ class SettingsOverlay(
     var onShowTasks: (() -> Unit)? = null
     var onEditTask: ((com.cardesk.launcher.core.ScheduledTask?) -> Unit)? = null
 
-    /** 桌面卡片布局（顺序/尺寸/显隐）变了：让场景页立刻重排。 */
-    var onCardLayoutChanged: (() -> Unit)? = null
-
     /**
      * 导航栏槽位配置变了：让宿主把槽位重新读回来并刷到槽位条上。
      *
@@ -242,10 +238,6 @@ class SettingsOverlay(
      * （也可以直接长按 Dock 上的槽位进同一个面板）。
      */
     var onShowDockQuickApps: (() -> Unit)? = null
-
-    /** 「桌面快捷应用」卡片配置面板（4 槽位自由更换与排序）。 */
-    var onShowSceneQuickApps: (() -> Unit)? = null
-    var onShowSceneQuickControls: (() -> Unit)? = null
 
     /** 进入 Dock 栏按钮与控件拖动排序模式。 */
     var onReorderDock: (() -> Unit)? = null
@@ -320,26 +312,11 @@ class SettingsOverlay(
     /** 在线壁纸下载并应用完成回调：(kind, night)。 */
     var onOnlineWallpaperApplied: ((com.cardesk.launcher.core.wallpaperstore.WallpaperKind, Boolean) -> Unit)? = null
 
-    /**
-     * 卡片风格改了：透明度 / 颜色 / 圆角。
-     *
-     * 设置页只管落盘 + 刷新预览，**全局生效**交给桌面（桌面要重算 token 并刷新画面）。
-     */
-    var onCardStyleChange: (() -> Unit)? = null
-
     /** Dock 透明度变更：刷新桌面 Dock 与全局 Dock。 */
     var onDockStyleChange: (() -> Unit)? = null
 
     /** 空调弹窗 / 应用抽屉 / 悬浮窗与最近任务 / 设置与通用弹窗透明度变更。 */
     var onOverlayOpacityChange: (() -> Unit)? = null
-
-    /**
-     * 打开卡片颜色选择器。
-     *
-     * 复用现成的 [com.cardesk.launcher.ui.dialogs.ColorPickerDialog]，
-     * 选中后桌面会把结果写回 `prefs.cardColor`。
-     */
-    var onShowCardColor: (() -> Unit)? = null
 
     private data class NavItem(val key: String, val label: String)
     private data class NavGroup(val title: String, val items: List<NavItem>)
@@ -400,7 +377,6 @@ class SettingsOverlay(
             listOf(
                 NavItem("daynight", "日夜模式"),
                 NavItem("wallpaper", "壁纸"),
-                NavItem("cards", "桌面卡片"),
                 NavItem("lyric", "歌词"),
                 NavItem("dualpip", "双画中画"),
                 NavItem("dock", "Dock 与导航栏"),
@@ -873,7 +849,6 @@ class SettingsOverlay(
         val label = when (key) {
             "about" -> "关于"
             "autostart" -> "启动与开机"
-            "cardstyle" -> "桌面卡片"
             "desktoplyric", "clusterlyric" -> "歌词"
             "quickapps" -> "Dock 与导航栏"
             else -> mergedGroups.flatMap { it.items }.firstOrNull { it.key == key }?.label ?: ""
@@ -903,8 +878,6 @@ class SettingsOverlay(
             "autostart" -> pageBoot()
             "daynight" -> pageDayNight()
             "wallpaper" -> pageWallpaper()
-            "cardstyle" -> pageCards()
-            "cards" -> pageCards()
             "dualpip" -> pageDualPip()
             "lan" -> pageLan()
             "apkstore" -> pageApkStore()
@@ -3851,286 +3824,6 @@ class SettingsOverlay(
      *
      * 改动**即时生效**：设置页自己刷新预览，同时通知桌面重算 token 并刷新画面。
      */
-
-    // ------------------------------------------------------------- 桌面卡片（C2）
-
-    /**
-     * 桌面卡片布局（C2）：每张卡的宽度档位与显隐。
-     *
-     * 顺序拖拽仍在桌面上长按拖动；这里只调整宽度和显隐，改完立即落盘并重排。
-     */
-    /**
-     * 桌面卡片（把「卡片风格」并进来）。
-     *
-     * ## 为什么合并
-     *
-     * 「卡片风格」（透明度 / 颜色 / 圆角）和「桌面卡片」（摆哪些卡、宽度、显隐）
-     * 改的都是**同一批卡片的外观** —— 先定样式、再摆布局，本就是一件事的两步。
-     *
-     * 顺序：样式在前（上面），布局在后（下面）。
-     */
-    /**
-     * 「桌面卡片」页：**两栏固定版式**。
-     *
-     * 左栏（541 宽）= 预览 + 卡片透明度 + 卡片圆角 + 卡片颜色 + 「恢复跟随主题颜色」；
-     * 右栏（841 宽）= 每张卡一行的宽度档位 / 显示开关 + 卡片库 + 「恢复默认布局」。
-     *
-     * 以前是**一整条竖排**：预览 → 透明度 → 颜色 → 恢复 → 圆角 → 卡片宽度 …
-     * 想同时看「预览」和「某张卡的档位」得来回滚，而画板是并排的。
-     * 现在按画板分栏，两栏各自成列（[twoColumns]），互不影响。
-     */
-    private fun pageCards() {
-        twoColumns(CARD_STYLE_COL_W) { left, right ->
-            inColumn(left) { cardStyleBody() }
-            inColumn(right) { cardsBody() }
-        }
-    }
-
-    /**
-     * 右栏：桌面卡片的尺寸档位 / 显隐 + 卡片库 + 恢复默认。
-     *
-     * 画板顺序：`桌面卡片` → 车况 / 音乐卡（纯开关两行）→ 6 张底部卡（档位 + 显示）
-     * → `卡片库` → `恢复默认布局`。
-     *
-     * 车况卡与音乐卡封面各只有一个开关，没有宽度档位（车况卡是右侧固定卡、
-     * 音乐卡封面是绘制开关），所以它们排在最前面、跟底部卡片行分开。
-     */
-    private fun cardsBody() {
-        val store = com.cardesk.launcher.core.CardLayout.PrefsStore(prefs)
-        // 胎压卡已从桌面下线（CardLayout.REMOVED），设置页也不再列它。
-        val layout = com.cardesk.launcher.core.CardLayout.active(
-            com.cardesk.launcher.core.CardLayout.normalize(
-                store.load() ?: com.cardesk.launcher.core.CardLayout.DEFAULT,
-            ),
-        )
-
-        section("桌面卡片")
-
-        // ① 车况卡（右侧固定卡，车门 / 车窗 / 引擎盖 / 后备箱俯视车模）。
-        // 它**不在底部卡片行里**，所以只有「显示」一个开关，没有宽度档位。
-        switchRow("车况 · 显示这张卡", prefs.carStatusCardVisible, height = CARD_SLOT_ROW_H) { on ->
-            val from = prefs.carStatusCardVisible
-            prefs.carStatusCardVisible = on
-            logSetting("scene_car_status_card_visible", "车况卡", from, on)
-        }
-        switchRow("车况 · 小尺寸样式", prefs.carStatusCardCompact, height = CARD_SLOT_ROW_H) { on ->
-            val from = prefs.carStatusCardCompact
-            prefs.carStatusCardCompact = on
-            logSetting("scene_car_status_card_compact", "车况卡小尺寸", from, on)
-            onCardLayoutChanged?.invoke()
-        }
-
-        // ② 音乐卡封面开关。它和「点封面图」是**同一个键**
-        // （`prefs.navCoverBackdropEnabled`）—— 设置页是发现入口，状态只有一份。
-        switchRow("音乐卡 · 封面作背景", prefs.navCoverBackdropEnabled, height = CARD_SLOT_ROW_H) { on ->
-            val from = prefs.navCoverBackdropEnabled
-            prefs.navCoverBackdropEnabled = on
-            logSetting("nav_cover_backdrop_enabled", "音乐卡封面背景", from, on)
-        }
-
-        // ③ 底部卡片行：一张卡一行（宽度档位 + 显示开关），与画板右列一一对应。
-        val sizeLabels = com.cardesk.launcher.core.CardLayout.Size.entries.map { it.label }
-        for (slot in layout) {
-            val title = com.cardesk.launcher.core.CardLayout.title(slot.id)
-            cardSlotRow(
-                title = title,
-                sizeLabels = sizeLabels,
-                sizeLabel = slot.size.label,
-                visible = slot.visible,
-                onSize = { label ->
-                    val size = com.cardesk.launcher.core.CardLayout.Size.entries.first { it.label == label }
-                    val next = com.cardesk.launcher.core.CardLayout.withSize(layout, slot.id, size)
-                    store.save(next)
-                    onCardLayoutChanged?.invoke()
-                    select(selectedKey)
-                },
-                onVisible = { on ->
-                    val next = com.cardesk.launcher.core.CardLayout.withVisible(layout, slot.id, on)
-                    if (next != layout) {
-                        store.save(next)
-                        onCardLayoutChanged?.invoke()
-                    }
-                    // 显隐会影响「卡片库」里有没有它 —— 重建这一页。
-                    select(selectedKey)
-                },
-            )
-        }
-
-        // 卡片库：**只列没上桌的卡**（画板口径：显示=关的卡才在这里）。
-        // 已显示的卡不会重复出现在这里 —— `hidden = layout.filter { !it.visible }`
-        // 就是这条规则的唯一实现，别改成遍历全量再用 visible 判断。
-        val hidden = layout.filter { !it.visible }
-        if (hidden.isNotEmpty()) {
-            section("卡片库")
-            // 画板把「添加…」做成两颗**并排的窄按钮**（不是整行大按钮）。
-            val libRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-            for (slot in hidden) {
-                val btn = makeButton(
-                    "添加「${com.cardesk.launcher.core.CardLayout.title(slot.id)}」卡",
-                    primary = false,
-                    danger = false,
-                    full = false,
-                )
-                btn.setOnClickListener {
-                    val next = com.cardesk.launcher.core.CardLayout.withVisible(layout, slot.id, true)
-                    store.save(next)
-                    onCardLayoutChanged?.invoke()
-                    select(selectedKey)
-                }
-                libRow.addView(btn, LinearLayout.LayoutParams(-2, CARD_LIB_BTN_H).also {
-                    it.topMargin = 8
-                    // 按钮**必须**有下外边距：SettingsDropdownTest 的
-                    // 「每一页的按钮底下都有间距」递归检查每个按钮的 bottomMargin。
-                    it.bottomMargin = 12
-                    if (libRow.childCount > 0) it.leftMargin = BUTTON_GAP
-                })
-            }
-            hostCol.addView(libRow, LinearLayout.LayoutParams(-1, -2))
-            // 画板这一行说明不是白名单文案（[note] 会被 SettingsCopyTest 数进去），走 noteRaw。
-            noteRaw("卡片库仅列出未上桌（显示=关）的卡片；快捷应用、车门车窗默认收起。")
-        }
-        actionButton("配置快捷应用卡…", full = true) {
-            Logx.event(LogTags.SETTING, "打开桌面快捷应用配置")
-            onShowSceneQuickApps?.invoke()
-        }
-        actionButton("配置快捷车控卡…", full = true) {
-            Logx.event(LogTags.SETTING, "打开桌面快捷车控配置")
-            onShowSceneQuickControls?.invoke()
-        }
-        actionButton("恢复默认布局", full = true) {
-            store.save(com.cardesk.launcher.core.CardLayout.DEFAULT)
-            prefs.carStatusCardPosX = -1f
-            prefs.carStatusCardPosY = -1f
-            prefs.carStatusInBottomRow = false
-            prefs.carStatusBottomIndex = -1
-            prefs.cardFreePositions = emptyMap()
-            onCardLayoutChanged?.invoke()
-            select(selectedKey)
-        }
-    }
-
-    /**
-     * 画板 s08 右列的一行：标题 + 宽度档位胶囊 + 「显示」+ 开关。
-     *
-     * 和 [chipRow] / [switchRow] 都不同：这一行右边同时有**两组**控件
-     * （互斥的档位 + 布尔开关），所以单独拼一个 `FrameLayout` 行。
-     */
-    private fun cardSlotRow(
-        title: String,
-        sizeLabels: List<String>,
-        sizeLabel: String,
-        visible: Boolean,
-        onSize: (String) -> Unit,
-        onVisible: (Boolean) -> Unit,
-    ) {
-        val holder = FrameLayout(context)
-        holder.addView(
-            rowTitleText(title, ROW_TITLE, pal.text, bold = true),
-            FrameLayout.LayoutParams(-2, -1, Gravity.START or Gravity.CENTER_VERTICAL),
-        )
-        val right = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-        }
-        right.addView(
-            buildSegment(sizeLabels, sizeLabels.indexOf(sizeLabel), compact = true) { index ->
-                onSize(sizeLabels[index])
-            },
-            LinearLayout.LayoutParams(-2, -2),
-        )
-        right.addView(
-            Ui.text(context, "显示", ROW_SUB, pal.textDim),
-            LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 16 },
-        )
-        val toggle = BoardSwitch(context)
-        toggle.tint = pal.accent
-        toggle.checked = visible
-        toggle.setOnClickListener {
-            toggle.toggle()
-            Motion.bump(toggle)
-            onVisible(toggle.checked)
-        }
-        right.addView(toggle, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 12 })
-        holder.addView(
-            right,
-            FrameLayout.LayoutParams(-2, -1, Gravity.END or Gravity.CENTER_VERTICAL),
-        )
-        hostCol.addView(holder, LinearLayout.LayoutParams(-1, CARD_SLOT_ROW_H))
-        hairline()
-    }
-
-    /**
-     * 左栏：卡片风格（预览 + 透明度 + 圆角 + 颜色 + 恢复主题色）。
-     *
-     * 顺序对齐画板 `s08-cards.png` 左列：**预览 → 透明度 → 圆角 → 颜色 → 恢复**。
-     * 以前是「透明度 → 颜色 → 恢复 → 圆角」，圆角被挤到最底下；
-     * 画板把两个滑杆挨在一起（都是「形状」参数），颜色与恢复在下面。
-     *
-     * ⚠️ 顺序不能随意动：`CardStyleSettingsTest` 用索引取滑块 ——
-     * `bars[0]` 必须是透明度、`bars[1]` 必须是圆角，且整页只能有 2 个 SeekBar。
-     */
-    private fun cardStyleBody() {
-        section("预览")
-        val preview = CardStylePreviewView(context)
-        hostCol.addView(preview, LinearLayout.LayoutParams(-1, 260).also { it.topMargin = 10 })
-
-        /** 把当前偏好算成生效的配色 + 圆角：刷新预览，并通知桌面全局生效。 */
-        fun push() {
-            val effective = com.cardesk.launcher.core.CardStyle.apply(
-                basePal,
-                prefs.cardColor,
-                prefs.cardOpacity,
-                prefs.cardRadius,
-            )
-            preview.palette = effective
-            preview.radius = com.cardesk.launcher.core.CardStyle.clampRadius(prefs.cardRadius).toFloat()
-            preview.wallpaperIndex = prefs.wallpaper
-            preview.refresh()
-            onCardStyleChange?.invoke()
-        }
-        push()
-
-        sliderRow(
-            "卡片透明度",
-            prefs.cardOpacity,
-            com.cardesk.launcher.core.CardStyle.MIN_OPACITY,
-            com.cardesk.launcher.core.CardStyle.MAX_OPACITY,
-            "%",
-            5,
-        ) { v ->
-            val from = prefs.cardOpacity
-            prefs.cardOpacity = v
-            logSetting("card_opacity", "卡片透明度", from, v)
-            push()
-        }
-
-        sliderRow(
-            "卡片圆角",
-            prefs.cardRadius,
-            com.cardesk.launcher.core.CardStyle.MIN_RADIUS,
-            com.cardesk.launcher.core.CardStyle.MAX_RADIUS,
-            " px",
-            2,
-        ) { v ->
-            val from = prefs.cardRadius
-            prefs.cardRadius = v
-            logSetting("card_radius", "卡片圆角", from, v)
-            push()
-        }
-
-        pickerRow("卡片颜色", cardColorLabel()) { onShowCardColor?.invoke() }
-        actionButton("恢复跟随主题颜色", full = true) {
-            val from = prefs.cardColor
-            prefs.cardColor = 0
-            logSetting("card_color", "卡片颜色", from, 0)
-            push()
-        }
-    }
-    /** 卡片颜色的当前取值文案。 */
-    private fun cardColorLabel(): String {
-        val c = prefs.cardColor
-        return if (c == 0) "跟随主题" else String.format("#%06X", c and 0xFFFFFF)
-    }
 
     /** 双画中画。 */
     private fun pageDualPip() {
@@ -7771,20 +7464,6 @@ class SettingsOverlay(
         /** s20：画板左栏 450..940（宽 490），两栏间隙 20。 */
         const val ADB_LEFT_W = 490
         const val ADB_COL_GAP = 20
-
-        /** s08 左栏（卡片风格）栏宽：面板内 x450..991。 */
-        const val CARD_STYLE_COL_W = 541
-
-        /**
-         * s08 右栏「一张卡一行」的行高（画板 56~57，取 62 放下 44 高的胶囊）。
-         *
-         * 这一栏要塞 2 行纯开关 + 6 行「档位 + 显示 + 开关」+ 卡片库，
-         * 用 ROW_H=128 会直接顶出面板。
-         */
-        const val CARD_SLOT_ROW_H = 62
-
-        /** s08「卡片库」里那两颗窄按钮的高度（画板 42；受 [BUTTON_PAD] 上下内边距约束取 56）。 */
-        const val CARD_LIB_BTN_H = 56
 
         // s02 按键增强 ------------------------------------------------------
 

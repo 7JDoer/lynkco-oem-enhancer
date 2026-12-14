@@ -326,6 +326,18 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         header.setOnTouchListener(null)
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && ready && packageName.isNotBlank()) {
+            val v = content
+            if (v != null && !HostTaskMigration.userFullscreenActive(packageName)) {
+                // 用户点击画中画内部地图/搜索/按钮时提前挂 6s 逃逸守护，
+                // 防止高德响应点击拉起不带 launchDisplayId 的子页面直接全屏盖住桌面。
+                HostTaskMigration.armEscapeGuard(v, packageName, 6_000L)
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     /** 宿主翻页或布局变化后通知内置 ActivityView 与 SurfaceView 刷新图层与虚拟屏坐标，确保画面与触控精准对齐。 */
     fun notifyLocationChanged() {
         for (i in 0 until childCount) {
@@ -788,6 +800,15 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
      */
     private fun clearContent() {
         val v = content
+        val pkg = packageName
+        val postReleaseGuard = if (v != null && pkg.isNotBlank()) {
+            HostTaskMigration.prepareReleaseWithoutFullscreen(v, pkg)
+        } else {
+            null
+        }
+        if (pkg.isNotBlank()) {
+            HostTaskMigration.unregisterPassiveGuard(pkg)
+        }
         content = null
         frameProbe = null
         activeMode = null
@@ -811,6 +832,7 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
             ActivityEmbed.release(v)
             (v.parent as? ViewGroup)?.removeView(v)
         }
+        postReleaseGuard?.invoke()
     }
 
     /**
@@ -843,6 +865,9 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         // 可见态复查（[surfaceRecheck]）会连 task 归属一起查（见 [ensureHostTaskOnOurDisplay]）。
         // 这里**不重启应用**，只把 SurfaceView 现在的 surface 重新绑给 VirtualDisplay。
         if (visible) {
+            if (packageName.isNotBlank()) {
+                HostTaskMigration.registerPassiveGuard(v, packageName)
+            }
             checkDisplaySurface("可见")
             handler.removeCallbacks(surfaceRecheck)
             handler.postDelayed(surfaceRecheck, SURFACE_REATTACH_RETRY_MS)
@@ -855,6 +880,9 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
                 scheduleResumeWake("切回画中画页-承载面已重建", RESUME_WAKE_REBUILD_DELAY_MS, WakeKind.SURFACE_REBUILD)
             }
         } else {
+            if (packageName.isNotBlank()) {
+                HostTaskMigration.unregisterPassiveGuard(packageName)
+            }
             handler.removeCallbacks(surfaceRecheck)
             handler.removeCallbacks(tapExcludeRefresh)
             cancelPendingWake()
@@ -1835,6 +1863,22 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         // 所以「不在上面」是 `== false`（null 不算）。
         val onOurDisplay = isTaskOnOurDisplay(packageName)
         val taskOff = onOurDisplay == false
+        // 关键：若高德任务还活着只是跑到了别的屏，优先直接静默迁回虚拟屏（HostTaskMigration.schedule），
+        // 绝不要走 relaunch("black-heal") 发 startActivity —— 在 API 28 上重发 startActivity 会把高德
+        // 先拉到主屏全屏再搬回，反而诱发闪全屏！
+        val v = content
+        if (taskOff && v != null && !HostTaskMigration.isMigrating(packageName) && !HostTaskMigration.userFullscreenActive(packageName)) {
+            lastBlackHealAt = System.currentTimeMillis()
+            probe.markHealed()
+            Logx.w(
+                LogTags.NAV_UI,
+                "画中画黑屏自愈：任务不在虚拟屏，直接静默迁回（不重发 startActivity）",
+                "pkg" to packageName,
+                "role" to role,
+            )
+            HostTaskMigration.schedule(v, packageName)
+            return
+        }
         val decision = PipBlackHeal.decide(
             healStage = blackHealStage,
             sawContent = probe.sawContent,

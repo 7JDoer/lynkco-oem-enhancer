@@ -289,13 +289,8 @@ class OemSettingsActivity : Activity() {
             OemCardEnhancer.refreshWallpaperAndCards()
         }
 
-        // ---- 桌面卡片与中央歌词回调 ----
-        overlay.onCardLayoutChanged = { OemCardEnhancer.refreshWallpaperAndCards() }
-        overlay.onCardStyleChange = { OemCardEnhancer.refreshWallpaperAndCards() }
+        // ---- 中央歌词回调 ----
         overlay.onSceneLyricChanged = { OemCardEnhancer.refreshWallpaperAndCards() }
-        overlay.onShowCardColor = { showCardColorPicker(pal) }
-        overlay.onShowSceneQuickApps = { showSceneQuickAppsDialog(pal) }
-        overlay.onShowSceneQuickControls = { showSceneQuickControlsDialog(pal) }
 
         settingsOverlay = overlay
         rootCanvas.addView(
@@ -390,24 +385,6 @@ class OemSettingsActivity : Activity() {
             else prefs.clusterLyricSubColor = color
             closeDialog(dialog)
             applyLiveSettings()
-            mountSettingsOverlay()
-        }
-        showDialog(dialog)
-    }
-
-    private fun showCardColorPicker(pal: Palette) {
-        val dialog = ColorPickerDialog(
-            context = this,
-            pal = pal,
-            initial = if (prefs.cardColor != 0) prefs.cardColor else pal.surface,
-            title = "卡片底色",
-            defaultColor = 0,
-        )
-        dialog.onClose = { closeDialog(dialog) }
-        dialog.onPicked = { color ->
-            prefs.cardColor = color
-            closeDialog(dialog)
-            OemCardEnhancer.refreshWallpaperAndCards()
             mountSettingsOverlay()
         }
         showDialog(dialog)

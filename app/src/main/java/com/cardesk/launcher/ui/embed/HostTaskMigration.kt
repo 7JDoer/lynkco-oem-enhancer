@@ -80,6 +80,9 @@ object HostTaskMigration {
     /** 正在搬移/守护中的包对应的承载面（供 [onHostActivityPaused] 立即复查）。 */
     private val activeViews = HashMap<String, java.lang.ref.WeakReference<View>>()
 
+    /** 当前处于可见态的画中画承载面（用于守护窗口到期后的零触摸/多任务被动逃逸拦截）。 */
+    private val passiveViews = HashMap<String, java.lang.ref.WeakReference<View>>()
+
     /** 因宿主 Activity 收到 onPause 触发的快速复查 Runnable（取消时一并清理）。 */
     private val pauseChecks = HashMap<String, MutableList<Runnable>>()
 
@@ -204,23 +207,272 @@ object HostTaskMigration {
         handler.postDelayed(expire, durationMs)
     }
 
+    /** 登记当前可见的画中画承载面（供长时运行期间的被动多任务/子页面逃逸拦截使用）。 */
+    fun registerPassiveGuard(view: View, pkg: String?) {
+        val target = pkg ?: return
+        if (target.isBlank()) return
+        synchronized(inFlight) {
+            passiveViews[target] = java.lang.ref.WeakReference(view)
+        }
+    }
+
+    /** 撤下可见画中画被动登记。 */
+    fun unregisterPassiveGuard(pkg: String?) {
+        val target = pkg ?: return
+        if (target.isBlank()) return
+        synchronized(inFlight) {
+            passiveViews.remove(target)
+        }
+    }
+
+    /**
+     * 在释放 `ActivityView` / `VirtualDisplay`（日夜切换重建、黑屏重建、刷新、解绑）**之前**调用：
+     *
+     * AOSP `ActivityStackSupervisor.onDisplayRemoved()` 在虚拟屏销毁时会把上面的应用栈
+     * 自动迁回主屏（Display 0）并置顶，导致高德突然全屏盖住桌面（实测日夜切换必现）。
+     * - API 29+（E03）：提前用 `moveTaskToDisplay(taskId, 0, toFront=false)` 将高德停放到主屏底层；
+     * - API 28（820A）：无 `moveTaskToDisplay`，返回一个 `postRelease` 回调，在释放虚拟屏后
+     *   于 `0ms / +120ms / +320ms / +600ms` 检查若高德被系统顶到主屏最前则立刻把桌面稳回前台。
+     *
+     * 仅在 `!userFullscreenActive(pkg)` 时生效，不干扰用户主动全屏。
+     */
+    fun prepareReleaseWithoutFullscreen(view: View, pkg: String?): (() -> Unit)? {
+        val target = pkg ?: return null
+        if (target.isBlank() || userFullscreenActive(target)) return null
+        val ourId = ActivityEmbed.virtualDisplayIdOf(view) ?: return null
+        if (ourId <= 0) return null
+        val appCtx = view.context.applicationContext
+        val svc = taskService() ?: return null
+        val rawStacks = runCatching {
+            svc.javaClass.getMethod("getAllStackInfos").invoke(svc) as? List<*>
+        }.getOrNull() ?: return null
+
+        val taskIdsOnOurDisplay = mutableListOf<Int>()
+        var homeStackId: Int? = null
+        for (info in rawStacks) {
+            if (info == null) continue
+            val did = runCatching { info.javaClass.getField("displayId").getInt(info) }.getOrNull() ?: continue
+            val sid = runCatching { info.javaClass.getField("stackId").getInt(info) }.getOrNull() ?: continue
+            val topActivity = runCatching {
+                info.javaClass.getField("topActivity").get(info) as? android.content.ComponentName
+            }.getOrNull()
+            val ids = runCatching {
+                (info.javaClass.getField("taskIds").get(info) as? IntArray)?.toList()
+            }.getOrNull().orEmpty()
+            val names = runCatching {
+                (info.javaClass.getField("taskNames").get(info) as? Array<*>)?.mapNotNull { it as? String }
+            }.getOrNull().orEmpty()
+            if (did == ourId) {
+                for (i in ids.indices) {
+                    val name = names.getOrNull(i) ?: ""
+                    if (name == target || name.startsWith("$target/") || topActivity?.packageName == target) {
+                        taskIdsOnOurDisplay += ids[i]
+                    }
+                }
+            } else if (did == android.view.Display.DEFAULT_DISPLAY) {
+                if (sid == 0 || topActivity?.className?.endsWith(".Launcher") == true) {
+                    homeStackId = sid
+                }
+            }
+        }
+        if (taskIdsOnOurDisplay.isEmpty()) return null
+
+        // API 29+：直接停放到主屏底层（toFront=false），虚拟屏销毁时已无任务，零全屏闪烁
+        if (hasMethod("moveTaskToDisplay", 3)) {
+            var parkedAny = false
+            for (tid in taskIdsOnOurDisplay.distinct()) {
+                if (moveTaskToDisplay(tid, android.view.Display.DEFAULT_DISPLAY, toFront = false)) {
+                    parkedAny = true
+                }
+            }
+            if (parkedAny) {
+                Logx.i(
+                    LogTags.NAV_UI,
+                    "虚拟屏释放前已将承载任务停放至主屏底层（防止系统迁回全屏）",
+                    "pkg" to target,
+                    "from" to ourId,
+                    "tasks" to taskIdsOnOurDisplay.joinToString(","),
+                )
+                return null
+            }
+        }
+
+        // API 28：释放前先压底，释放后短时高频盯防，若系统 onDisplayRemoved 把高德顶上主屏则立刻稳回桌面
+        for (tid in taskIdsOnOurDisplay.distinct()) {
+            moveTaskBackwards(tid)
+        }
+        val homeId = homeStackId
+        return {
+            val delays = longArrayOf(0L, 50L, 140L, 300L)
+            for (d in delays) {
+                handler.postDelayed({
+                    if (userFullscreenActive(target)) return@postDelayed
+                    bringHomeBackIfHostJumpedToMain(appCtx, target, homeId)
+                }, d)
+            }
+        }
+    }
+
+    /**
+     * 新虚拟屏首次就绪时优先尝试**直接接管**高德已有的后台任务（不发 `startActivity`）：
+     *
+     * 在 API 28（820A）上，只要高德已有存活任务（如日夜切换后刚停放到主屏后台），
+     * 走 `ActivityEmbed.startActivity()` 会被 AMS 的 `findTaskLocked` 先在主屏全屏拉到前台，
+     * 再等 200ms 搬回虚拟屏，肉眼可见一次高德全屏闪现。
+     * 直接 `moveStackToDisplay` / `moveTaskToDisplay` 迁入新虚拟屏，全程不经过主屏前台，彻底零闪屏。
+     */
+    fun tryDirectAdoptExistingTask(view: View, pkg: String?): Boolean {
+        val target = pkg ?: return false
+        if (target.isBlank() || userFullscreenActive(target)) return false
+        val ourId = ActivityEmbed.virtualDisplayIdOf(view) ?: return false
+        if (ourId <= 0) return false
+        val svc = taskService() ?: return false
+        val rawStacks = runCatching {
+            svc.javaClass.getMethod("getAllStackInfos").invoke(svc) as? List<*>
+        }.getOrNull() ?: return false
+
+        var existingStackId: Int? = null
+        var existingTaskId: Int? = null
+        var alreadyOnOurs = false
+        for (info in rawStacks) {
+            if (info == null) continue
+            val did = runCatching { info.javaClass.getField("displayId").getInt(info) }.getOrNull() ?: continue
+            val sid = runCatching { info.javaClass.getField("stackId").getInt(info) }.getOrNull() ?: continue
+            val topPkg = runCatching {
+                (info.javaClass.getField("topActivity").get(info) as? android.content.ComponentName)?.packageName
+            }.getOrNull()
+            val ids = runCatching {
+                (info.javaClass.getField("taskIds").get(info) as? IntArray)?.toList()
+            }.getOrNull().orEmpty()
+            val names = runCatching {
+                (info.javaClass.getField("taskNames").get(info) as? Array<*>)?.mapNotNull { it as? String }
+            }.getOrNull().orEmpty()
+            val idx = names.indexOfLast { it == target || it.startsWith("$target/") }
+            if (idx >= 0 || topPkg == target) {
+                if (did == ourId) {
+                    alreadyOnOurs = true
+                    existingStackId = sid
+                    break
+                }
+                existingStackId = sid
+                existingTaskId = ids.getOrNull(idx) ?: ids.lastOrNull()
+            }
+        }
+        if (alreadyOnOurs) {
+            existingStackId?.let { setFocusedStack(it) }
+            armEscapeGuard(view, target, 6_000L)
+            return true
+        }
+        val sid = existingStackId ?: return false
+        val tid = existingTaskId ?: -1
+
+        val moved = if (hasMethod("moveTaskToDisplay", 3) && tid > 0) {
+            moveTaskToDisplay(tid, ourId, toFront = true)
+        } else if (!stackHasOtherApps(sid, target)) {
+            moveStackToDisplay(sid, ourId)
+        } else if (tid > 0 && isolateAndMoveStackToDisplay(sid, tid, ourId, target)) {
+            true
+        } else {
+            false
+        }
+        if (!moved) return false
+        evictForeignStacksFromVirtualDisplay(ourId, target)
+        findStackOnDisplay(ourId, target)?.let { setFocusedStack(it) }
+        armEscapeGuard(view, target, 6_000L)
+        Logx.i(
+            LogTags.NAV_UI,
+            "新虚拟屏就绪：直接迁入已有高德任务（跳过 startActivity 零闪全屏）",
+            "pkg" to target,
+            "stack" to sid,
+            "task" to tid,
+            "to" to ourId,
+        )
+        return true
+    }
+
+    private fun moveTaskBackwards(taskId: Int): Boolean {
+        if (taskId <= 0) return false
+        for (svc in listOfNotNull(taskService(), service()).distinct()) {
+            val ok = runCatching {
+                svc.javaClass.getMethod("moveTaskBackwards", Int::class.javaPrimitiveType)
+                    .invoke(svc, taskId)
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
+
+    private fun bringHomeBackIfHostJumpedToMain(appCtx: Context, pkg: String, homeStackId: Int?) {
+        runCatching {
+            val svc = taskService() ?: return@runCatching
+            val rawStacks = svc.javaClass.getMethod("getAllStackInfos").invoke(svc) as? List<*>
+                ?: return@runCatching
+            // getAllStackInfos 按 Z-order 排序，第一个位于 Display 0 且可见的栈即当前主屏顶层应用
+            var mainTopPkg: String? = null
+            var detectedHomeStackId = homeStackId
+            for (info in rawStacks) {
+                if (info == null) continue
+                val did = runCatching { info.javaClass.getField("displayId").getInt(info) }.getOrNull() ?: continue
+                if (did != android.view.Display.DEFAULT_DISPLAY) continue
+                val sid = runCatching { info.javaClass.getField("stackId").getInt(info) }.getOrNull() ?: continue
+                val topActivity = runCatching {
+                    info.javaClass.getField("topActivity").get(info) as? android.content.ComponentName
+                }.getOrNull()
+                val visible = runCatching { info.javaClass.getField("visible").getBoolean(info) }.getOrDefault(true)
+                if (sid == 0 || topActivity?.className?.endsWith(".Launcher") == true) {
+                    if (detectedHomeStackId == null) detectedHomeStackId = sid
+                }
+                if (mainTopPkg == null && visible && topActivity != null) {
+                    mainTopPkg = topActivity.packageName
+                }
+            }
+            if (mainTopPkg != pkg) return@runCatching
+            val focusedHome = detectedHomeStackId != null && setFocusedStack(detectedHomeStackId)
+            if (!focusedHome) {
+                val home = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+                    addCategory(android.content.Intent.CATEGORY_HOME)
+                    setPackage(appCtx.packageName)
+                    addFlags(
+                        android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                            android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                    )
+                }
+                appCtx.startActivity(home)
+            }
+            Logx.i(
+                LogTags.NAV_UI,
+                "虚拟屏释放后高德被系统顶上主屏，已自动稳回桌面",
+                "pkg" to pkg,
+                "homeStack" to detectedHomeStackId,
+                "byStack" to focusedHome,
+            )
+        }
+    }
+
     /**
      * 宿主桌面 Activity 收到 `onPause()` 时调用：
      *
-     * 如果正处于画中画启动后的搬移/守护窗口（[inFlight] 非空），说明极可能是承载应用
-     * （例如高德冷启动时 `UsbFillActivity` 跳 `MainMapActivity`）不带 `launchDisplayId`
-     * 抢到了主屏。立刻复查并在 +40ms / +120ms 再查两次，在对方把全屏黑加载窗画出来、
-     * 把桌面压进 `onStop()` 之前就把它搬回虚拟屏（而不是干等 600ms 轮询）。
+     * 1) 若处于主动搬移/守护窗口（[inFlight] 非空），立刻复查并在 +40ms / +120ms 再查两次；
+     * 2) 即使守护窗口已到期，若存在已登记的可见画中画（[passiveViews]），也在 +40ms / +120ms 做一次
+     *    轻量被动检查：仅拦截「虚拟屏上仍有高德且主屏又冒出第二个高德任务」或「主屏冒出高德非主界面跳板/弹窗」
+     *    的异常逃逸，绝不干扰用户从 Dock 手动打开全屏高德。
      */
     fun onHostActivityPaused() {
-        val snapshot: List<Pair<String, View>> = synchronized(inFlight) {
-            if (inFlight.isEmpty()) return
-            inFlight.mapNotNull { pkg ->
+        val activeSnapshot: List<Pair<String, View>>
+        val passiveSnapshot: List<Pair<String, View>>
+        synchronized(inFlight) {
+            activeSnapshot = inFlight.mapNotNull { pkg ->
                 val v = activeViews[pkg]?.get()
                 if (v != null && v.isAttachedToWindow) pkg to v else null
             }
+            passiveSnapshot = passiveViews.entries.mapNotNull { (pkg, ref) ->
+                if (inFlight.contains(pkg)) return@mapNotNull null
+                val v = ref.get()
+                if (v != null && v.isAttachedToWindow) pkg to v else null
+            }
         }
-        for ((pkg, view) in snapshot) {
+        for ((pkg, view) in activeSnapshot) {
             runPauseFastCheck(view, pkg)
             val list = ArrayList<Runnable>(2)
             for (delay in PAUSE_FAST_CHECK_DELAYS_MS) {
@@ -237,6 +489,62 @@ object HostTaskMigration {
                 }
             }
         }
+        for ((pkg, view) in passiveSnapshot) {
+            for (delay in PAUSE_FAST_CHECK_DELAYS_MS) {
+                handler.postDelayed({ runPassiveEscapeCheck(view, pkg) }, delay)
+            }
+        }
+    }
+
+    /** 长时运行期间（守护窗到期后）的轻量被动逃逸检查：仅拦多任务分裂或子 Activity 跳板抢屏。 */
+    private fun runPassiveEscapeCheck(view: View, pkg: String) {
+        if (!view.isAttachedToWindow || userFullscreenActive(pkg)) return
+        val ourId = ActivityEmbed.virtualDisplayIdOf(view) ?: return
+        if (ourId <= 0) return
+        val ctx = view.context
+        val ourMetrics = metricsOf(displayById(ctx, ourId))
+        val mainMetrics = metricsOf(view.display)
+        val tasks = runCatching {
+            (ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)
+                ?.getRunningTasks(MAX_TASKS)
+        }.getOrNull() ?: return
+        val mine = tasks.filter { (it.baseActivity?.packageName ?: it.topActivity?.packageName) == pkg }
+        if (mine.isEmpty()) return
+
+        var hasOnOurDisplay = false
+        var escapedMainTask: ActivityManager.RunningTaskInfo? = null
+        for (t in mine) {
+            val snap = HostTaskMigrator.TaskSnapshot(
+                taskId = readInt(t, "taskId") ?: readInt(t, "id") ?: -1,
+                stackId = readInt(t, "stackId"),
+                displayId = ActivityEmbed.displayIdOfTask(t),
+                pkg = pkg,
+                screenWidthDp = readConfigDp(t, "screenWidthDp"),
+                screenHeightDp = readConfigDp(t, "screenHeightDp"),
+            )
+            when (HostTaskMigrator.isOnOurDisplay(snap, ourId, ourMetrics, mainMetrics)) {
+                true -> hasOnOurDisplay = true
+                false -> if (escapedMainTask == null) escapedMainTask = t
+                null -> Unit
+            }
+        }
+        val escaped = escapedMainTask ?: return
+        val topCls = escaped.topActivity?.className.orEmpty()
+        val isSplitMultiTask = hasOnOurDisplay
+        val isSubActivityEscape = topCls.isNotBlank() &&
+            !topCls.endsWith(".MainMapActivity") &&
+            !topCls.endsWith(".SplashActivity")
+        if (!isSplitMultiTask && !isSubActivityEscape) return
+
+        Logx.w(
+            LogTags.NAV_UI,
+            "长时运行检测到高德异常逃逸至主屏，立即拦回虚拟屏",
+            "pkg" to pkg,
+            "split" to isSplitMultiTask,
+            "top" to topCls,
+        )
+        armEscapeGuard(view, pkg, 6_000L)
+        runPauseFastCheck(view, pkg)
     }
 
     private fun runPauseFastCheck(view: View, pkg: String) {
@@ -344,6 +652,7 @@ object HostTaskMigration {
             pending.clear()
             pauseChecks.clear()
             activeViews.clear()
+            passiveViews.clear()
             inFlight.clear()
             userFullscreen.clear()
             all.forEach { handler.removeCallbacks(it) }
@@ -958,7 +1267,7 @@ object HostTaskMigration {
     }.getOrDefault(false)
 
     /** `moveTaskToDisplay(taskId, displayId, toFront)`（AOSP 10+）。 */
-    private fun moveTaskToDisplay(taskId: Int, displayId: Int): Boolean {
+    private fun moveTaskToDisplay(taskId: Int, displayId: Int, toFront: Boolean = true): Boolean {
         for (svc in listOfNotNull(taskService(), service()).distinct()) {
             val ok = runCatching {
                 val m = svc.javaClass.getMethod(
@@ -967,7 +1276,7 @@ object HostTaskMigration {
                     Int::class.javaPrimitiveType,
                     Boolean::class.javaPrimitiveType,
                 )
-                m.invoke(svc, taskId, displayId, true)
+                m.invoke(svc, taskId, displayId, toFront)
                 true
             }.getOrDefault(false)
             if (ok) return true

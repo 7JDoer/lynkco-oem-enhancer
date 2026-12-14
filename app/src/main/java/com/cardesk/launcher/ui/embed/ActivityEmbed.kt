@@ -544,6 +544,11 @@ object ActivityEmbed {
      */
     fun startActivity(view: View, intent: Intent, scheduleMigration: Boolean = true) {
         val pkg = intent.`package`
+        // 关键：在真正触发 PendingIntent / startActivity 之前提前布防，
+        // 避免高德同步跳主屏触发宿主 onPause() 时 inFlight 尚未登记而漏拦。
+        if (scheduleMigration && !pkg.isNullOrBlank()) {
+            HostTaskMigration.armEscapeGuard(view, pkg, 6_000L)
+        }
 
         // —— 1) 隐藏 API：startActivity(PendingIntent, ActivityOptions) ——
         if (startViaPendingIntent(view, intent)) {
@@ -914,7 +919,9 @@ object ActivityEmbed {
          * 「双画开着、副画自愈一次之后主画地图黑掉」的路径。
          */
         private fun launch() {
-            startActivity(view, intent)
+            if (!HostTaskMigration.tryDirectAdoptExistingTask(view, pkg)) {
+                startActivity(view, intent)
+            }
             onStarted?.invoke()
         }
 

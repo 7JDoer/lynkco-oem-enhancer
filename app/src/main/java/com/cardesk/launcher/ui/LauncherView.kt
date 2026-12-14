@@ -4706,7 +4706,6 @@ fun toggleCam360() {
         overlay.onApply = { onSettingsApplied() }
         // 画板 s06「立即切换」：真的把当前明暗翻过来（不是重放当前 palette）。
         overlay.onToggleDayNight = { toggleDayNightNow() }
-        overlay.onCardLayoutChanged = { reloadSceneCardLayout() }
         // 默认媒体源 —— 设置里选了立刻锁定对应包，卡片上也切过去。
         overlay.onDefaultMediaSource = { id ->
             prefs.defaultMusicSource = id
@@ -4772,8 +4771,6 @@ fun toggleCam360() {
         }
         // Dock 快捷应用配置：与「长按 Dock 槽位」进同一个面板。
         overlay.onShowDockQuickApps = { showDockQuickApps() }
-        overlay.onShowSceneQuickApps = { showSceneQuickApps(-1) }
-        overlay.onShowSceneQuickControls = { showSceneQuickControls() }
         overlay.onReorderDock = { enterDockReorderMode() }
         // 画中画应用选择器
         // 主画 / 副画各一个选择器；双画已开时**不能选同一个应用**。
@@ -4833,11 +4830,8 @@ fun toggleCam360() {
                 }
             }
         }
-        // 卡片风格：桌面卡片透明度 / 颜色 / 圆角 → 桌面重算 token 并刷新。
-        overlay.onCardStyleChange = { applyCardStyle() }
         overlay.onDockStyleChange = { applyDockStyle() }
         overlay.onOverlayOpacityChange = { applyOverlayOpacity() }
-        overlay.onShowCardColor = { showCardColorPicker() }
         settings = overlay
         // 画板 `s01..s25` 的状态栏**可见**、Dock **不可见**。
         //
