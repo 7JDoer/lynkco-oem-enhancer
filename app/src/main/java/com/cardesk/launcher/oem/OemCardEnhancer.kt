@@ -3021,7 +3021,15 @@ object OemCardEnhancer {
         }
 
         private fun openCurrentPlayer() {
-            val pkg = currentTrack?.pkg?.takeIf { it.isNotBlank() } ?: "com.tencent.qqmusiccar"
+            val prefs = runCatching { Prefs(context.applicationContext) }.getOrNull()
+            val fallbackPkg = listOfNotNull(
+                prefs?.musicSource?.let { MediaSources.PRIMARY_PACKAGES[it] },
+                prefs?.defaultMusicSource?.let { MediaSources.PRIMARY_PACKAGES[it] },
+                "com.tencent.qqmusiccar",
+            ).firstOrNull { p ->
+                runCatching { context.packageManager.getLaunchIntentForPackage(p) != null }.getOrDefault(false)
+            } ?: "com.tencent.qqmusiccar"
+            val pkg = currentTrack?.pkg?.takeIf { it.isNotBlank() } ?: fallbackPkg
             launchFullscreen(context, pkg)
         }
 
@@ -3029,6 +3037,7 @@ object OemCardEnhancer {
             pkg.contains("qqmusic", ignoreCase = true) -> "QQ 音乐"
             pkg.contains("netease", ignoreCase = true) -> "网易云"
             pkg.contains("luna", ignoreCase = true) -> "汽水音乐"
+            pkg.contains("jimu", ignoreCase = true) -> "积木音乐"
             pkg.contains("kugou", ignoreCase = true) -> "酷狗音乐"
             else -> "车机媒体"
         }

@@ -51,6 +51,28 @@ object MediaBridgePolicy {
         "com.luna.music.car",
     )
 
+    /**
+     * **自带原车 MediaCenter 客户端**的第三方音乐包名（如积木音乐）。
+     *
+     * 这类播放器启动后会自行向 `ecarx.xsf.mediacenter` 注册并 `requestPlay` 接管原车仪表、
+     * 方控、歌词、循环模式与收藏，且 `onMediaCenterFocusChanged` 收到非自身包名时会立即暂停。
+     *
+     * 策略分冷热两态：
+     * - **热态**（有活跃会话或正在播）：不进 [ELIGIBLE_PACKAGES]，由 [shouldYieldToNative]
+     *   与 [isForeignFocusOwner] 主动注销让出 MediaCenter 焦点，绝不和它抢焦点导致秒暂停；
+     * - **冷态**（尚未启动、但被用户设为默认/锁定来源）：允许 [acceptsControl] 接管冷态兜底，
+     *   待方控/小咔唤醒并产生活跃会话后再自动把焦点平滑交回它自己。
+     */
+    private val SELF_BRIDGED_PACKAGES = setOf(
+        JimuMediaSource.PACKAGE,
+    )
+
+    /** 该包是否自带原车 MediaCenter 客户端（热态需让出焦点，冷态允许桌面兜底拉起）。 */
+    fun isSelfBridged(pkg: String?): Boolean {
+        val p = pkg?.trim().orEmpty()
+        return p.isNotEmpty() && SELF_BRIDGED_PACKAGES.contains(p)
+    }
+
     /** 允许接管的包名（只读视图）。 */
     fun eligiblePackages(): List<String> = ELIGIBLE_PACKAGES
 
@@ -275,11 +297,11 @@ object MediaBridgePolicy {
     /**
      * 这个方控目标**能不能**接我们的命令（纯逻辑，可单测）。
      *
-     * 只认能桥接的来源（[isBridgeable]：三方在线播放器 + 系统蓝牙音乐）——
+     * 认能桥接的来源（[isBridgeable]）与冷态兜底的自桥接三方播放器（[isSelfBridged]）——
      * 原车收音机 / USB / 系统多媒体不碰，目标为空也不认
      * （没有目标就发不出去，总比发给原车音源强）。
      */
-    fun acceptsControl(target: String?): Boolean = isBridgeable(target)
+    fun acceptsControl(target: String?): Boolean = isBridgeable(target) || isSelfBridged(target)
 
     // 主动 claim
 
@@ -417,9 +439,16 @@ object MediaBridgePolicy {
         playingPackages: Collection<String>,
         activeSessionPkg: String?,
         lockedPkg: String?,
-    ): Boolean = hasNativeSourcePlaying(playingPackages) ||
-        isNativeSource(activeSessionPkg) ||
-        (isNativeSource(lockedPkg) && !hasBridgeablePlaying(playingPackages))
+        selfBridgedFocusOwner: String? = null,
+    ): Boolean {
+        val focusOwner = selfBridgedFocusOwner?.trim().orEmpty()
+        val active = activeSessionPkg?.trim().orEmpty()
+        val activeNativeYield = isNativeSource(active) &&
+            (!isSelfBridged(active) || (focusOwner.isNotEmpty() && active == focusOwner))
+        return hasNativeSourcePlaying(playingPackages) ||
+            activeNativeYield ||
+            (isNativeSource(lockedPkg) && !isSelfBridged(lockedPkg) && !hasBridgeablePlaying(playingPackages))
+    }
 
     /**
      * 原车焦点被**别的来源**拿走了没有（`onMediaCenterFocusChanged` 用）。

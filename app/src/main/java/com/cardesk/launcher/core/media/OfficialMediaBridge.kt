@@ -247,6 +247,20 @@ object OfficialMediaBridge {
     @Volatile
     private var nativeSourcePlaying: Boolean = false
 
+    /**
+     * 当前已拿到原车 MediaCenter 焦点的**自桥接三方播放器**包名（例如积木音乐）。
+     *
+     * 积木音乐只在真正开播时才调用 `requestPlay` 接管原车焦点；打开后尚未开播（暂停态）时
+     * 不会 `requestPlay`，原车 `mCurrentMusicClient` 为空。
+     * - 未拿到焦点前（此字段为空）：桌面桥在冷态/未开播暂停态保持注册兜底，使小咔/方控的
+     *   「播放/下一首」可以正常驱动它；
+     * - 一旦开播并接管焦点（`onMediaCenterFocusChanged` 或正在播放）：记下包名并注销让出，
+     *   之后即使它暂停或切歌缓冲，只要会话仍存活就绝不抢回焦点（防 `focusLoss-pause`）；
+     * - 当其会话销毁（退出/强停）或其它可桥接音源开播时清空，恢复冷态兜底。
+     */
+    @Volatile
+    private var selfBridgedFocusOwner: String = ""
+
     /** 代数号：`stop()` 时 +1，让在飞的旧回调 / 旧代理全部失效。 */
     @Volatile
     private var generation = 0
@@ -410,6 +424,7 @@ object OfficialMediaBridge {
         cancelEmptySource()
         runCatching { main.removeCallbacks(recoverFromNative) }
         nativeYieldCooldownUntil = 0L
+        selfBridgedFocusOwner = ""
         waitingForSource = false
         sample = Sample.EMPTY
         sessionSample = Sample.EMPTY
@@ -478,6 +493,27 @@ object OfficialMediaBridge {
      *   `mCurrentMusicClient` 恢复回默认客户端（爱趣听 `com.tencent.wecarflow`）并恢复栈顶包名；
      * - 变为 `false` 时：若桥仍在运行且 Binder 就绪，重新注册并在需要时 claim 三方在线播放器。
      */
+    /** 查询当前持有原车焦点的自桥接三方播放器包名（空 = 尚未接管或已退出）。 */
+    fun currentSelfBridgedFocusOwner(): String = selfBridgedFocusOwner
+
+    /** 标记某自桥接三方播放器已开播并持有原车焦点（由 tracker 同步）。 */
+    fun noteSelfBridgedFocus(pkg: String?) {
+        val p = pkg?.trim().orEmpty()
+        if (p.isEmpty() || !MediaBridgePolicy.isSelfBridged(p)) return
+        if (selfBridgedFocusOwner != p) {
+            selfBridgedFocusOwner = p
+            Logx.i(LogTags.MEDIA, "OEM 媒体桥：记录自桥接音源已持有原车焦点", "owner" to p)
+        }
+    }
+
+    /** 清除自桥接三方播放器的焦点持有标记（会话销毁或切去其它可桥接音源时调用）。 */
+    fun clearSelfBridgedFocus(reason: String) {
+        if (selfBridgedFocusOwner.isEmpty()) return
+        val prev = selfBridgedFocusOwner
+        selfBridgedFocusOwner = ""
+        Logx.i(LogTags.MEDIA, "OEM 媒体桥：清除自桥接音源焦点持有态", "prev" to prev, "reason" to reason)
+    }
+
     fun setNativeSourcePlaying(playing: Boolean) {
         if (playing == nativeSourcePlaying) return
         nativeSourcePlaying = playing
@@ -1317,6 +1353,9 @@ object OfficialMediaBridge {
             Logx.i(LogTags.MEDIA, "OEM 媒体桥：焦点被其他音源接管", "owner" to owner)
             claimTarget = ""
             playClaimed = false
+            if (MediaBridgePolicy.isSelfBridged(owner)) {
+                noteSelfBridgedFocus(owner)
+            }
             if (MediaBridgePolicy.isForeignFocusOwner(owner)) {
                 worker.execute {
                     if (running && registered) {

@@ -1068,10 +1068,28 @@ class MusicSessionTracker private constructor() {
         val playing = records.values
             .filter { it.audible }
             .map { it.pkg }
+        val activePkg = controller?.packageName?.trim().orEmpty()
+        val playingSelfBridged = playing.firstOrNull { MediaBridgePolicy.isSelfBridged(it) }
+        if (playingSelfBridged != null) {
+            OfficialMediaBridge.noteSelfBridgedFocus(playingSelfBridged)
+        } else {
+            val focusOwner = OfficialMediaBridge.currentSelfBridgedFocusOwner()
+            if (focusOwner.isNotEmpty()) {
+                val hasOwnerSession = records.values.any { it.pkg == focusOwner }
+                if (!hasOwnerSession) {
+                    OfficialMediaBridge.clearSelfBridgedFocus("会话已销毁")
+                } else if (MediaBridgePolicy.hasBridgeablePlaying(playing)) {
+                    OfficialMediaBridge.clearSelfBridgedFocus("可桥接音源开播")
+                } else if (activePkg.isNotEmpty() && activePkg != focusOwner) {
+                    OfficialMediaBridge.clearSelfBridgedFocus("当前会话已切换")
+                }
+            }
+        }
         return MediaBridgePolicy.shouldYieldToNative(
             playingPackages = playing,
-            activeSessionPkg = controller?.packageName,
+            activeSessionPkg = activePkg.ifEmpty { null },
             lockedPkg = lockedPkg,
+            selfBridgedFocusOwner = OfficialMediaBridge.currentSelfBridgedFocusOwner(),
         )
     }
 
@@ -2023,7 +2041,7 @@ class MusicSessionTracker private constructor() {
             if (action == MediaButtonTransport.ACTION_PLAY || origin == MediaKeyPolicy.Origin.SOURCE_SELECTED) {
                 val ctx = appContext
                 if (ctx != null) {
-                    val target = source.takeIf { it.isNotBlank() && MediaBridgePolicy.isBridgeable(it) }
+                    val target = source.takeIf { it.isNotBlank() && MediaBridgePolicy.acceptsControl(it) }
                         ?: voiceDefaultTarget(ctx)
                     if (PlayTarget.isQqTarget(target) ||
                         PlayTarget.noSessionAction(target) == PlayTarget.NoSessionAction.SELECTED_SOURCE
@@ -2102,6 +2120,10 @@ class MusicSessionTracker private constructor() {
             )
             if (PlayTarget.isQqTarget(target) && kw.isNotBlank()) {
                 QqBroadcast.sendSearch(ctx, kw, directPlay = false)
+            } else if (JimuMediaSource.isPackage(target) && kw.isNotBlank()) {
+                if (!JimuMediaSource.openSearch(ctx, kw)) {
+                    launchMusicApp(target)
+                }
             } else {
                 // 其它播放器没有对外搜索接口：至少把 App 拉起来（用户可在里面搜）。
                 launchMusicApp(target)
@@ -2125,6 +2147,22 @@ class MusicSessionTracker private constructor() {
                     } else {
                         voiceTransport(MediaButtonTransport.ACTION_PLAY, target)
                     }
+                }
+            } else if (JimuMediaSource.isPackage(target)) {
+                val searchQuery = when (query.targetPlayType) {
+                    1 -> JimuMediaSource.FAVORITE_SEARCH_QUERY
+                    2 -> ""
+                    else -> kw
+                }
+                val c = findLiveControllerForPackage(target)
+                if (c != null) {
+                    if (searchQuery.isNotEmpty()) {
+                        JimuMediaSource.playFromSearch(c, searchQuery)
+                    } else {
+                        voiceTransport(MediaButtonTransport.ACTION_PLAY, target)
+                    }
+                } else {
+                    coldStartAndPlay(ctx, target, "语音播放意图(积木)", pendingSearch = searchQuery)
                 }
             } else {
                 coldStartAndPlay(ctx, target, "语音播放意图")
@@ -2177,9 +2215,30 @@ class MusicSessionTracker private constructor() {
      * （本功能的默认接管对象）。
      */
     private fun voiceDefaultTarget(ctx: Context): String {
-        val id = runCatching { Prefs(ctx).musicSource }.getOrNull().orEmpty()
+        val prefs = runCatching { Prefs(ctx) }.getOrNull()
+        val id = prefs?.musicSource.orEmpty().takeIf { it.isNotBlank() && it != "generic" }
+            ?: prefs?.defaultMusicSource.orEmpty()
         val pkg = MediaSources.PRIMARY_PACKAGES[id]
         return if (pkg.isNullOrBlank() || !isPackageInstalled(pkg)) QqBroadcast.PACKAGE else pkg
+    }
+
+    /**
+     * 按包名查找当前系统中仍存活的会话控制器（即便空队列/尚无 metadata 未被主卡片选中）。
+     *
+     * 积木音乐首次安装或清空播放队列时，`PlaybackService` 已激活 `JimuMusicSession` 但
+     * `metadata == null` 且处于暂停/空态，主卡片不会选中该空会话；这里直接回查 `records`
+     * 与系统 active 列表，确保语音 `playFromSearch` 能立刻送达并起播。
+     */
+    private fun findLiveControllerForPackage(pkg: String): MediaController? {
+        val current = controllableController()
+        if (current != null && current.packageName == pkg) return current
+        val fromRecords = records.values.firstOrNull { it.pkg == pkg }?.controller
+        if (fromRecords != null && isSessionListed(fromRecords)) return fromRecords
+        val msm = manager ?: return null
+        val comp = componentName() ?: return null
+        return runCatching {
+            msm.getActiveSessions(comp).orEmpty().firstOrNull { it.packageName == pkg }
+        }.getOrNull()
     }
 
     /**
@@ -2235,12 +2294,28 @@ class MusicSessionTracker private constructor() {
     /**
      * 冷启动目标音乐 App 并自动起播：
      * - QQ 音乐：走 `DispacherActivityForThird(action=5, m1=true)` 直接拉起并起播 + 开门广播 + 兜底轮询；
+     * - 积木音乐：发定向 `MEDIA_BUTTON` 后台无感拉起 `PlaybackService`（搜歌/播我喜欢用 `PAUSE` 静默拉起再发
+     *   `playFromSearch`，泛播放直接 `PLAY`），若 2.6s 仍无会话则降级拉前台兜底；
      * - 网易云 / 汽水等：`launchMusicApp` 后在 6.5s 内短轮询等待 `MediaSession` 就绪并补发 `PLAY`。
      */
-    private fun coldStartAndPlay(ctx: Context, target: String, reason: String): Boolean {
-        val c = controllableController()
-        if (c != null && c.packageName == target) {
-            return setPlaying(true)
+    private fun coldStartAndPlay(
+        ctx: Context,
+        target: String,
+        reason: String,
+        pendingSearch: String = "",
+    ): Boolean {
+        val c = if (JimuMediaSource.isPackage(target)) {
+            findLiveControllerForPackage(target)
+        } else {
+            controllableController()?.takeIf { it.packageName == target }
+        }
+        if (c != null) {
+            if (pendingSearch.isNotBlank() && JimuMediaSource.isPackage(target)) {
+                return JimuMediaSource.playFromSearch(c, pendingSearch)
+            }
+            return if (c == controller) setPlaying(true) else runCatching {
+                c.transportControls.play(); true
+            }.getOrDefault(false)
         }
         if (PlayTarget.isQqTarget(target)) {
             val ok = QqBroadcast.sendPage(ctx, PAGE_MUSIC_HALL, directPlay = true)
@@ -2249,21 +2324,63 @@ class MusicSessionTracker private constructor() {
             if (ok) scheduleColdAutoPlay(target)
             return ok
         }
+        if (JimuMediaSource.isPackage(target)) {
+            // 积木音乐 MediaButtonReceiver 在 PlaybackService 未起时会自动后台 startForegroundService 并激活会话：
+            // - 带搜歌/我喜欢：发 PAUSE 静默拉起服务（避免先播旧歌），会话一就绪即发 playFromSearch；
+            // - 泛播放：直接发 PLAY，后台起播上次队列（免弹前台）。
+            val wakeKey = if (pendingSearch.isNotBlank()) {
+                KeyEvent.KEYCODE_MEDIA_PAUSE
+            } else {
+                KeyEvent.KEYCODE_MEDIA_PLAY
+            }
+            sendOrderedMediaButton(target, wakeKey)
+            Logx.i(
+                LogTags.MEDIA, "冷启动起播 → 积木音乐后台媒体键拉起",
+                "reason" to reason, "wakeKey" to keyName(wakeKey), "pendingSearch" to pendingSearch,
+            )
+            scheduleColdAutoPlay(target, pendingSearch = pendingSearch, jimuForegroundFallback = true)
+            return true
+        }
         val launched = launchMusicApp(target)
         Logx.i(LogTags.MEDIA, "冷启动起播 → 拉起第三方 App", "reason" to reason, "target" to target, "launched" to launched)
-        if (launched) scheduleColdAutoPlay(target)
+        if (launched) scheduleColdAutoPlay(target, pendingSearch = pendingSearch)
         return launched
     }
 
     /** 拉起后短轮询等待目标会话就绪并自动起播（已起播则提前结束）。 */
-    private fun scheduleColdAutoPlay(target: String) {
+    private fun scheduleColdAutoPlay(
+        target: String,
+        pendingSearch: String = "",
+        jimuForegroundFallback: Boolean = false,
+    ) {
         val gen = ++coldPlayGen
-        val delays = longArrayOf(1_200L, 2_600L, 4_500L, 6_500L)
+        val delays = longArrayOf(600L, 1_400L, 2_600L, 4_500L, 6_800L)
         delays.forEachIndexed { idx, delayMs ->
             main.postDelayed({
                 if (gen != coldPlayGen) return@postDelayed
-                val c = controllableController()
-                if (c != null && c.packageName == target) {
+                var c = if (JimuMediaSource.isPackage(target)) {
+                    findLiveControllerForPackage(target)
+                } else {
+                    controllableController()?.takeIf { it.packageName == target }
+                }
+                if (c == null) {
+                    rescanNow()
+                    c = if (JimuMediaSource.isPackage(target)) {
+                        findLiveControllerForPackage(target)
+                    } else {
+                        controllableController()?.takeIf { it.packageName == target }
+                    }
+                }
+                if (c != null) {
+                    if (pendingSearch.isNotBlank() && JimuMediaSource.isPackage(target)) {
+                        val ok = JimuMediaSource.playFromSearch(c, pendingSearch)
+                        Logx.i(
+                            LogTags.MEDIA, "冷启动自动起播：积木会话就绪，已下发 playFromSearch",
+                            "query" to pendingSearch, "ok" to ok,
+                        )
+                        if (ok) coldPlayGen++
+                        return@postDelayed
+                    }
                     val state = runCatching { c.playbackState?.state }.getOrNull()
                     if (state == PlaybackState.STATE_PLAYING) {
                         coldPlayGen++
@@ -2295,10 +2412,57 @@ class MusicSessionTracker private constructor() {
                         }
                         if (idx >= 1) QqBroadcast.sendControlBroadcast(ctx, MediaButtonTransport.ACTION_PLAY)
                     }
+                } else if (jimuForegroundFallback && idx == 1) {
+                    // 积木音乐后台拉起 1.4s 仍未见活跃会话（如强停后 FLAG_STOPPED 拦截首次广播）：
+                    // 降级拉起前台清除 FLAG_STOPPED，并在 900ms 后补发一次媒体键（带搜歌用 PAUSE 静默激活
+                    // 空队列 JimuMusicSession，泛播放用 PLAY），确保后续 2.6s/4.5s 轮询命中并下发 playFromSearch。
+                    val launched = launchMusicApp(target)
+                    val wakeKey = if (pendingSearch.isNotBlank()) {
+                        KeyEvent.KEYCODE_MEDIA_PAUSE
+                    } else {
+                        KeyEvent.KEYCODE_MEDIA_PLAY
+                    }
+                    Logx.i(
+                        LogTags.MEDIA, "冷启动自动起播：积木后台拉起超时，降级拉前台并排期补发激活键",
+                        "target" to target, "launched" to launched,
+                        "wakeKey" to keyName(wakeKey), "pendingSearch" to pendingSearch,
+                    )
+                    if (launched) {
+                        main.postDelayed({
+                            if (gen != coldPlayGen) return@postDelayed
+                            if (findLiveControllerForPackage(target) == null) {
+                                sendOrderedMediaButton(target, wakeKey)
+                                Logx.i(
+                                    LogTags.MEDIA, "冷启动自动起播：积木前台就绪后补发媒体激活键",
+                                    "target" to target, "wakeKey" to keyName(wakeKey),
+                                )
+                            }
+                        }, 900L)
+                    }
+                } else if (jimuForegroundFallback && idx == 3 && pendingSearch.isNotBlank()) {
+                    // 慢冷启二次补发 PAUSE，防止首次装机/慢加载超过 2.3s 尚未建好 PlaybackService
+                    sendOrderedMediaButton(target, KeyEvent.KEYCODE_MEDIA_PAUSE)
+                    Logx.i(
+                        LogTags.MEDIA, "冷启动自动起播：积木慢启二次补发 PAUSE 激活会话",
+                        "target" to target, "pendingSearch" to pendingSearch,
+                    )
                 } else if (idx == delays.lastIndex) {
-                    // 末次兜底：若目标仍未暴露 MediaSession，定向发一次媒体播放键
-                    sendOrderedMediaButton(target, KeyEvent.KEYCODE_MEDIA_PLAY)
-                    Logx.i(LogTags.MEDIA, "冷启动自动起播：末次兜底定向播放键", "target" to target)
+                    // 末次兜底：积木带关键词搜歌若仍无活跃会话，降级直达搜索页避免丢关键词；否则发定向播放键
+                    val ctx = appContext
+                    if (JimuMediaSource.isPackage(target) &&
+                        pendingSearch.isNotBlank() &&
+                        pendingSearch != JimuMediaSource.FAVORITE_SEARCH_QUERY &&
+                        ctx != null
+                    ) {
+                        val opened = JimuMediaSource.openSearch(ctx, pendingSearch)
+                        Logx.i(
+                            LogTags.MEDIA, "冷启动自动起播：积木末次兜底直达搜索页",
+                            "query" to pendingSearch, "ok" to opened,
+                        )
+                    } else {
+                        sendOrderedMediaButton(target, KeyEvent.KEYCODE_MEDIA_PLAY)
+                        Logx.i(LogTags.MEDIA, "冷启动自动起播：末次兜底定向播放键", "target" to target)
+                    }
                 }
             }, delayMs)
         }
@@ -2578,6 +2742,16 @@ class MusicSessionTracker private constructor() {
         // 播放态已经说明没有目标时不做枚举（省一次 binder，也避免无谓惊动系统服务）。
         val listed = if (MediaTargetLiveness.hasPlayableState(state)) isSessionListed(c) else false
         if (MediaTargetLiveness.isUsable(state, listed)) return c
+        // 第三方播放器（积木/网易云/汽水等）冷拉起后可能先推了有效 metadata 且 token 已在系统
+        // active 列表里，但尚未开始播放导致 playbackState == null；只要 token 仍在系统 active
+        // 会话列表里且为积木或带有效 metadata 即视为真存活（强停后 isSessionListed 为 false，
+        // 仍安全判死、不违背 BUG-20261203-02）。
+        if (state == null &&
+            (JimuMediaSource.isPackage(c.packageName) || hasMetadata(runCatching { c.metadata }.getOrNull())) &&
+            isSessionListed(c)
+        ) {
+            return c
+        }
 
         Logx.w(
             LogTags.MEDIA, "缓存的会话已失效，清除且不再下发",
@@ -3455,8 +3629,8 @@ class MusicSessionTracker private constructor() {
      */
     private fun routeSkipWithoutSession(action: String, source: String): Boolean {
         val rawTarget = MediaBridgeRoute.target(source, lastMusicPkg)
-        // lastMusicPkg 可能是上一次绑定过的车机自带音源；只对它认识的桥接来源下命令。
-        val target = if (MediaBridgePolicy.isBridgeable(rawTarget)) rawTarget else ""
+        // lastMusicPkg 可能是上一次绑定过的车机自带音源；只对它认识的桥接/自桥接来源下命令。
+        val target = if (MediaBridgePolicy.acceptsControl(rawTarget)) rawTarget else ""
         val installed = target.isNotEmpty() && isPackageInstalled(target)
         val route = MediaBridgeRoute.route(false, target, installed)
         val now = SystemClock.uptimeMillis()

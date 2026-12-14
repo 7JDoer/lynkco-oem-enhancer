@@ -509,6 +509,7 @@ class OemQuickAppsCard(
             "com.autonavi.amapautp.yh",
             "com.tencent.qqmusiccar",
             "com.netease.cloudmusic.iot",
+            "com.uestcit.jimu.music",
             "com.ximalaya.ting.android.car",
             "com.ecarx.mycar",
             "com.ecarx.settings",

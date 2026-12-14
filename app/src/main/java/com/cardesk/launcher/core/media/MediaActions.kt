@@ -331,6 +331,10 @@ object MediaActions {
         // 会话实测 `custom actions=[]`、`PlaybackState` 也没有模式字段
         // → **按钮隐藏**。
         SodaMediaSource.PACKAGE to Caps(favorite = true, playMode = false),
+        // 积木音乐：标准 MediaSession 心形评分（onSetRating + METADATA_KEY_USER_RATING）支持收藏；
+        // 播放模式仅在内置的 ecarx JimuMusicClient.onLoopModeChange 里实现，MediaSession 无对外入口，
+        // 卡片隐藏模式按钮（语音/原车切模式由积木音乐自身 MediaCenter 客户端承接）。
+        JimuMediaSource.PACKAGE to Caps(favorite = true, playMode = false),
     )
 
     /**

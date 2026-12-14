@@ -466,7 +466,14 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             if (hit != null) launchApp(hit)
         }
         scenePage.onOpenMusic = {
-            val pkg = MusicController.get().track?.pkg?.takeIf { it.isNotBlank() } ?: "com.tencent.qqmusiccar"
+            val fallbackPkg = listOfNotNull(
+                MediaSources.PRIMARY_PACKAGES[prefs.musicSource],
+                MediaSources.PRIMARY_PACKAGES[prefs.defaultMusicSource],
+                "com.tencent.qqmusiccar",
+            ).firstOrNull { p ->
+                runCatching { context.packageManager.getLaunchIntentForPackage(p) != null }.getOrDefault(false)
+            } ?: "com.tencent.qqmusiccar"
+            val pkg = MusicController.get().track?.pkg?.takeIf { it.isNotBlank() } ?: fallbackPkg
             launchApp(pkg)
         }
         scenePage.onPlayPause = { MusicController.get().playPause("壁纸卡片页") }

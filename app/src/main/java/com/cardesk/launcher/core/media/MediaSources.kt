@@ -52,6 +52,7 @@ object MediaSources {
         Source("kugou", "酷狗音乐", 0xFFFF6A3D.toInt()),
         Source("kuwo", "酷我音乐", 0xFFFFB020.toInt()),
         Source("soda", "汽水音乐", 0xFF00B8D9.toInt()),
+        Source("jimu", "积木音乐", 0xFFEBC26C.toInt()),
         Source("local", "多媒体", 0xFFA855F7.toInt()),
         Source("generic", "通用音乐", 0xFFEC4899.toInt()),
         Source("bluetooth", "蓝牙音乐", 0xFF2F7BFF.toInt()),
@@ -83,6 +84,7 @@ object MediaSources {
         "kugou" to listOf("com.kugou.android.auto"),
         "kuwo" to listOf("cn.kuwo.kwmusiccarclone", "cn.kuwo.kwmusiccar"),
         "soda" to listOf("com.luna.music.car"),
+        "jimu" to listOf(JimuMediaSource.PACKAGE),
     )
 
     /** 每个来源 id 的首选包（会话追踪按包名反查来源时用）。 */
@@ -92,6 +94,7 @@ object MediaSources {
         "kugou" to "com.kugou.android.auto",
         "kuwo" to "cn.kuwo.kwmusiccar",
         "soda" to "com.luna.music.car",
+        "jimu" to JimuMediaSource.PACKAGE,
     )
 
     /**
@@ -113,6 +116,7 @@ object MediaSources {
         "cn.kuwo.kwmusiccarclone",
         "com.netease.cloudmusic.iot",
         "com.luna.music.car",
+        JimuMediaSource.PACKAGE,
     )
 
     /** 选择一个来源后的结果，供 UI 层决定「启动 / 提示 / 仅切换显示」。 */
@@ -164,6 +168,7 @@ object MediaSources {
         label.startsWith("酷狗") -> FIXED_CANDIDATES.getValue("kugou")
         label.startsWith("酷我") -> FIXED_CANDIDATES.getValue("kuwo")
         label.startsWith("汽水") -> FIXED_CANDIDATES.getValue("soda")
+        label.startsWith("积木") -> FIXED_CANDIDATES.getValue("jimu")
         label.startsWith("多媒体") -> MULTIMEDIA_CANDIDATES
         label.startsWith("蓝牙") || label.startsWith("USB") -> MEDIA_CANDIDATES
         else -> emptyList() // 通用音乐：不锁定包
@@ -222,6 +227,7 @@ object MediaSources {
         "kugou" -> FIXED_CANDIDATES.getValue("kugou")
         "kuwo" -> FIXED_CANDIDATES.getValue("kuwo")
         "soda" -> FIXED_CANDIDATES.getValue("soda")
+        "jimu" -> FIXED_CANDIDATES.getValue("jimu")
         "local" -> MULTIMEDIA_CANDIDATES
         else -> emptyList()
     }
@@ -278,6 +284,7 @@ object MediaSources {
                 lower.contains("kugou") -> "酷狗音乐"
                 lower.contains("kuwo") -> "酷我音乐"
                 lower.contains("luna") || lower.contains("qishui") || lower.contains("soda") -> "汽水音乐"
+                lower.contains("jimu") -> "积木音乐"
                 lower.contains("wecarflow") || lower.contains("ecarx.multimedia") -> "多媒体"
                 lower.contains("bluetooth") || lower.contains("btmusic") -> "蓝牙音乐"
                 lower.contains("usb") || lower.contains("localmusic") -> "USB音乐"
@@ -301,6 +308,7 @@ object MediaSources {
                 lower.contains("kugou") -> "kugou"
                 lower.contains("kuwo") -> "kuwo"
                 lower.contains("luna") || lower.contains("qishui") || lower.contains("soda") -> "soda"
+                lower.contains("jimu") -> "jimu"
                 lower.contains("wecarflow") || lower.contains("ecarx.multimedia") -> "local"
                 lower.contains("bluetooth") || lower.contains("btmusic") -> "bluetooth"
                 lower.contains("usb") || lower.contains("localmusic") -> "usb"
