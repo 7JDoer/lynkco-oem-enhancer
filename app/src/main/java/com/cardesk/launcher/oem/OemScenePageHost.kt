@@ -56,7 +56,10 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
     MusicController.ActionStateListener {
 
     private val prefs = Prefs(context.applicationContext)
-    private val scenePage = ScenePage(context)
+    private val scenePage = ScenePage(context).apply {
+        // -1 页移除全部卡片，仅保留纯净壁纸 + 中央沉浸歌词 + 极简壁纸切换圆点
+        hideAllCards = true
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private var attached = false
     private var pageVisible = false

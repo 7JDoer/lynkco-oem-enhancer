@@ -31,12 +31,12 @@ enum class OemWidgetKind(
     VEHICLE_STATUS(
         providerPrefix = "com.cardesk.launcher.oem.widgets.OemVehicleStatusWidgetProvider",
         viewTag = "cardesk_oem_widget_vehicle_status",
-        label = "车况续航",
+        label = "车辆状态",
     ),
     CLIMATE(
         providerPrefix = "com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider",
         viewTag = "cardesk_oem_widget_climate",
-        label = "空调控制",
+        label = "车内环境与车控",
     ),
     QUICK_APPS(
         providerPrefix = "com.cardesk.launcher.oem.widgets.OemQuickAppsWidgetProvider",
@@ -51,7 +51,7 @@ enum class OemWidgetKind(
     TRIP_ENERGY(
         providerPrefix = "com.cardesk.launcher.oem.widgets.OemTripEnergyWidgetProvider",
         viewTag = "cardesk_oem_widget_trip_energy",
-        label = "行程能耗",
+        label = "续航与能耗",
     ),
     AMAP_PIP(
         providerPrefix = "com.cardesk.launcher.oem.widgets.OemAmapPipWidgetProvider",

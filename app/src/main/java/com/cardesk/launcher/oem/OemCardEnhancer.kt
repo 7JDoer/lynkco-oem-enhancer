@@ -2,14 +2,18 @@ package com.cardesk.launcher.oem
 
 import android.app.Activity
 import android.app.ActivityOptions
+import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetHostView
+import android.appwidget.AppWidgetManager
 import android.content.ComponentCallbacks
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Rect
@@ -68,11 +72,11 @@ import com.cardesk.launcher.core.media.MediaSources
 import com.cardesk.launcher.core.media.MusicController
 import com.cardesk.launcher.core.media.TrackInfo
 import com.cardesk.launcher.oem.widgets.OemAmapPipCard
-import com.cardesk.launcher.oem.widgets.OemClimateCard
+import com.cardesk.launcher.oem.widgets.OemCabinControlWidgetCard
 import com.cardesk.launcher.oem.widgets.OemClockWeatherCard
 import com.cardesk.launcher.oem.widgets.OemQuickAppsCard
-import com.cardesk.launcher.oem.widgets.OemTripEnergyCard
-import com.cardesk.launcher.oem.widgets.OemVehicleStatusCard
+import com.cardesk.launcher.oem.widgets.OemRangeEnergyWidgetCard
+import com.cardesk.launcher.oem.widgets.OemVehicleStateWidgetCard
 import com.cardesk.launcher.oem.widgets.OemWidgetKind
 import com.cardesk.launcher.core.update.AppUpdate
 import com.cardesk.launcher.core.update.R2Release
@@ -94,6 +98,7 @@ import com.cardesk.launcher.vehicle.VehicleController
 import com.cardesk.launcher.vehicle.VehicleInfo
 import com.cardesk.launcher.vehicle.VehicleSignalSampler
 import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * 方案 A：原车桌面（`ecarx.launcher3`）定点增强宿主。
@@ -156,6 +161,7 @@ object OemCardEnhancer {
 
     fun isDockGlassOverlayEnabled(): Boolean = dockRroEnabled
 
+    private const val VEHICLE_PAGE_SCREEN_ID = 9000L
     private const val SCENE_PAGE_SCREEN_ID = 9001L
     private const val SPLIT_HOME_SCREEN_ID = 9002L
 
@@ -191,6 +197,35 @@ object OemCardEnhancer {
     private val activeCustomHostByKind = HashMap<OemWidgetKind, WeakReference<AppWidgetHostView>>()
     private const val PREF_FILE_OEM_WIDGET = "cardesk_oem_widget_prefs"
     private const val PREF_AMAP_PIP_SPAN_X = "oem_amap_pip_span_x"
+    private const val PREF_VEHICLE_SCREEN_SEEDED = "oem_vehicle_screen_seeded_v1"
+    private const val PREF_VEHICLE_SCREEN_ID = "oem_vehicle_screen_id"
+    private const val OEM_APPWIDGET_HOST_ID = 1024
+
+    private val vehicleInfoListeners = CopyOnWriteArraySet<(VehicleInfo) -> Unit>()
+    @Volatile
+    private var latestVehicleInfo: VehicleInfo = VehicleInfo()
+
+    fun latestVehicleInfoSnapshot(): VehicleInfo {
+        val snap = runCatching { VehicleSignalSampler.snapshot() }.getOrNull()
+        if (snap != null) latestVehicleInfo = snap
+        return latestVehicleInfo
+    }
+
+    fun addVehicleInfoListener(listener: (VehicleInfo) -> Unit) {
+        vehicleInfoListeners.add(listener)
+    }
+
+    fun removeVehicleInfoListener(listener: (VehicleInfo) -> Unit) {
+        vehicleInfoListeners.remove(listener)
+    }
+
+    private fun readSeededVehicleScreenId(ctx: Context?): Long {
+        val c = ctx ?: backendContext ?: launcherActivityRef?.get() ?: return -1L
+        return runCatching {
+            c.applicationContext.getSharedPreferences(PREF_FILE_OEM_WIDGET, Context.MODE_PRIVATE)
+                .getLong(PREF_VEHICLE_SCREEN_ID, -1L)
+        }.getOrDefault(-1L)
+    }
 
     private fun readAmapPipSpanX(ctx: Context?): Int {
         val c = ctx ?: backendContext ?: launcherActivityRef?.get() ?: return 2
@@ -254,8 +289,12 @@ object OemCardEnhancer {
                     // 仅读后台采样线程已就绪的快照，严禁在主线程同步触发 Binder 轮询导致首帧/切页卡顿
                     val info = VehicleSignalSampler.snapshot()
                     if (info != null) {
+                        latestVehicleInfo = info
                         activeScenePageRef?.get()?.updateVehicleInfo(info)
                         activeVehiclePageRef?.get()?.bind(info)
+                        for (listener in vehicleInfoListeners) {
+                            runCatching { listener(info) }
+                        }
                         syncDoorAlert(activity, info)
                     }
                 }.onFailure {
@@ -301,8 +340,9 @@ object OemCardEnhancer {
         runCatching {
             val provider = readFieldAny(widgetInfo, "providerName", "OooOOo") as? ComponentName
                 ?: readFieldByType(widgetInfo, ComponentName::class.java) ?: return
-            if (OemWidgetKind.fromComponent(provider) == OemWidgetKind.AMAP_PIP) {
-                val wantSpanX = readAmapPipSpanX(null)
+            val kind = OemWidgetKind.fromComponent(provider)
+            if (kind == OemWidgetKind.AMAP_PIP || kind == OemWidgetKind.VEHICLE_STATUS) {
+                val wantSpanX = if (kind == OemWidgetKind.AMAP_PIP) readAmapPipSpanX(null) else 2
                 val curCellX = (readFieldAny(widgetInfo, "cellX", "OooO0o0") as? Int) ?: 0
                 val clampedCellX = if (wantSpanX >= 2) curCellX.coerceIn(0, 1) else curCellX.coerceIn(0, 2)
                 if (clampedCellX != curCellX) {
@@ -311,7 +351,7 @@ object OemCardEnhancer {
                 writeIntFieldAny(widgetInfo, 0, "cellY", "OooO0o")
                 writeIntFieldAny(widgetInfo, wantSpanX, "spanX", "OooO0oO")
                 writeIntFieldAny(widgetInfo, 2, "spanY", "OooO0oo")
-                Log.i(TAG, "ensured standalone Amap PIP widget span: cellX=$clampedCellX span=${wantSpanX}x2")
+                Log.i(TAG, "ensured wide widget span (${kind.name}): cellX=$clampedCellX span=${wantSpanX}x2")
             }
         }.onFailure {
             Log.w(TAG, "prepareWidgetLayout failed", it)
@@ -335,7 +375,7 @@ object OemCardEnhancer {
             var removed = 0
             while (iterator.hasNext()) {
                 val id = (iterator.next() as? Number)?.toLong()
-                if (id == SCENE_PAGE_SCREEN_ID || id == SPLIT_HOME_SCREEN_ID) {
+                if (id == VEHICLE_PAGE_SCREEN_ID || id == SCENE_PAGE_SCREEN_ID || id == SPLIT_HOME_SCREEN_ID) {
                     iterator.remove()
                     removed++
                 }
@@ -383,12 +423,14 @@ object OemCardEnhancer {
                     ((readFieldAny(widgetInfo, "spanY", "OooO0oo") as? Int) == 1)
                 if (customKind == OemWidgetKind.AMAP_PIP) {
                     val wantSpanX = readAmapPipSpanX(hostCtx)
-                    applyPipHostViewSpan(widgetInfo, hostView, wantSpanX)
+                    applyWideHostViewSpan(widgetInfo, hostView, wantSpanX, "AMAP_PIP")
                     val fixedCellX = (readFieldAny(widgetInfo, "cellX", "OooO0o0") as? Int) ?: cellX
                     if (screenId >= 0L) {
                         navSplitScreenId = screenId
                         navPipCellX = if (wantSpanX >= 2) fixedCellX.coerceIn(0, 1) else fixedCellX.coerceIn(0, 2)
                     }
+                } else if (customKind == OemWidgetKind.VEHICLE_STATUS) {
+                    applyWideHostViewSpan(widgetInfo, hostView, 2, "VEHICLE_STATUS")
                 }
                 attachCustomLibraryCard(hostView, hostCtx, activity, customKind, widgetInfo, compact1x1)
             }
@@ -401,9 +443,9 @@ object OemCardEnhancer {
     }
 
     /**
-     * 将独立「高德画中画」卡片调整为目标跨度（支持 `1×2` ↔ `2×2` 切换）。
+     * 将宽幅自研卡片（高德画中画 `1×2`/`2×2` 或车辆状态 `2×2`）调整为目标跨度。
      */
-    private fun applyPipHostViewSpan(widgetInfo: Any, hostView: AppWidgetHostView, wantSpanX: Int) {
+    private fun applyWideHostViewSpan(widgetInfo: Any, hostView: AppWidgetHostView, wantSpanX: Int, kindLabel: String) {
         val targetX = if (wantSpanX == 1) 1 else 2
         runCatching {
             val curCellX = (readFieldAny(widgetInfo, "cellX", "OooO0o0") as? Int) ?: 0
@@ -427,10 +469,10 @@ object OemCardEnhancer {
                 (hostView.parent as? View)?.requestLayout()
                 (hostView.parent?.parent as? View)?.requestLayout()
                 hostView.invalidate()
-                Log.i(TAG, "applied AMAP_PIP hostView layoutParams to ${targetX}x2 at cellX=$fixedLpX")
+                Log.i(TAG, "applied $kindLabel hostView layoutParams to ${targetX}x2 at cellX=$fixedLpX")
             }
         }.onFailure {
-            Log.w(TAG, "applyPipHostViewSpan($targetX) failed", it)
+            Log.w(TAG, "applyWideHostViewSpan($kindLabel, $targetX) failed", it)
         }
     }
 
@@ -699,19 +741,26 @@ object OemCardEnhancer {
         val workspace = findViewByClassName(decor, OemTargetProfile.workspaceClassName) as? ViewGroup ?: return false
         val getIdx = findMethodAny(workspace.javaClass, arrayOf("getPageIndexForScreenId", "o000o00"), Long::class.javaPrimitiveType)
             ?: return false
-        val existingIdx = (getIdx.invoke(workspace, SCENE_PAGE_SCREEN_ID) as? Int) ?: -1
-        val existingHost = if (existingIdx >= 0) findScenePageHost(workspace) else null
-        if (existingHost != null) {
-            activeScenePageRef = WeakReference(existingHost)
-            hookWorkspaceScrollForPip(workspace)
-            syncPipWithWorkspace(workspace)
-            return true
-        }
         val getScreen = findMethodAny(
             workspace.javaClass,
             arrayOf("getScreenWithId", "oooo00o"),
             Long::class.javaPrimitiveType,
         )
+        val existingIdx = (getIdx.invoke(workspace, SCENE_PAGE_SCREEN_ID) as? Int) ?: -1
+        val existingHost = if (existingIdx >= 0) findScenePageHost(workspace) else null
+        if (existingHost != null) {
+            activeScenePageRef = WeakReference(existingHost)
+            seedEditableVehicleScreenIfNeeded(activity)
+            hookWorkspaceScrollForPip(workspace)
+            syncPipWithWorkspace(workspace)
+            return true
+        }
+        // 首次升级/安装时，一次性在原厂 launcher.db 写入可自由编辑的 -2 屏（screenRank=0）与 3 张原生车辆 AppWidget；
+        // 若刚写入并已触发原厂重新加载，则等待加载完成后再挂载 -1 屏。
+        if (seedEditableVehicleScreenIfNeeded(activity)) {
+            return true
+        }
+
         // 原车重建桌面时，可能把我们注入的虚拟屏号一起从 `workspaceScreens` 表恢复出来，
         // 而恢复出来的只是一张**没有任何子 View 的空 CellLayout** —— 场景页宿主不会自动回来。
         // 这里必须复用这张空屏并重新填充场景页宿主；若直接跳过，首页就是一片空白，
@@ -720,13 +769,15 @@ object OemCardEnhancer {
             Log.i(TAG, "scene page screen $SCENE_PAGE_SCREEN_ID restored empty, re-filling host")
             getScreen?.invoke(workspace, SCENE_PAGE_SCREEN_ID) as? ViewGroup ?: return false
         } else {
-            // 壁纸歌词页固定作为负一屏（index=0），高德导航画中画页作为默认第 1 屏（index=1）
+            val vehicleScreenId = readSeededVehicleScreenId(activity)
+            val vehicleIdx = if (vehicleScreenId >= 0L) (getIdx.invoke(workspace, vehicleScreenId) as? Int) ?: -1 else -1
+            val sceneInsertIdx = if (vehicleIdx >= 0) vehicleIdx + 1 else 0
             findMethodAny(
                 workspace.javaClass,
                 arrayOf("insertNewWorkspaceScreen", "o000oo0"),
                 Long::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType,
-            )?.invoke(workspace, SCENE_PAGE_SCREEN_ID, 0) ?: return false
+            )?.invoke(workspace, SCENE_PAGE_SCREEN_ID, sceneInsertIdx) ?: return false
             getScreen?.invoke(workspace, SCENE_PAGE_SCREEN_ID) as? ViewGroup ?: return false
         }
         cellLayout.setPadding(0, 0, 0, 0)
@@ -773,8 +824,182 @@ object OemCardEnhancer {
         val defaultIdx = resolveNavDefaultPageIndex(workspace)
         hookWorkspaceScrollForPip(workspace)
         syncPipWithWorkspace(workspace)
-        Log.i(TAG, "mounted CarDesk ScenePage at page-0 (minus-1, screen=$SCENE_PAGE_SCREEN_ID), defaultPage=$defaultIdx, pages=${workspace.childCount}")
+        Log.i(TAG, "mounted CarDesk -1 ScenePage ($SCENE_PAGE_SCREEN_ID), vehicleScreen=${readSeededVehicleScreenId(activity)}, defaultPage=$defaultIdx, pages=${workspace.childCount}")
         return true
+    }
+
+    /**
+     * 方案 A：一次性在原厂 `launcher.db` 初始化真正可编辑的 `-2` 屏（`screenRank = 0`），
+     * 放入 3 张独立原生桌面 AppWidget：
+     * - 车辆状态（`2×2`，`cellX=0, cellY=0`）
+     * - 续航与能耗（`1×1`，`cellX=2, cellY=0`，支持原厂编辑态 `1×1 ↔ 1×2` 缩放）
+     * - 车内环境与车控（`1×1`，`cellX=2, cellY=1`，支持原厂编辑态 `1×1 ↔ 1×2` 缩放）
+     *
+     * 仅执行一次（写入 SharedPreferences 标记后不再干扰用户的任何删除/移动/排版修改）。
+     * 返回 `true` 表示本次刚写入并已触发重新加载。
+     */
+    private fun seedEditableVehicleScreenIfNeeded(activity: Activity): Boolean {
+        val appCtx = activity.applicationContext
+        val sp = appCtx.getSharedPreferences(PREF_FILE_OEM_WIDGET, Context.MODE_PRIVATE)
+        if (sp.getBoolean(PREF_VEHICLE_SCREEN_SEEDED, false)) return false
+        val dbFile = appCtx.getDatabasePath("launcher.db")
+        if (!dbFile.exists()) return false
+
+        return runCatching {
+            val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READWRITE)
+            try {
+                // 等待原厂工作区完成首启建表与默认屏写入
+                val screenCount = db.rawQuery("SELECT COUNT(*) FROM workspaceScreens", null).use { c ->
+                    if (c.moveToFirst()) c.getInt(0) else 0
+                }
+                if (screenCount <= 0) return@runCatching false
+
+                // 若用户已手动添加过任一张新版车辆卡片，直接记下所在屏并标记已初始化，不重复添加
+                val existingScreenId = db.rawQuery(
+                    "SELECT screen FROM favorites WHERE appWidgetProvider LIKE ? OR appWidgetProvider LIKE ? OR appWidgetProvider LIKE ? LIMIT 1",
+                    arrayOf(
+                        "%OemVehicleStatusWidgetProvider%",
+                        "%OemTripEnergyWidgetProvider%",
+                        "%OemClimateWidgetProvider%",
+                    ),
+                ).use { c ->
+                    if (c.moveToFirst()) c.getLong(0) else -1L
+                }
+                if (existingScreenId >= 0L) {
+                    sp.edit()
+                        .putBoolean(PREF_VEHICLE_SCREEN_SEEDED, true)
+                        .putLong(PREF_VEHICLE_SCREEN_ID, existingScreenId)
+                        .apply()
+                    Log.i(TAG, "vehicle widgets already exist in launcher.db on screen=$existingScreenId, skip seeding")
+                    return@runCatching false
+                }
+
+                val pkg = appCtx.packageName
+                val specs = listOf(
+                    Triple(ComponentName(pkg, "${OemWidgetKind.VEHICLE_STATUS.providerPrefix}1x2"), Pair(0, 0), Pair(2, 2)),
+                    Triple(ComponentName(pkg, "${OemWidgetKind.TRIP_ENERGY.providerPrefix}1x1"), Pair(2, 0), Pair(1, 1)),
+                    Triple(ComponentName(pkg, "${OemWidgetKind.CLIMATE.providerPrefix}1x1"), Pair(2, 1), Pair(1, 1)),
+                )
+                val host = AppWidgetHost(appCtx, OEM_APPWIDGET_HOST_ID)
+                val awm = AppWidgetManager.getInstance(appCtx)
+                val allocated = mutableListOf<Pair<Int, Triple<ComponentName, Pair<Int, Int>, Pair<Int, Int>>>>()
+                for (spec in specs) {
+                    val wid = host.allocateAppWidgetId()
+                    val bound = runCatching { awm.bindAppWidgetIdIfAllowed(wid, spec.first) }.getOrDefault(false)
+                    if (!bound) {
+                        Log.w(TAG, "bindAppWidgetIdIfAllowed returned false for ${spec.first.flattenToShortString()} (wid=$wid)")
+                        host.deleteAppWidgetId(wid)
+                        allocated.forEach { runCatching { host.deleteAppWidgetId(it.first) } }
+                        return@runCatching false
+                    }
+                    allocated.add(wid to spec)
+                }
+
+                val wsCols = readTableColumns(db, "workspaceScreens")
+                val favCols = readTableColumns(db, "favorites")
+
+                val newScreenId: Long
+                db.beginTransaction()
+                try {
+                    val maxScreenId = db.rawQuery("SELECT MAX(_id) FROM workspaceScreens", null).use { c ->
+                        if (c.moveToFirst()) c.getLong(0) else 0L
+                    }
+                    newScreenId = (maxScreenId + 1L).coerceAtLeast(1L).let { id ->
+                        if (id in VEHICLE_PAGE_SCREEN_ID..SPLIT_HOME_SCREEN_ID) SPLIT_HOME_SCREEN_ID + 1L else id
+                    }
+                    // 所有桌面屏（container=-100）screenRank 后移 1 位，腾出最左 screenRank=0 给可编辑 -2 车辆屏
+                    if ("container" in wsCols) {
+                        db.execSQL("UPDATE workspaceScreens SET screenRank = screenRank + 1 WHERE container = -100")
+                    } else {
+                        db.execSQL("UPDATE workspaceScreens SET screenRank = screenRank + 1")
+                    }
+                    val wsValues = ContentValues().apply {
+                        put("_id", newScreenId)
+                        put("screenRank", 0)
+                        if ("container" in wsCols) put("container", -100)
+                        if ("modified" in wsCols) put("modified", System.currentTimeMillis())
+                    }
+                    db.insertOrThrow("workspaceScreens", null, wsValues)
+
+                    var nextFavId = db.rawQuery("SELECT MAX(_id) FROM favorites", null).use { c ->
+                        if (c.moveToFirst()) c.getLong(0) + 1L else 1L
+                    }.coerceAtLeast(1L)
+
+                    for ((wid, spec) in allocated) {
+                        val (cn, cell, span) = spec
+                        val fv = ContentValues().apply {
+                            put("_id", nextFavId++)
+                            put("container", -100)
+                            put("screen", newScreenId)
+                            put("cellX", cell.first)
+                            put("cellY", cell.second)
+                            put("spanX", span.first)
+                            put("spanY", span.second)
+                            put("itemType", 4)
+                            put("appWidgetId", wid)
+                            put("appWidgetProvider", cn.flattenToString())
+                            if ("restored" in favCols) put("restored", 0)
+                            if ("rank" in favCols) put("rank", 0)
+                            if ("profileId" in favCols) put("profileId", 0)
+                            if ("modified" in favCols) put("modified", System.currentTimeMillis())
+                        }
+                        db.insertOrThrow("favorites", null, fv)
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+
+                sp.edit()
+                    .putBoolean(PREF_VEHICLE_SCREEN_SEEDED, true)
+                    .putLong(PREF_VEHICLE_SCREEN_ID, newScreenId)
+                    .apply()
+                Logx.i(
+                    LogTags.HOME,
+                    "已一次性初始化原厂可编辑 -2 车辆信息屏与 3 张独立卡片",
+                    "screenId" to newScreenId,
+                    "widgets" to allocated.map { "${it.second.first.shortClassName}#${it.first}" },
+                )
+                triggerLauncherDbReload(activity)
+                true
+            } finally {
+                db.close()
+            }
+        }.onFailure {
+            Log.w(TAG, "seedEditableVehicleScreenIfNeeded failed", it)
+        }.getOrDefault(false)
+    }
+
+    private fun readTableColumns(db: SQLiteDatabase, table: String): Set<String> {
+        val cols = HashSet<String>()
+        db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0) cols.add(c.getString(nameIdx))
+            }
+        }
+        return cols
+    }
+
+    private fun triggerLauncherDbReload(activity: Activity) {
+        val reloaded = runCatching {
+            val appStateCls = Class.forName("ecarx.launcher3.LauncherAppState", false, activity.classLoader)
+            val appState = runCatching {
+                appStateCls.getMethod("getInstance", Context::class.java).invoke(null, activity.applicationContext)
+            }.getOrNull() ?: appStateCls.getMethod("getInstanceNoCreate").invoke(null)
+            val model = appState?.javaClass?.getMethod("getModel")?.invoke(appState)
+            model?.javaClass?.getMethod("forceReload")?.invoke(model)
+            model != null
+        }.getOrDefault(false)
+        if (reloaded) {
+            Log.i(TAG, "triggered LauncherModel.forceReload() after seeding -2 vehicle screen")
+            return
+        }
+        // E03 混淆版本无标准 forceReload 方法名：一次性冷重启桌面进程，让原厂从 launcher.db 完整加载新 -2 屏
+        Log.i(TAG, "forceReload unavailable (obfuscated target), scheduling one-time launcher process reload")
+        mainHandler.postDelayed({
+            runCatching { android.os.Process.killProcess(android.os.Process.myPid()) }
+        }, 250L)
     }
 
     /**
@@ -2678,13 +2903,18 @@ object OemCardEnhancer {
                 activeVehicleCardRef = WeakReference(it)
             }
             OemWidgetKind.MUSIC_LYRIC -> OemMediaCard(ctx, night, compact = compact1x1)
-            OemWidgetKind.VEHICLE_STATUS -> OemVehicleStatusCard(ctx, night) {
-                openVehicleDetail(activity ?: ctx)
-            }
-            OemWidgetKind.CLIMATE -> OemClimateCard(ctx, night)
+            OemWidgetKind.VEHICLE_STATUS -> OemVehicleStateWidgetCard(
+                context = ctx,
+                initialNight = night,
+                onTrigger360 = { triggerCamera360Direct(ctx) },
+                onOpenVehicleDetail = { openVehicleDetail(activity ?: ctx) },
+            )
+            OemWidgetKind.CLIMATE -> OemCabinControlWidgetCard(ctx, night)
             OemWidgetKind.QUICK_APPS -> OemQuickAppsCard(ctx, night)
             OemWidgetKind.CLOCK_WEATHER -> OemClockWeatherCard(ctx, night)
-            OemWidgetKind.TRIP_ENERGY -> OemTripEnergyCard(ctx, night)
+            OemWidgetKind.TRIP_ENERGY -> OemRangeEnergyWidgetCard(ctx, night) {
+                openVehicleDetail(activity ?: ctx)
+            }
             OemWidgetKind.AMAP_PIP -> {
                 val pkg = detectAmapPackage(ctx) ?: "com.autonavi.amapauto"
                 val initSpanX = readAmapPipSpanX(ctx)
@@ -2694,7 +2924,7 @@ object OemCardEnhancer {
                     activePipPkg = pkg
                     pipCard.onToggleSpan = { nextSpanX ->
                         saveAmapPipSpanX(ctx, nextSpanX)
-                        applyPipHostViewSpan(widgetInfo, hostView, nextSpanX)
+                        applyWideHostViewSpan(widgetInfo, hostView, nextSpanX, "AMAP_PIP")
                         pipCard.postDelayed({ pipCard.pipSurface.notifyLocationChanged() }, 150L)
                         Logx.i(LogTags.HOME, "切换高德画中画卡片尺寸", "span" to "${nextSpanX}x2")
                     }
@@ -2730,8 +2960,13 @@ object OemCardEnhancer {
             }
         }
 
-        // 1×1 紧凑模式下，除自带原生 1×1 布局的 MUSIC_LYRIC 和 AMAP_PIP 外，其余用无滚动条 ScrollView 包裹
-        val card: View = if (compact1x1 && kind != OemWidgetKind.AMAP_PIP && kind != OemWidgetKind.MUSIC_LYRIC) {
+        // 1×1 紧凑模式下，除自带原生 1×1 / 2×2 布局的卡片外，其余用无滚动条 ScrollView 包裹
+        val nativeFit = kind == OemWidgetKind.AMAP_PIP ||
+            kind == OemWidgetKind.MUSIC_LYRIC ||
+            kind == OemWidgetKind.VEHICLE_STATUS ||
+            kind == OemWidgetKind.TRIP_ENERGY ||
+            kind == OemWidgetKind.CLIMATE
+        val card: View = if (compact1x1 && !nativeFit) {
             android.widget.ScrollView(ctx).apply {
                 isVerticalScrollBarEnabled = false
                 isFillViewport = true
@@ -2750,8 +2985,21 @@ object OemCardEnhancer {
             tag = kind.viewTag
         }
 
-        val insetH = dpInt(ctx, if (kind == OemWidgetKind.AMAP_PIP) 12 else if (compact1x1) 14 else 20)
-        val insetV = dpInt(ctx, if (compact1x1) 14 else 20)
+        val insetH = dpInt(
+            ctx,
+            when {
+                kind == OemWidgetKind.AMAP_PIP || kind == OemWidgetKind.VEHICLE_STATUS -> 12
+                compact1x1 -> 14
+                else -> 20
+            },
+        )
+        val insetV = dpInt(
+            ctx,
+            when {
+                kind == OemWidgetKind.VEHICLE_STATUS || compact1x1 -> 14
+                else -> 20
+            },
+        )
         hostView.addView(
             card,
             FrameLayout.LayoutParams(

@@ -1593,17 +1593,26 @@ class ScenePage(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
+    /** 纯净歌词壁纸模式（原车桌面 -1 页）：隐藏全部卡片，仅保留中央大字歌词与壁纸切换圆点。 */
+    var hideAllCards: Boolean = false
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         com.cardesk.launcher.core.StartupTrace.markOnce("draw:scene")
         hits.clear()
-        drawGuide(canvas)
-        drawWeather(canvas)
-        // 天气下面那张「行程数据」卡挪到底部卡片行，这里不再画。
-        // 右侧车况卡有自己的开关（`showCarStatusCard`），关掉时整张卡不画。
-        drawCarStatusCard(canvas)
+        if (!hideAllCards) {
+            drawGuide(canvas)
+            drawWeather(canvas)
+            // 天气下面那张「行程数据」卡挪到底部卡片行，这里不再画。
+            // 右侧车况卡有自己的开关（`showCarStatusCard`），关掉时整张卡不画。
+            drawCarStatusCard(canvas)
+        }
         drawCenterLyric(canvas)
-        drawBottomCards(canvas)
+        if (!hideAllCards) {
+            drawBottomCards(canvas)
+        } else {
+            cardRects.clear()
+        }
         drawWallpaperHint(canvas)
     }
 

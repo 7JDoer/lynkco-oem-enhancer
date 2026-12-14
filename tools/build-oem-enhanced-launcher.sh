@@ -478,7 +478,7 @@ extra_components_xml = """
     <receiver
         android:name="com.cardesk.launcher.oem.widgets.OemVehicleStatusWidgetProvider1x2"
         android:exported="true"
-        android:label="车况续航">
+        android:label="车辆状态">
         <intent-filter>
             <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
         </intent-filter>
@@ -486,22 +486,11 @@ extra_components_xml = """
             android:name="android.appwidget.provider"
             android:resource="@xml/oem_widget_vehicle_status_1x2" />
     </receiver>
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemVehicleStatusWidgetProvider1x1"
-        android:exported="true"
-        android:label="车况续航">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_vehicle_status_1x1" />
-    </receiver>
 
     <receiver
         android:name="com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider1x2"
         android:exported="true"
-        android:label="空调控制">
+        android:label="车内环境与车控">
         <intent-filter>
             <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
         </intent-filter>
@@ -512,7 +501,7 @@ extra_components_xml = """
     <receiver
         android:name="com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider1x1"
         android:exported="true"
-        android:label="空调控制">
+        android:label="车内环境与车控">
         <intent-filter>
             <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
         </intent-filter>
@@ -570,7 +559,7 @@ extra_components_xml = """
     <receiver
         android:name="com.cardesk.launcher.oem.widgets.OemTripEnergyWidgetProvider1x2"
         android:exported="true"
-        android:label="行程能耗">
+        android:label="续航与能耗">
         <intent-filter>
             <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
         </intent-filter>
@@ -581,7 +570,7 @@ extra_components_xml = """
     <receiver
         android:name="com.cardesk.launcher.oem.widgets.OemTripEnergyWidgetProvider1x1"
         android:exported="true"
-        android:label="行程能耗">
+        android:label="续航与能耗">
         <intent-filter>
             <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
         </intent-filter>
