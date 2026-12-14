@@ -143,6 +143,10 @@ private object SignalTrace {
     var tripFuel: Double? = null
 }
 
+private const val DRIVE_MODE_FAIL_RETRY_MS = 10_000L
+@Volatile
+private var driveModeFailNextTryAt = 0L
+
 /** 当前网关能给出的车辆概览；真车通道暂时只提供温度/续航这类基础项。 */
 fun currentVehicleInfo(): VehicleInfo {
     val gw = try {
@@ -210,12 +214,24 @@ fun currentVehicleInfo(): VehicleInfo {
             val range = sensorRange ?: (if (signalsReady) EcarxSignals.rangeKm() ?: -1 else -1)
             // 驾驶模式：文档口径先读一参 `getFunctionValue(0x22010100)`，
             // 读不到再退带 zone 的两参（部分固件只实现后者）。
-            driveModeRaw = try {
-                gw.readFunction(DriveMode.FUNCTION_DRIVE_MODE_SELECT)
-                    ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, 0)
-                    ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, DriveMode.ZONE)
-            } catch (e: Throwable) {
+            // 读不到时退避 10s，避免每轮连续触发 3 次失败 Binder 调用与 CarFunctionValueImpl 错误日志刷屏。
+            val nowMs = System.currentTimeMillis()
+            driveModeRaw = if (nowMs < driveModeFailNextTryAt) {
                 null
+            } else {
+                val raw = try {
+                    gw.readFunction(DriveMode.FUNCTION_DRIVE_MODE_SELECT)
+                        ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, 0)
+                        ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, DriveMode.ZONE)
+                } catch (e: Throwable) {
+                    null
+                }
+                if (raw == null) {
+                    driveModeFailNextTryAt = nowMs + DRIVE_MODE_FAIL_RETRY_MS
+                } else {
+                    driveModeFailNextTryAt = 0L
+                }
+                raw
             }
             val driveMode = driveModeRaw?.let { DriveMode.currentShortLabel(it) }
             // 胎压：AdaptAPI 的 TPMS 通道

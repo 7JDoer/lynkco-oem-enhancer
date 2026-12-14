@@ -537,15 +537,18 @@ object EcarxSignals {
         lastGearProbeAt = 0L
     }
 
+    private var rangeFailNextTryAt = 0L
+
     /** 剩余续航（km）：SCR_DST_TO_EMPTY → DST_TO_EMPTY → PHEV DTE。 */
     fun rangeKm(): Int? {
+        val now = System.currentTimeMillis()
+        if (now < rangeFailNextTryAt) return null
         val sm = signalManager
         if (sm != null) {
             for (id in intArrayOf(SIG_SCR_DST_TO_EMPTY, SIG_DST_TO_EMPTY)) {
                 readInt(sm, id)?.let {
                     if (it in 0..2000) {
-                        // 排障场景：续航读不到时，要能看出「是哪个信号 id 没值」。
-                        Logx.d(LogTags.SIGNAL, "读取续航信号", "signalId" to id, "value" to it)
+                        rangeFailNextTryAt = 0L
                         return it
                     }
                 }
@@ -556,11 +559,12 @@ object EcarxSignals {
                 val v = runCatching { pm.javaClass.getMethod(name).invoke(pm) }.getOrNull()
                 val asInt = (v as? Int) ?: (v as? Float)?.toInt() ?: (v as? Double)?.toInt()
                 if (asInt != null && asInt in 0..2000) {
-                    Logx.d(LogTags.SIGNAL, "读取续航（PHEV）", "method" to name, "value" to asInt)
+                    rangeFailNextTryAt = 0L
                     return asInt
                 }
             }
         }
+        rangeFailNextTryAt = now + DIRECT_RETRY_MS
         Logx.d(LogTags.SIGNAL, "续航读取失败", "signalReady" to (sm != null), "phevReady" to (phevManager != null))
         return null
     }

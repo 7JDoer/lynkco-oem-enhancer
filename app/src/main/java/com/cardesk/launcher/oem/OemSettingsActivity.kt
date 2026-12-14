@@ -416,6 +416,23 @@ class OemSettingsActivity : Activity() {
     private fun showSceneQuickAppsDialog(pal: Palette) {
         val store = SceneQuickApps.PrefsStore(prefs)
         val dialog = SceneQuickAppsDialog(this, pal, store)
+        dialog.onRequestPicker = { slotIndex, currentPkg ->
+            val picker = com.cardesk.launcher.ui.dialogs.AppPickerDialog(
+                this,
+                pal,
+                multiSelect = false,
+                preselected = if (currentPkg.isEmpty()) emptySet() else setOf(currentPkg),
+                title = "选择快捷应用",
+                hintText = "点一下即把这个应用放进桌面「快捷应用」第 ${slotIndex + 1} 槽位",
+            )
+            picker.onPicked = { picked ->
+                val pkg = picked.firstOrNull().orEmpty()
+                dialog.applyPicked(slotIndex, pkg)
+                closeDialog(picker)
+            }
+            picker.onClose = { closeDialog(picker) }
+            showDialog(picker)
+        }
         dialog.onClose = { closeDialog(dialog) }
         dialog.onChanged = {
             OemCardEnhancer.refreshWallpaperAndCards()

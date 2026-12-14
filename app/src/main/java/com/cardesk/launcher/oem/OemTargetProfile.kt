@@ -42,11 +42,11 @@ object OemTargetProfile {
     }
 
     fun isNavWidgetPackage(pkg: String): Boolean =
-        pkg == "ecarx.naviservice" || pkg.startsWith("com.autonavi.")
+        pkg == "ecarx.naviservice" || pkg == "com.ecarx.naviwidget" || pkg.startsWith("com.autonavi.")
 
     fun isMediaSlotPackage(pkg: String): Boolean = when (targetId) {
-        "e03" -> pkg == "ecarx.calendar"
-        else -> pkg == "ecarx.calendar"
+        "e03" -> pkg == "ecarx.xsf.widget" || pkg == "ecarx.calendar"
+        else -> pkg == "ecarx.calendar" || pkg == "ecarx.xsf.widget"
     }
 
     fun isVehicleSlotPackage(pkg: String): Boolean = when (targetId) {

@@ -119,7 +119,9 @@ object PipResumeWake {
         } else {
             null
         }
-        val chosen = matched ?: onOurs.first()
+        // 明确指定了 pkg 时绝不兜底选异包名栈（如 QQ 音乐 / AppPane），防止误唤醒其它应用到画中画里。
+        val chosen = if (pkg.isNotBlank()) matched else onOurs.first()
+        if (chosen == null) return null
         return PickedStack(
             stackId = chosen.stackId,
             topTaskId = chosen.taskIds.lastOrNull(),

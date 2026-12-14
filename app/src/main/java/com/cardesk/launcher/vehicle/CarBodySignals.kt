@@ -37,11 +37,14 @@ import com.cardesk.launcher.core.log.Logx
  */
 object CarBodySignals {
 
-    /** 门 / 窗缓存时长（毫秒）。 */
-    const val CACHE_MS = 900L
+    /** 门 / 窗缓存时长（毫秒）：覆盖同轮多次降级读取，避免单轮重复跨进程。 */
+    const val CACHE_MS = 1_500L
+
+    /** 属性读不到（当前机型未注册/不支持）时的重试退避间隔（毫秒）。 */
+    const val UNSUPPORTED_RETRY_MS = 30_000L
 
     /** 总里程缓存时长（毫秒）。 */
-    const val ODOMETER_CACHE_MS = 5_000L
+    const val ODOMETER_CACHE_MS = 10_000L
 
     /** 车外温度缓存时长（毫秒）。 */
     const val OUTSIDE_TEMP_CACHE_MS = 5_000L
@@ -57,16 +60,22 @@ object CarBodySignals {
     // 门 / 窗缓存
     private var windowCache: List<Boolean?>? = null
     private var windowCacheAt = 0L
+    private var windowNextTryAt = 0L
     private var doorCache: List<Boolean?>? = null
     private var doorCacheAt = 0L
+    private var doorNextTryAt = 0L
+    private var lastLoggedDoorSummary: String? = null
 
     // 引擎盖 / 后备箱缓存
     private var hoodTrunkCache: Pair<Boolean?, Boolean?>? = null
     private var hoodTrunkCacheAt = 0L
+    private var hoodTrunkNextTryAt = 0L
+    private var lastLoggedHoodTrunk: Pair<Boolean?, Boolean?>? = null
 
     // 里程缓存
     private var odometerCache: Int? = null
     private var odometerCacheAt = 0L
+    private var odometerNextTryAt = 0L
 
     // 车外温度缓存
     private var outsideTempCache: Float? = null
@@ -100,12 +109,16 @@ object CarBodySignals {
     fun invalidate() {
         windowCache = null
         windowCacheAt = 0L
+        windowNextTryAt = 0L
         doorCache = null
         doorCacheAt = 0L
+        doorNextTryAt = 0L
         hoodTrunkCache = null
         hoodTrunkCacheAt = 0L
+        hoodTrunkNextTryAt = 0L
         odometerCache = null
         odometerCacheAt = 0L
+        odometerNextTryAt = 0L
         outsideTempCache = null
         outsideTempCacheAt = 0L
         outsideTempNextTryAt = 0L
@@ -134,6 +147,7 @@ object CarBodySignals {
     fun readWindowsEach(): List<Boolean?>? {
         val now = System.currentTimeMillis()
         windowCache?.let { if (now - windowCacheAt < CACHE_MS) return it }
+        if (now < windowNextTryAt) return null
         // 属性号：这台车机上 AOSP 标准号与 ECARX 自己那份不一样，
         // 拿属性清单核对一下，用真正注册的那个（见 [CarProperties.resolvePropertyId]）。
         val propId = CarProperties.resolvePropertyId(VehicleIds.WINDOW_POS_CANDIDATES)
@@ -153,18 +167,17 @@ object CarBodySignals {
             }
         }
         if (!any) {
+            windowNextTryAt = now + UNSUPPORTED_RETRY_MS
             Logx.d(LogTags.SIGNAL, "车窗位置读不到", "prop" to "0x%08X".format(propId))
             return null
         }
-        val flags = VehicleStats.windowOpenFlagsEach(values) ?: return null
+        val flags = VehicleStats.windowOpenFlagsEach(values)
+        if (flags == null) {
+            windowNextTryAt = now + UNSUPPORTED_RETRY_MS
+            return null
+        }
         windowCache = flags
         windowCacheAt = now
-        Logx.d(
-            LogTags.SIGNAL,
-            "车窗位置",
-            "values" to values.joinToString(","),
-            "open" to flags.joinToString(",") { c -> c?.let { if (it) "开" else "关" } ?: "?" },
-        )
         return flags
     }
 
@@ -188,6 +201,7 @@ object CarBodySignals {
     fun readDoorsViaProperty(): List<Boolean?>? {
         val now = System.currentTimeMillis()
         doorCache?.let { if (now - doorCacheAt < CACHE_MS) return it }
+        if (now < doorNextTryAt) return null
         val propId = CarProperties.resolvePropertyId(VehicleIds.DOOR_POS_CANDIDATES)
         val roles = VehicleStats.areaRoles(
             areasOf(propId, VehicleIds.DOOR_AREAS),
@@ -204,16 +218,17 @@ object CarBodySignals {
             any = true
         }
         if (!any) {
+            doorNextTryAt = now + UNSUPPORTED_RETRY_MS
             Logx.d(LogTags.SIGNAL, "车门位置读不到", "prop" to "0x%08X".format(propId))
             return null
         }
         doorCache = out
         doorCacheAt = now
-        Logx.d(
-            LogTags.SIGNAL,
-            "车门位置",
-            "closed" to out.joinToString(",") { c -> c?.let { if (it) "关" else "开" } ?: "?" },
-        )
+        val summary = out.joinToString(",") { c -> c?.let { if (it) "关" else "开" } ?: "?" }
+        if (summary != lastLoggedDoorSummary) {
+            lastLoggedDoorSummary = summary
+            Logx.d(LogTags.SIGNAL, "车门位置", "closed" to summary)
+        }
         return out
     }
 
@@ -228,6 +243,7 @@ object CarBodySignals {
     fun readHoodTrunkViaProperty(): Pair<Boolean?, Boolean?>? {
         val now = System.currentTimeMillis()
         hoodTrunkCache?.let { if (now - hoodTrunkCacheAt < CACHE_MS) return it }
+        if (now < hoodTrunkNextTryAt) return null
         val propId = CarProperties.resolvePropertyId(VehicleIds.DOOR_POS_CANDIDATES)
         val roles = VehicleStats.areaRoles(
             areasOf(propId, VehicleIds.DOOR_AREAS),
@@ -236,19 +252,24 @@ object CarBodySignals {
         val hoodArea = roles.getOrNull(4)?.takeIf { it >= 0 }
         val trunkArea = roles.getOrNull(5)?.takeIf { it >= 0 }
         if (hoodArea == null && trunkArea == null) {
+            hoodTrunkNextTryAt = now + UNSUPPORTED_RETRY_MS
             Logx.d(LogTags.SIGNAL, "引擎盖/后备箱区域不可用", "areas" to areasOf(propId, VehicleIds.DOOR_AREAS).joinToString(","))
             return null
         }
         val hood = hoodArea?.let { VehicleStats.interpretDoorClosed(CarProperties.readNumber(propId, it)) }
         val trunk = trunkArea?.let { VehicleStats.interpretDoorClosed(CarProperties.readNumber(propId, it)) }
         if (hood == null && trunk == null) {
+            hoodTrunkNextTryAt = now + UNSUPPORTED_RETRY_MS
             Logx.d(LogTags.SIGNAL, "引擎盖/后备箱读不到")
             return null
         }
         val pair = hood to trunk
         hoodTrunkCache = pair
         hoodTrunkCacheAt = now
-        Logx.d(LogTags.SIGNAL, "引擎盖/后备箱", "hood" to hood, "trunk" to trunk)
+        if (pair != lastLoggedHoodTrunk) {
+            lastLoggedHoodTrunk = pair
+            Logx.d(LogTags.SIGNAL, "引擎盖/后备箱", "hood" to hood, "trunk" to trunk)
+        }
         return pair
     }
 
@@ -271,11 +292,13 @@ object CarBodySignals {
     fun readOdometerKm(): Int? {
         val now = System.currentTimeMillis()
         odometerCache?.let { if (now - odometerCacheAt < ODOMETER_CACHE_MS) return it }
+        if (now < odometerNextTryAt) return null
         var km = VehicleStats.odometerKm(CarProperties.readNumber(VehicleIds.PERF_ODOMETER, 0))
         if (km == null) {
             km = VehicleStats.odometerKm(CarProperties.readNumber(VehicleIds.ODOMETER, 0))
         }
         if (km == null) {
+            odometerNextTryAt = now + UNSUPPORTED_RETRY_MS
             Logx.d(LogTags.SIGNAL, "总里程读不到")
             return null
         }

@@ -42,10 +42,14 @@ import java.util.Locale
 
 private const val TAG = "OemLibraryCards"
 
-private fun dp(ctx: Context, value: Int): Float =
-    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), ctx.resources.displayMetrics)
+private fun designScale(ctx: Context): Float {
+    val w = ctx.resources.displayMetrics.widthPixels
+    return if (w > 0) (w / 1920f).coerceIn(0.6f, 1.5f) else 1f
+}
 
-private fun dpInt(ctx: Context, value: Int): Int = dp(ctx, value).toInt()
+private fun dp(ctx: Context, value: Int): Float = value * designScale(ctx)
+
+private fun dpInt(ctx: Context, value: Int): Int = (dp(ctx, value) + 0.5f).toInt()
 
 private fun roundRect(color: Int, radiusPx: Float, strokeWidth: Int = 0, strokeColor: Int = 0): GradientDrawable =
     GradientDrawable().apply {
@@ -1161,14 +1165,36 @@ class OemAmapPipCard(
     context: Context,
     private val amapPkg: String,
     private val night: Boolean,
+    initialSpanX: Int = 2,
 ) : FrameLayout(context) {
 
-    private val pipSurface = PipSurface(context, if (night) Palettes.night else Palettes.day).apply {
+    private var currentSpanX: Int = if (initialSpanX == 1) 1 else 2
+    private val sizeToggleBtn: TextView
+
+    /** 切换 1×2 ↔ 2×2 尺寸的回调（由 OemCardEnhancer 更新 CellLayout 跨度并持久化）。 */
+    var onToggleSpan: ((wantSpanX: Int) -> Unit)? = null
+
+    val pipSurface = PipSurface(context, if (night) Palettes.night else Palettes.day).apply {
+        role = PipSurface.ROLE_MAIN
         cornerRadius = dp(context, 16)
         skipOffscreenShift = true
         setContentVisible(false)
         disableHeaderOverlay()
+        onOpenFullscreen = { pkg ->
+            if (!moveHostToMainDisplayForFullscreen()) {
+                val launch = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (launch != null) {
+                    notifyUserOpenedFullscreen()
+                    context.startActivity(launch)
+                }
+            }
+        }
     }
+
+    /** 解绑回调（供 OemCardEnhancer 清理 activePipRef 引用）。 */
+    var onDetachedCallback: ((PipSurface) -> Unit)? = null
 
     init {
         val radius = dp(context, 16)
@@ -1203,6 +1229,8 @@ class OemAmapPipCard(
         bar.addView(
             makePill("刷新", 0xFF334155.toInt()) {
                 Logx.i(LogTags.HOME, "独立画中画卡片点击刷新", "pkg" to amapPkg)
+                com.cardesk.launcher.ui.embed.HostTaskMigration.clearUserFullscreen(amapPkg)
+                pipSurface.release("oem_manual_refresh")
                 pipSurface.setContentVisible(true)
                 pipSurface.show(amapPkg, "高德地图")
                 pipSurface.notifyLocationChanged()
@@ -1210,9 +1238,19 @@ class OemAmapPipCard(
                 pipSurface.wakeByUser("用户点击刷新")
             },
         )
+        sizeToggleBtn = makePill(if (currentSpanX == 2) "1×2" else "2×2", 0xFF334155.toInt()) {
+            val next = if (currentSpanX == 2) 1 else 2
+            updateSpanLabel(next)
+            onToggleSpan?.invoke(next)
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = dpInt(context, 6)
+        }
+        bar.addView(sizeToggleBtn)
         bar.addView(
             makePill("全屏", 0xFF00C2A8.toInt()) {
                 runCatching {
+                    // 优先把画中画独占栈直接迁到主屏全屏（避免 API 28 与 QQ 音乐 / AppPane 混栈）
+                    if (pipSurface.moveHostToMainDisplayForFullscreen()) return@runCatching
                     val launch = context.packageManager.getLaunchIntentForPackage(amapPkg)?.apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
@@ -1252,20 +1290,14 @@ class OemAmapPipCard(
         setOnClickListener { onClick() }
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        postDelayed({
-            if (isAttachedToWindow) {
-                Logx.i(LogTags.HOME, "挂载独立 2x2 高德画中画卡片", "pkg" to amapPkg)
-                pipSurface.setContentVisible(true)
-                pipSurface.show(amapPkg, "高德地图")
-                pipSurface.notifyLocationChanged()
-            }
-        }, 350L)
+    fun updateSpanLabel(spanX: Int) {
+        currentSpanX = if (spanX == 1) 1 else 2
+        sizeToggleBtn.text = if (currentSpanX == 2) "1×2" else "2×2"
     }
 
     override fun onDetachedFromWindow() {
         runCatching { pipSurface.release("oem_library_pip_detach") }
+        onDetachedCallback?.invoke(pipSurface)
         super.onDetachedFromWindow()
     }
 
@@ -1275,8 +1307,6 @@ class OemAmapPipCard(
             pipSurface.setContentVisible(false)
         } else {
             pipSurface.visibility = View.VISIBLE
-            pipSurface.setContentVisible(true)
-            pipSurface.show(amapPkg, "高德地图")
             post { pipSurface.notifyLocationChanged() }
         }
     }

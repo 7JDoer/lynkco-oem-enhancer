@@ -250,7 +250,13 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
 
     private fun resolveFeatherHeightPx(navH: Float): Float {
         if (navH <= 0f || !OemCardEnhancer.isDockGlassOverlayEnabled()) return 0f
-        val maxFeather = 96f * resources.displayMetrics.density
+        val designScale = (resources.displayMetrics.widthPixels / Design.W).coerceIn(0.6f, 1.5f)
+        // E03 原厂底栏本身已有 137px（91dp@240dpi），若再叠 0.85×navH（116px）羽化带会拉高到 253px，
+        // 视觉上让 Dock 栏异常变大并侵入底部卡片区；E03 收窄羽化带至 32px（总高 ~169px，与 820A 视觉一致）。
+        if (OemTargetProfile.targetId == "e03") {
+            return (32f * designScale).coerceAtLeast(20f)
+        }
+        val maxFeather = 96f * designScale
         return minOf(maxFeather, navH * 0.85f).coerceAtLeast(32f)
     }
 
@@ -322,11 +328,16 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
             releasePlayer()
             bgView.videoPassthrough = false
         }
-        bgView.refreshBackdrop()
+        if (bgView.width > 0 && bgView.height > 0) {
+            bgView.refreshBackdrop()
+        }
         bgView.invalidate()
         syncDockGlassStripLayout()
         postDelayed({
-            if (bgView.width > 0 && bgView.height > 0) bgView.refreshBackdrop()
+            val bdNow = Glass.backdrop
+            if ((bdNow == null || bdNow.isRecycled) && bgView.width > 0 && bgView.height > 0) {
+                bgView.refreshBackdrop()
+            }
             syncDockGlassStripLayout()
             val bd = Glass.backdrop
             Logx.i(

@@ -91,16 +91,21 @@ object WindowState {
 
         val result = compose(oem, adapt, prop)
 
-        Logx.d(
-            LogTags.SIGNAL,
-            "车窗状态",
-            "source" to result.source,
-            "allClosed" to result.allClosed,
-            "open" to (result.eachOpen?.joinToString(",") { c -> c?.let { if (it) "开" else "关" } ?: "?" } ?: "不可读"),
-        )
+        if (result != lastLoggedResult) {
+            lastLoggedResult = result
+            Logx.d(
+                LogTags.SIGNAL,
+                "车窗状态",
+                "source" to result.source,
+                "allClosed" to result.allClosed,
+                "open" to (result.eachOpen?.joinToString(",") { c -> c?.let { if (it) "开" else "关" } ?: "?" } ?: "不可读"),
+            )
+        }
 
         return result
     }
+
+    private var lastLoggedResult: Result? = null
 
     /**
      * **纯口径**：把三个来源合并成最终结果（不碰 Android，可单测）。

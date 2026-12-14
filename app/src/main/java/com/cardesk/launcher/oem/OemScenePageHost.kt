@@ -59,7 +59,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
     private val scenePage = ScenePage(context)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var attached = false
-    private var pageVisible = true
+    private var pageVisible = false
     private var dirtyWhileHidden = false
     private var hasBoundVehicleInfo = false
     private var navGuideSource: AmapDesktopGuide? = null
@@ -70,8 +70,8 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
 
     private val tickRunnable = object : Runnable {
         override fun run() {
-            if (!attached) return
-            if (pageVisible) {
+            if (!attached || !pageVisible) return
+            if (com.cardesk.launcher.core.HomeForeground.isOnScreen) {
                 val hasNav = navGuideSource?.isNavigating() == true || navGuideSource?.cruise() != null
                 if (hasNav) {
                     applyNavGuide()
@@ -89,10 +89,17 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
     fun setPageVisible(visible: Boolean) {
         if (pageVisible == visible) return
         pageVisible = visible
+        scenePage.setSceneVisible(visible)
+        mainHandler.removeCallbacks(tickRunnable)
+        if (visible && attached) {
+            mainHandler.postDelayed(tickRunnable, 1000L)
+        }
         if (visible && dirtyWhileHidden) {
             dirtyWhileHidden = false
             post {
-                scenePage.bind(latestVehicleInfo, VehicleController.state, prefs.wallpaper)
+                val vState = runCatching { VehicleController.state }.getOrNull()
+                    ?: com.cardesk.launcher.vehicle.HvacState()
+                scenePage.bind(latestVehicleInfo, vState, prefs.wallpaper)
                 scenePage.invalidate()
             }
         }
@@ -163,19 +170,26 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             fitScale()
         }
         wireSceneCallbacks()
-        reloadStyleAndLayout()
     }
+
+    private var lastReloadAtMs = 0L
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         attached = true
+        (parent as? ViewGroup)?.let { p ->
+            p.clipChildren = false
+            p.clipToPadding = false
+        }
         MusicController.get().addListener(this)
         VehicleController.addObserver(hvacObserver)
         startNavGuideAndWeather()
         reloadStyleAndLayout()
         fitScale()
         mainHandler.removeCallbacks(tickRunnable)
-        mainHandler.postDelayed(tickRunnable, 1000L)
+        if (pageVisible) {
+            mainHandler.postDelayed(tickRunnable, 1000L)
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -312,7 +326,10 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         )
     }
 
-    fun reloadStyleAndLayout() {
+    fun reloadStyleAndLayout(force: Boolean = false) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (!force && lastReloadAtMs > 0L && now - lastReloadAtMs < 250L) return
+        lastReloadAtMs = now
         val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         val basePal = if (night) Palettes.night else Palettes.day
@@ -342,7 +359,9 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         scenePage.quickControls = SceneQuickControls.normalize(ctrlStore.load())
         scenePage.refreshQuickControls()
         scenePage.refreshQuickApps()
-        scenePage.bind(latestVehicleInfo, VehicleController.state, prefs.wallpaper)
+        val vState = runCatching { VehicleController.state }.getOrNull()
+            ?: com.cardesk.launcher.vehicle.HvacState()
+        scenePage.bind(latestVehicleInfo, vState, prefs.wallpaper)
         syncTrack(MusicController.get().track)
         scenePage.invalidate()
     }
@@ -406,12 +425,17 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
      * 宿主被放进窄栏时偏移不是「CellLayout 的留白」，不能减。
      */
     private fun hostWindowX(): Float {
-        val loc = IntArray(2)
-        getLocationInWindow(loc)
         val winW = resources.displayMetrics.widthPixels
-        if (loc[0] <= 0 || winW <= 0) return 0f
-        if (loc[0] + width < winW) return 0f
-        return loc[0].toFloat()
+        if (winW <= 0 || width <= 0) return 0f
+        // 宿主已铺满整屏宽（如 820A 为 1920px）时页内无左右留白；
+        // 绝不能拿 getLocationInWindow()[0] 当留白，否则场景页位于第 2 屏时会把跨页滚动的 +1920 扣掉导致整页移出屏幕。
+        if (width >= winW) return 0f
+        // E03 的 CellLayout 左右各留 ~45px 边距（host=1830, winW=1920），
+        // 整页宿主按对称留白直接居中回推 (Design.W - width) / 2，不受 Workspace 横向滚动影响。
+        if (width >= (winW * 0.85f).toInt()) {
+            return (Design.W - width.toFloat()) / 2f
+        }
+        return 0f
     }
 
     private fun wireSceneCallbacks() {
@@ -420,10 +444,15 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         }
         scenePage.onOpenDrawer = {
             runCatching {
-                context.startActivity(
-                    Intent().setComponent(ComponentName("ecarx.launcher3", "ecarx.launcher3.AppPane"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
+                val intent = Intent().setComponent(ComponentName("ecarx.launcher3", "ecarx.launcher3.AppPane"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    val opts = android.app.ActivityOptions.makeBasic()
+                    opts.launchDisplayId = android.view.Display.DEFAULT_DISPLAY
+                    context.startActivity(intent, opts.toBundle())
+                } else {
+                    context.startActivity(intent)
+                }
             }
         }
         scenePage.onOpenNav = {

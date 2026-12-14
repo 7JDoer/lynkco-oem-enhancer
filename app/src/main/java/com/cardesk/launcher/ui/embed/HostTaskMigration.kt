@@ -159,6 +159,52 @@ object HostTaskMigration {
     }
 
     /**
+     * 在 `setFocusedStack` 唤醒画中画前挂一段短时逃逸守护（默认 4 秒）：
+     *
+     * 实车高德拿到焦点后偶发把 Activity 弹到主屏（Display 0）覆盖桌面；
+     * 这里只把该包纳入 [inFlight] + [activeViews]，并在 +450ms / +1200ms 轻检两次，
+     * 一旦触发 [onHostActivityPaused] 立刻把逃逸回主屏的任务搬回虚拟屏。
+     * 守护窗到期后自动撤出，不影响用户后续从 Dock/抽屉手动全屏打开高德。
+     */
+    fun armEscapeGuard(view: View, pkg: String?, durationMs: Long = 4_000L) {
+        val target = pkg ?: return
+        if (target.isBlank()) return
+        if (userFullscreenActive(target)) return
+        val alreadyRunning = synchronized(inFlight) { inFlight.contains(target) }
+        if (alreadyRunning) {
+            synchronized(inFlight) {
+                activeViews[target] = java.lang.ref.WeakReference(view)
+            }
+            return
+        }
+        synchronized(inFlight) {
+            inFlight += target
+            activeViews[target] = java.lang.ref.WeakReference(view)
+            pending.remove(target)?.let { handler.removeCallbacks(it) }
+            pauseChecks.remove(target)?.forEach { handler.removeCallbacks(it) }
+        }
+        val check450 = Runnable { runPauseFastCheck(view, target) }
+        val check1200 = Runnable { runPauseFastCheck(view, target) }
+        val expire = Runnable {
+            synchronized(inFlight) {
+                if (!inFlight.contains(target)) return@Runnable
+                inFlight.remove(target)
+                activeViews.remove(target)
+                pending.remove(target)
+                pauseChecks.remove(target)?.forEach { handler.removeCallbacks(it) }
+            }
+        }
+        synchronized(inFlight) {
+            if (!inFlight.contains(target)) return
+            pauseChecks[target] = mutableListOf(check450, check1200)
+            pending[target] = expire
+        }
+        handler.postDelayed(check450, 450L)
+        handler.postDelayed(check1200, 1_200L)
+        handler.postDelayed(expire, durationMs)
+    }
+
+    /**
      * 宿主桌面 Activity 收到 `onPause()` 时调用：
      *
      * 如果正处于画中画启动后的搬移/守护窗口（[inFlight] 非空），说明极可能是承载应用
@@ -251,6 +297,34 @@ object HostTaskMigration {
 
     /** 主屏（承载面所在那块屏）的宽（dp）；`null` = 读不到。 */
     fun mainDisplayWidthDp(view: View): Int? = metricsOf(view.display)?.widthDp
+
+    /**
+     * 把承载应用所在的独占栈从我们的虚拟屏直接迁到主屏（`Display.DEFAULT_DISPLAY`）全屏显示。
+     *
+     * 为什么优先走「搬独占栈」而不是 `context.startActivity(launch)`：
+     * 在 API 28（820A）上，对已在虚拟屏运行的单任务应用调 `startActivity`，AMS 会把它
+     * reparent 合并进主屏已有的标准栈（例如正在后台的 QQ 音乐、应用抽屉），
+     * 之后按 HOME 回桌面时就不得不面对混栈问题；而直接 `moveStackToDisplay(ourStackId, 0)`
+     * 会保留高德的独立栈，回桌面时再原样迁回虚拟屏，全程零混栈、零重载、零黑屏。
+     */
+    fun moveHostToMainDisplay(view: View, pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        val ourId = ActivityEmbed.virtualDisplayIdOf(view) ?: return false
+        if (ourId <= 0) return false
+        val stackId = findStackOnDisplay(ourId, pkg) ?: return false
+        if (stackHasOtherApps(stackId, pkg)) return false
+        val moved = moveStackToDisplay(stackId, android.view.Display.DEFAULT_DISPLAY)
+        if (!moved) return false
+        setFocusedStack(stackId)
+        Logx.i(
+            LogTags.NAV_UI,
+            "独占栈直接迁到主屏全屏（避免与其它应用混栈）",
+            "pkg" to pkg,
+            "stack" to stackId,
+            "from" to ourId,
+        )
+        return true
+    }
 
     /** 取消某个包正在进行的搬移（承载面被拆了 / 换应用了）。 */
     fun cancel(pkg: String) {
@@ -522,22 +596,59 @@ object HostTaskMigration {
             return Result.DONE
         }
 
-        // 平台支不支持 task 级搬法（AOSP 10+ 有；AOSP 9 只有搬栈）
+        // 平台支不支持 task 级搬法（AOSP 10+ 在 IActivityTaskManager；AOSP 9 在 IActivityManager 只有搬栈）
         val taskApi = hasMethod("moveTaskToDisplay", 3)
         val api = HostTaskMigrator.planMove(host, taskApi) ?: return Result.CANNOT_MOVE
 
+        var usedApi = api.name
         val ok = when (api) {
-            HostTaskMigrator.MoveApi.TASK_TO_DISPLAY ->
-                moveTaskToDisplay(host.taskId, ourId)
-            HostTaskMigrator.MoveApi.STACK_TO_DISPLAY ->
-                moveStackToDisplay(host.stackId!!, ourId)
+            HostTaskMigrator.MoveApi.TASK_TO_DISPLAY -> {
+                moveTaskToDisplay(host.taskId, ourId) ||
+                    (host.stackId != null && !stackHasOtherApps(host.stackId, pkg) && moveStackToDisplay(host.stackId, ourId).also { if (it) usedApi = "STACK_TO_DISPLAY" }) ||
+                    relaunchOnVirtualDisplay(view, pkg).also { if (it) usedApi = "START_ON_VD" }
+            }
+            HostTaskMigrator.MoveApi.STACK_TO_DISPLAY -> {
+                // API 28 上 moveStackToDisplay 会把整个栈（包括同栈的 QQ 音乐、AppPane 等其它应用）
+                // 一起搬进虚拟屏。若栈内混有其它应用：
+                // 1) 若虚拟屏上已有栈，优先 moveTaskToStack 只搬单个 task；
+                // 2) 否则通过 ActivityView 定向拉起（不触发同步递归 schedule）。
+                if (stackHasOtherApps(host.stackId!!, pkg)) {
+                    val targetStackOnVd = findStackOnDisplay(ourId, pkg)
+                    val movedSingle = if (targetStackOnVd != null && host.taskId > 0) {
+                        moveTaskToStack(host.taskId, targetStackOnVd, toTop = true).also {
+                            if (it) usedApi = "TASK_TO_STACK"
+                        }
+                    } else {
+                        false
+                    }
+                    if (movedSingle) {
+                        true
+                    } else if (host.taskId > 0 && isolateAndMoveStackToDisplay(host.stackId, host.taskId, ourId, pkg)) {
+                        usedApi = "ISOLATE_STACK_TO_DISPLAY"
+                        true
+                    } else {
+                        Logx.w(
+                            LogTags.NAV_UI,
+                            "源栈混有其它应用且无法单任务剥离，改用定向拉起",
+                            "pkg" to pkg,
+                            "stack" to host.stackId,
+                            "to" to ourId,
+                        )
+                        relaunchOnVirtualDisplay(view, pkg).also { if (it) usedApi = "START_ON_VD" }
+                    }
+                } else {
+                    moveStackToDisplay(host.stackId, ourId) ||
+                        relaunchOnVirtualDisplay(view, pkg).also { if (it) usedApi = "START_ON_VD" }
+                }
+            }
         }
         if (!ok) return Result.FAILED
+        evictForeignStacksFromVirtualDisplay(ourId, pkg)
         Logx.i(
             LogTags.NAV_UI,
             "承载任务搬到我们的虚拟屏",
             "pkg" to pkg,
-            "api" to api.name,
+            "api" to usedApi,
             "task" to host.taskId,
             "stack" to host.stackId,
             "from" to host.displayId,
@@ -611,40 +722,273 @@ object HostTaskMigration {
             .joinToString(",")
     }.getOrDefault("")
 
+    /** API 29+ 优先取 `ActivityTaskManager.getService()`，否则退回 `ActivityManager.getService()`。 */
+    private fun taskService(): Any? {
+        val atm = runCatching {
+            Class.forName("android.app.ActivityTaskManager")
+                .getMethod("getService")
+                .invoke(null)
+        }.getOrNull()
+        return atm ?: service()
+    }
+
     /** AMS 服务代理（`ActivityManager.getService()`，隐藏方法）。 */
     private fun service(): Any? = runCatching {
         ActivityManager::class.java.getMethod("getService").invoke(null)
     }.getOrNull()
 
-    /** 平台支不支持某个 AMS 方法（连参数个数一起判）。 */
+    /** 平台支不支持某个任务管理方法（同时查 `IActivityTaskManager` 与 `IActivityManager`）。 */
     private fun hasMethod(name: String, argCount: Int): Boolean = runCatching {
-        service()?.javaClass?.methods?.any {
-            it.name == name && it.parameterTypes.size == argCount
-        } == true
+        listOfNotNull(taskService(), service()).any { svc ->
+            svc.javaClass.methods.any { it.name == name && it.parameterTypes.size == argCount }
+        }
+    }.getOrDefault(false)
+
+    /**
+     * 检查指定栈里是否混有其它包名的任务（如 QQ 音乐、`ecarx.launcher3/.AppPane`）。
+     *
+     * **失败保守返回 `true`**：查不到栈信息时绝不盲目 `moveStackToDisplay`，
+     * 防止异常/反射失败时把包含其它应用的共享栈整栈拖进虚拟屏。
+     */
+    private fun stackHasOtherApps(stackId: Int, pkg: String): Boolean = runCatching {
+        val svc = taskService() ?: return@runCatching true
+        val rawStacks = svc.javaClass.getMethod("getAllStackInfos").invoke(svc) as? List<*>
+            ?: return@runCatching true
+        var found = false
+        for (info in rawStacks) {
+            if (info == null) continue
+            val sid = runCatching { info.javaClass.getField("stackId").getInt(info) }.getOrNull() ?: continue
+            if (sid != stackId) continue
+            found = true
+            val topPkg = runCatching {
+                (info.javaClass.getField("topActivity").get(info) as? android.content.ComponentName)?.packageName
+            }.getOrNull()
+            if (!topPkg.isNullOrBlank() && topPkg != pkg) return@runCatching true
+            val names = runCatching {
+                (info.javaClass.getField("taskNames").get(info) as? Array<*>)?.mapNotNull { it as? String }
+            }.getOrNull().orEmpty()
+            if (names.any { name -> !name.startsWith("$pkg/") && name != pkg }) return@runCatching true
+            val ids = runCatching {
+                info.javaClass.getField("taskIds").get(info) as? IntArray
+            }.getOrNull()
+            if (ids != null && ids.size > 1) return@runCatching true
+        }
+        // 找不到目标 stackId 时也按「保守不搬整栈」处理
+        !found
+    }.getOrDefault(true)
+
+    /** 在指定虚拟屏 [displayId] 上找一个可用于接纳 [pkg] 任务的栈 id。 */
+    private fun findStackOnDisplay(displayId: Int, pkg: String): Int? = runCatching {
+        if (displayId <= 0) return@runCatching null
+        val svc = taskService() ?: return@runCatching null
+        val rawStacks = svc.javaClass.getMethod("getAllStackInfos").invoke(svc) as? List<*>
+            ?: return@runCatching null
+        var fallback: Int? = null
+        for (info in rawStacks) {
+            if (info == null) continue
+            val did = runCatching { info.javaClass.getField("displayId").getInt(info) }.getOrNull() ?: continue
+            if (did != displayId) continue
+            val sid = runCatching { info.javaClass.getField("stackId").getInt(info) }.getOrNull() ?: continue
+            val topPkg = runCatching {
+                (info.javaClass.getField("topActivity").get(info) as? android.content.ComponentName)?.packageName
+            }.getOrNull()
+            val names = runCatching {
+                (info.javaClass.getField("taskNames").get(info) as? Array<*>)?.mapNotNull { it as? String }
+            }.getOrNull().orEmpty()
+            if (topPkg == pkg || names.any { it == pkg || it.startsWith("$pkg/") }) {
+                return@runCatching sid
+            }
+            if (fallback == null) fallback = sid
+        }
+        fallback
+    }.getOrNull()
+
+    /**
+     * 把误落到我们虚拟屏 [ourDisplayId] 上的**异包名栈**（如 QQ 音乐、AppPane）迁回主屏（display 0）。
+     *
+     * 虚拟屏是画中画专用的 `ActivityView`，只应承载 [pkg]；若历史原因或系统 reparent
+     * 把其它应用的栈带了进来，迁回主屏既能恢复画中画，也不会杀掉该应用进程。
+     */
+    fun evictForeignStacksFromVirtualDisplay(ourDisplayId: Int, pkg: String) {
+        if (ourDisplayId <= 0 || pkg.isBlank()) return
+        runCatching {
+            val svc = taskService() ?: return@runCatching
+            val rawStacks = svc.javaClass.getMethod("getAllStackInfos").invoke(svc) as? List<*>
+                ?: return@runCatching
+            for (info in rawStacks) {
+                if (info == null) continue
+                val did = runCatching { info.javaClass.getField("displayId").getInt(info) }.getOrNull() ?: continue
+                if (did != ourDisplayId) continue
+                val sid = runCatching { info.javaClass.getField("stackId").getInt(info) }.getOrNull() ?: continue
+                val topPkg = runCatching {
+                    (info.javaClass.getField("topActivity").get(info) as? android.content.ComponentName)?.packageName
+                }.getOrNull()
+                val names = runCatching {
+                    (info.javaClass.getField("taskNames").get(info) as? Array<*>)?.mapNotNull { it as? String }
+                }.getOrNull().orEmpty()
+                val containsTarget = topPkg == pkg || names.any { it == pkg || it.startsWith("$pkg/") }
+                if (!containsTarget) {
+                    val moved = moveStackToDisplay(sid, android.view.Display.DEFAULT_DISPLAY)
+                    Logx.w(
+                        LogTags.NAV_UI,
+                        "虚拟屏发现异包名栈，已迁回主屏",
+                        "pkg" to pkg,
+                        "foreignTop" to topPkg,
+                        "stack" to sid,
+                        "from" to ourDisplayId,
+                        "moved" to moved,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 当外部入口（如 Dock / 应用抽屉）把 [pkg] 合并进主屏的混合栈 [stackId] 时，
+     * 先把同栈里的异包名任务（如 QQ 音乐）移到主屏另一个标准栈，再把只剩 [hostTaskId] 的
+     * [stackId] 搬到虚拟屏 [ourId]，最后把主屏焦点稳回桌面（Stack #0）。
+     */
+    private fun isolateAndMoveStackToDisplay(
+        stackId: Int,
+        hostTaskId: Int,
+        ourId: Int,
+        pkg: String,
+    ): Boolean = runCatching {
+        val svc = taskService() ?: return@runCatching false
+        val rawStacks = svc.javaClass.getMethod("getAllStackInfos").invoke(svc) as? List<*>
+            ?: return@runCatching false
+
+        var foreignTaskIds: List<Int> = emptyList()
+        var homeStackId: Int? = null
+        var otherStandardStackId: Int? = null
+
+        for (info in rawStacks) {
+            if (info == null) continue
+            val sid = runCatching { info.javaClass.getField("stackId").getInt(info) }.getOrNull() ?: continue
+            val did = runCatching { info.javaClass.getField("displayId").getInt(info) }.getOrNull() ?: continue
+            val topActivity = runCatching {
+                info.javaClass.getField("topActivity").get(info) as? android.content.ComponentName
+            }.getOrNull()
+            val ids = runCatching {
+                (info.javaClass.getField("taskIds").get(info) as? IntArray)?.toList()
+            }.getOrNull().orEmpty()
+
+            if (sid == stackId) {
+                foreignTaskIds = ids.filter { it != hostTaskId }
+            } else if (did == android.view.Display.DEFAULT_DISPLAY) {
+                val isHome = sid == 0 || topActivity?.className?.endsWith(".Launcher") == true
+                if (isHome) {
+                    homeStackId = sid
+                } else if (otherStandardStackId == null && ids.isNotEmpty()) {
+                    otherStandardStackId = sid
+                }
+            }
+        }
+
+        if (foreignTaskIds.isEmpty()) {
+            return@runCatching moveStackToDisplay(stackId, ourId)
+        }
+        val targetOther = otherStandardStackId ?: return@runCatching false
+        for (tid in foreignTaskIds) {
+            if (!moveTaskToStack(tid, targetOther, toTop = false)) {
+                return@runCatching false
+            }
+        }
+        val moved = moveStackToDisplay(stackId, ourId)
+        // 把主屏焦点稳回桌面，防止接收异包名任务的 otherStandardStackId 盖住桌面。
+        if (homeStackId != null) setFocusedStack(homeStackId)
+        if (moved) {
+            setFocusedStack(stackId)
+            Logx.i(
+                LogTags.NAV_UI,
+                "已从混合栈剥离异包名任务并单栈迁回虚拟屏",
+                "pkg" to pkg,
+                "stack" to stackId,
+                "evictedTasks" to foreignTaskIds.joinToString(","),
+                "evictedToStack" to targetOther,
+                "to" to ourId,
+            )
+        }
+        moved
+    }.getOrDefault(false)
+
+    /** `setFocusedStack(stackId)`（恢复焦点用）。 */
+    private fun setFocusedStack(stackId: Int): Boolean {
+        for (svc in listOfNotNull(taskService(), service()).distinct()) {
+            val ok = runCatching {
+                svc.javaClass.getMethod("setFocusedStack", Int::class.javaPrimitiveType)
+                    .invoke(svc, stackId)
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
+
+    /** `moveTaskToStack(taskId, stackId, toTop)`（AOSP 9 单任务跨栈搬迁，不牵连源栈内其它 App）。 */
+    private fun moveTaskToStack(taskId: Int, stackId: Int, toTop: Boolean): Boolean {
+        for (svc in listOfNotNull(taskService(), service()).distinct()) {
+            val ok = runCatching {
+                val m = svc.javaClass.getMethod(
+                    "moveTaskToStack",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                )
+                m.invoke(svc, taskId, stackId, toTop)
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
+
+    /**
+     * 通过 `ActivityView` 定向把 [pkg] 重新拉回虚拟屏（不牵连原栈内其它 App）。
+     *
+     * 关键：必须传 `scheduleMigration = false`，绝不能在 `runOnce()` 内同步递归调用
+     * `HostTaskMigration.schedule()`（否则共享栈场景下会形成无限同步递归直到 `StackOverflowError`）。
+     */
+    private fun relaunchOnVirtualDisplay(view: View, pkg: String): Boolean = runCatching {
+        val intent = view.context.packageManager.getLaunchIntentForPackage(pkg)
+            ?.addFlags(ActivityEmbed.PIP_LAUNCH_FLAGS)
+            ?: return@runCatching false
+        ActivityEmbed.startActivity(view, intent, scheduleMigration = false)
+        true
     }.getOrDefault(false)
 
     /** `moveTaskToDisplay(taskId, displayId, toFront)`（AOSP 10+）。 */
-    private fun moveTaskToDisplay(taskId: Int, displayId: Int): Boolean = runCatching {
-        val svc = service() ?: return false
-        val m = svc.javaClass.getMethod(
-            "moveTaskToDisplay",
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Boolean::class.javaPrimitiveType,
-        )
-        m.invoke(svc, taskId, displayId, true)
-        true
-    }.getOrDefault(false)
+    private fun moveTaskToDisplay(taskId: Int, displayId: Int): Boolean {
+        for (svc in listOfNotNull(taskService(), service()).distinct()) {
+            val ok = runCatching {
+                val m = svc.javaClass.getMethod(
+                    "moveTaskToDisplay",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                )
+                m.invoke(svc, taskId, displayId, true)
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
 
-    /** `moveStackToDisplay(stackId, displayId)`（AOSP 9 / API 28）。 */
-    private fun moveStackToDisplay(stackId: Int, displayId: Int): Boolean = runCatching {
-        val svc = service() ?: return false
-        val m = svc.javaClass.getMethod(
-            "moveStackToDisplay",
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-        )
-        m.invoke(svc, stackId, displayId)
-        true
-    }.getOrDefault(false)
+    /** `moveStackToDisplay(stackId, displayId)`（AOSP 9 / API 28 与 API 29 IActivityTaskManager）。 */
+    private fun moveStackToDisplay(stackId: Int, displayId: Int): Boolean {
+        for (svc in listOfNotNull(taskService(), service()).distinct()) {
+            val ok = runCatching {
+                val m = svc.javaClass.getMethod(
+                    "moveStackToDisplay",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                )
+                m.invoke(svc, stackId, displayId)
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
 }

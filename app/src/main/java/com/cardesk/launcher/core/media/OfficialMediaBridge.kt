@@ -11,9 +11,12 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.Binder
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
+import android.os.Parcelable
 import android.os.SystemClock
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
@@ -85,6 +88,30 @@ object OfficialMediaBridge {
             origin: MediaKeyPolicy.Origin,
             sourceAlive: Boolean,
         ): Boolean
+
+        /** 语音/原车切播放模式（0=列表循环 1=单曲循环 2=随机播放）。 */
+        fun setLoopMode(loopMode: Int, source: String): Boolean = false
+
+        /** 语音/原车收藏或取消收藏（favorited=目标收藏态）。 */
+        fun setFavorite(favorited: Boolean, source: String): Boolean = false
+    }
+
+    /** 收藏 / 播放模式的不可变快照（供 Binder 线程同步只读，绝不阻塞）。 */
+    data class ActionState(
+        val supportCollect: Boolean,
+        val collected: Boolean,
+        val supportLoopMode: Boolean,
+        /** OEM 协议码：0=列表循环 1=单曲循环 2=随机播放。 */
+        val loopMode: Int,
+    ) {
+        companion object {
+            val EMPTY = ActionState(
+                supportCollect = false,
+                collected = false,
+                supportLoopMode = false,
+                loopMode = 0,
+            )
+        }
     }
 
     // ---------------------------------------------------------------- 原车常量
@@ -96,6 +123,8 @@ object OfficialMediaBridge {
     private const val SERVICE_PACKAGE = "ecarx.xsf.mediacenter"
     private const val SERVICE_CLASS = "ecarx.xsf.mediacenter.MediaCenterService"
     private const val SERVICE_INTERFACE = "ecarx.xsf.mediacenter.IMediaCenterSvc"
+    private const val AIDL_CLIENT_INTERFACE = "ecarx.xsf.mediacenter.IMusicClient"
+    private const val AIDL_PLAYBACK_INTERFACE = "ecarx.xsf.mediacenter.IMusicPlaybackInfo"
 
     /** 在线音乐源类型 = 6（与 [MediaBridgePolicy.ONLINE_SOURCE_TYPE] 同源）。 */
     private const val ONLINE = MediaBridgePolicy.ONLINE_SOURCE_TYPE
@@ -225,6 +254,10 @@ object OfficialMediaBridge {
     /** 不可变采样缓存：同步 getter 只读它（绝不等 worker）。 */
     @Volatile
     private var sample = Sample.EMPTY
+
+    /** 收藏态 / 播放模式缓存：同步 getter 只读它（供小咔查询当前模式与收藏态）。 */
+    @Volatile
+    private var actionState = ActionState.EMPTY
 
     /**
      * **会话**来源的采样（桥有两个来源了）。
@@ -769,15 +802,32 @@ object OfficialMediaBridge {
             client = Proxy.newProxyInstance(sdkLoader, arrayOf(cType), InvocationHandler { p, m, a ->
                 if (session == generation) clientValue(p, m, a) else defaultValue(m.returnType)
             })
-            // IP753 把 SDK 里 legacy IMusicClient 包装类的构造器声明成 package-private
-            //（包装类本身是 public），所以必须 getDeclaredConstructor + setAccessible。
-            val wrapClient = Class.forName("$SDK_PACKAGE.MusicClientWrapper", true, sdkLoader)
-                .getDeclaredConstructor(cType)
-            wrapClient.isAccessible = true
-            wireClient = wrapClient.newInstance(client)
-            wirePlayback = Class.forName("$SDK_PACKAGE.PlaybackInfoWrapper", true, sdkLoader)
-                .getConstructor(pType)
-                .newInstance(playback)
+            // 优先直接以 AIDL Binder 实现 IMusicClient / IMusicPlaybackInfo：
+            // legacy MusicClientWrapper(IMusicClient) / PlaybackInfoWrapper(IMusicPlaybackInfo)
+            // 会把 onReplay / onExit / onCollect / onMediaCenterFocusChanged / isSupportCollect /
+            // isCollected 全部拦成 "old interface not support" 返回 false。
+            // 直走 AIDL Stub.asInterface(binder) 可完整响应全部 26+29 个原车事务。
+            val aidlReady = runCatching {
+                val aidlPlaybackBinder = createAidlPlaybackBinder(session)
+                val aidlClientBinder = createAidlClientBinder(session, aidlPlaybackBinder)
+                wirePlayback = Class.forName("$AIDL_PLAYBACK_INTERFACE\$Stub", true, sdkLoader)
+                    .getMethod("asInterface", IBinder::class.java)
+                    .invoke(null, aidlPlaybackBinder)
+                wireClient = Class.forName("$AIDL_CLIENT_INTERFACE\$Stub", true, sdkLoader)
+                    .getMethod("asInterface", IBinder::class.java)
+                    .invoke(null, aidlClientBinder)
+                wireClient != null && wirePlayback != null
+            }.getOrDefault(false)
+            if (!aidlReady) {
+                // 兜底回退旧包装类
+                val wrapClient = Class.forName("$SDK_PACKAGE.MusicClientWrapper", true, sdkLoader)
+                    .getDeclaredConstructor(cType)
+                wrapClient.isAccessible = true
+                wireClient = wrapClient.newInstance(client)
+                wirePlayback = Class.forName("$SDK_PACKAGE.PlaybackInfoWrapper", true, sdkLoader)
+                    .getConstructor(pType)
+                    .newInstance(playback)
+            }
 
             val serviceLoader = sdkLoader
             // 先落到局部 val：`connection` 是可变属性，直接当参数用 Kotlin 不允许智能转换
@@ -1090,24 +1140,15 @@ object OfficialMediaBridge {
             "onPrevious" -> dispatch("previous")
             "onPlay" -> dispatch("play")
             "onPause" -> dispatch("pause")
+            "onForward" -> dispatch("forward")
+            "onRewind" -> dispatch("rewind")
+            "onLoopModeChange" -> dispatchLoopMode((args?.getOrNull(0) as? Number)?.toInt() ?: 0)
+            "onReplay" -> dispatch("replay")
+            "onExit" -> dispatch("stop")
+            // 语音/媒体卡片的「收藏」也走当前音乐客户端（IMusicClient.onCollect(type, isCollect)）。
+            "onCollect" -> dispatchFavorite((args?.getOrNull(1) as? Boolean) ?: true)
             "onMediaCenterFocusChanged" -> {
-                val owner = args?.firstOrNull() as? String
-                val selfPkg = context?.packageName
-                if (!owner.isNullOrBlank() && owner != selfPkg) {
-                    Logx.i(LogTags.MEDIA, "OEM 媒体桥：焦点被其他音源接管", "owner" to owner)
-                    claimTarget = ""
-                    playClaimed = false
-                    if (MediaBridgePolicy.isForeignFocusOwner(owner)) {
-                        worker.execute {
-                            if (running && registered) {
-                                Logx.i(LogTags.MEDIA, "OEM 媒体桥：原车自带音源接管焦点，主动注销让出方控", "owner" to owner)
-                                release()
-                                reason = "车机自带音源使用中，已让出方控"
-                                notifyChanged()
-                            }
-                        }
-                    }
-                }
+                handleFocusChanged(args?.firstOrNull() as? String)
                 null
             }
             "onSourceSelected" -> (args != null && args.isNotEmpty() &&
@@ -1146,6 +1187,11 @@ object OfficialMediaBridge {
             "getPlayingItemPositionInQueue" -> 0
             "getSourceType" -> ONLINE
             "getPlaybackStatus" -> MediaBridgePolicy.wirePlayback(s.playing)
+            "getLoopMode" -> actionState.loopMode
+            "isSupportCollect" -> actionState.supportCollect
+            "isCollected" -> actionState.collected
+            "isSupportLoopModeSwitch" -> actionState.supportLoopMode
+            "isSupportVrCtrlPlayStatus" -> true
             "getLaunchIntent" -> s.launch
             "getCurrentLyricSentence", "getLyricContent", "getRadioFrequency", "getRadioStationName" -> ""
             else -> defaultValue(method.returnType)
@@ -1235,6 +1281,232 @@ object OfficialMediaBridge {
             }
         }
         return true
+    }
+
+    /** 更新收藏 / 播放模式缓存，供小咔查询（主线程/任意线程均可调用）。 */
+    fun updateActionState(
+        supportCollect: Boolean,
+        collected: Boolean,
+        supportLoopMode: Boolean,
+        loopMode: Int,
+    ) {
+        val next = ActionState(
+            supportCollect = supportCollect,
+            collected = collected,
+            supportLoopMode = supportLoopMode,
+            loopMode = loopMode.coerceIn(0, 2),
+        )
+        if (next == actionState) return
+        actionState = next
+        if (!running || !registered || api == null || token == null || wirePlayback == null) return
+        val session = generation
+        worker.execute {
+            if (!running || session != generation || !registered || api == null || token == null) return@execute
+            runCatching {
+                playbackAccepted = (invoke("updateMusicPlaybackState", token, wirePlayback) as? Boolean) == true
+            }
+        }
+    }
+
+    private fun handleFocusChanged(owner: String?) {
+        val selfPkg = context?.packageName
+        if (!owner.isNullOrBlank() && owner != selfPkg) {
+            Logx.i(LogTags.MEDIA, "OEM 媒体桥：焦点被其他音源接管", "owner" to owner)
+            claimTarget = ""
+            playClaimed = false
+            if (MediaBridgePolicy.isForeignFocusOwner(owner)) {
+                worker.execute {
+                    if (running && registered) {
+                        Logx.i(LogTags.MEDIA, "OEM 媒体桥：原车自带音源接管焦点，主动注销让出方控", "owner" to owner)
+                        release()
+                        reason = "车机自带音源使用中，已让出方控"
+                        notifyChanged()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun dispatchLoopMode(loopMode: Int): Boolean {
+        if (!running || nativeSourcePlaying) return false
+        val source = MediaBridgePolicy.controlTargetFor(
+            sample.source,
+            controlTarget.ifEmpty { lastBridgeableSource },
+        )
+        if (!MediaBridgePolicy.acceptsControl(source)) return false
+        callbackCount++
+        lastCallback = "loopMode:$loopMode"
+        Logx.i(LogTags.MEDIA, "OEM 播放模式回调", "loopMode" to loopMode, "source" to source)
+        val session = generation
+        main.post {
+            if (running && session == generation) {
+                commands?.setLoopMode(loopMode, source)
+                changed?.invoke()
+            }
+        }
+        return true
+    }
+
+    private fun dispatchFavorite(favorited: Boolean): Boolean {
+        if (!running || nativeSourcePlaying) return false
+        val source = MediaBridgePolicy.controlTargetFor(
+            sample.source,
+            controlTarget.ifEmpty { lastBridgeableSource },
+        )
+        callbackCount++
+        lastCallback = "collect:$favorited"
+        Logx.i(LogTags.MEDIA, "OEM 收藏回调", "favorited" to favorited, "source" to source)
+        val session = generation
+        main.post {
+            if (running && session == generation) {
+                commands?.setFavorite(favorited, source)
+                changed?.invoke()
+            }
+        }
+        return true
+    }
+
+    /** 直通 AIDL `ecarx.xsf.mediacenter.IMusicPlaybackInfo` Binder（完整 29 项事务，绕开旧包装类）。 */
+    private fun createAidlPlaybackBinder(session: Int): Binder = object : Binder() {
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            if (code == INTERFACE_TRANSACTION) {
+                reply?.writeString(AIDL_PLAYBACK_INTERFACE)
+                return true
+            }
+            if (code !in 1..29) return super.onTransact(code, data, reply, flags)
+            data.enforceInterface(AIDL_PLAYBACK_INTERFACE)
+            val active = session == generation
+            val s = if (active) sample else Sample.EMPTY
+            val a = if (active) actionState else ActionState.EMPTY
+            reply?.writeNoException()
+            when (code) {
+                1 -> { // getLaunchIntent
+                    val pi = s.launch
+                    if (pi != null) {
+                        reply?.writeInt(1)
+                        pi.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE)
+                    } else {
+                        reply?.writeInt(0)
+                    }
+                }
+                2 -> reply?.writeString(s.title)
+                3 -> reply?.writeString(s.artist)
+                4 -> reply?.writeString(s.album)
+                5, 6, 12, 14, 24, 25, 26 -> reply?.writeString("")
+                7 -> reply?.writeLong(s.duration)
+                8 -> reply?.writeInt(0)
+                9 -> reply?.writeInt(ONLINE)
+                10, 13, 15, 17 -> reply?.writeInt(0) // Uri = null
+                11 -> reply?.writeInt(MediaBridgePolicy.wirePlayback(s.playing))
+                16 -> { // getArtwork
+                    val uri = artworkUri(s.artwork)
+                    reply?.writeInt(1)
+                    uri.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE)
+                }
+                18 -> reply?.writeInt(a.loopMode)
+                19 -> reply?.writeInt(0)
+                20 -> reply?.writeInt(if (a.supportCollect) 1 else 0)
+                21 -> reply?.writeInt(if (a.collected) 1 else 0)
+                22, 23 -> reply?.writeInt(0) // download not supported
+                27 -> reply?.writeString(s.source)
+                28 -> reply?.writeInt(if (a.supportLoopMode) 1 else 0)
+                29 -> reply?.writeInt(1) // isSupportVrCtrlPlayStatus
+            }
+            return true
+        }
+    }
+
+    /** 直通 AIDL `ecarx.xsf.mediacenter.IMusicClient` Binder（完整 26 项事务，含 onReplay/onExit/onCollect）。 */
+    private fun createAidlClientBinder(session: Int, playbackBinder: IBinder): Binder = object : Binder() {
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            if (code == INTERFACE_TRANSACTION) {
+                reply?.writeString(AIDL_CLIENT_INTERFACE)
+                return true
+            }
+            if (code !in 1..26) return super.onTransact(code, data, reply, flags)
+            data.enforceInterface(AIDL_CLIENT_INTERFACE)
+            val active = session == generation
+            when (code) {
+                1 -> {
+                    val ok = active && dispatch("play")
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                2 -> {
+                    val ok = active && dispatch("pause")
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                3 -> {
+                    val ok = active && dispatch("next")
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                4 -> {
+                    val ok = active && dispatch("previous")
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                5 -> {
+                    val ok = active && dispatch("forward")
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                6 -> {
+                    val ok = active && dispatch("rewind")
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                7 -> {
+                    val mode = data.readInt()
+                    val ok = active && dispatchLoopMode(mode)
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                8 -> {
+                    val src = data.readInt()
+                    val ok = active && src == ONLINE && dispatch("play", MediaKeyPolicy.Origin.SOURCE_SELECTED)
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                10 -> {
+                    reply?.writeNoException()
+                    reply?.writeStrongBinder(if (active) playbackBinder else null)
+                }
+                11 -> {
+                    reply?.writeNoException()
+                    reply?.writeIntArray(intArrayOf(ONLINE))
+                }
+                12 -> {
+                    val src = if (active && (sample.available || registered)) ONLINE else -1
+                    reply?.writeNoException(); reply?.writeInt(src)
+                }
+                13 -> {
+                    val pos = if (active) sample.position else 0L
+                    reply?.writeNoException(); reply?.writeLong(pos)
+                }
+                14 -> {
+                    reply?.writeNoException()
+                    reply?.writeTypedList(emptyList<Parcelable>())
+                }
+                15 -> {
+                    data.readInt() // type
+                    val fav = data.readInt() != 0
+                    val ok = active && dispatchFavorite(fav)
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                18 -> {
+                    val ok = active && dispatch("replay")
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                25 -> {
+                    val owner = data.readString()
+                    if (active) handleFocusChanged(owner)
+                    reply?.writeNoException()
+                }
+                26 -> {
+                    val ok = active && dispatch("stop")
+                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                }
+                else -> {
+                    reply?.writeNoException()
+                    reply?.writeInt(0)
+                }
+            }
+            return true
+        }
     }
 
     // ---------------------------------------------------------------- 收尾

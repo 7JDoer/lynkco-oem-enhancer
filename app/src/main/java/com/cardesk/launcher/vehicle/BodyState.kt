@@ -282,17 +282,7 @@ object BodyState {
             else -> "无"
         }
 
-        Logx.d(
-            LogTags.SIGNAL,
-            "车身状态",
-            "source" to source,
-            "valid" to (allClosed != null),
-            "allClosed" to allClosed,
-            "items" to items.joinToString(",") { c -> c?.let { if (it) "关" else "开" } ?: "?" },
-            "doors" to (doors?.joinToString(",") { c -> c?.let { if (it) "关" else "开" } ?: "?" } ?: "不可读"),
-        )
-
-        return Result(
+        val result = Result(
             valid = allClosed != null,
             allClosed = allClosed == true,
             doors = doors,
@@ -300,7 +290,22 @@ object BodyState {
             trunk = trunk,
             source = source,
         )
+        if (result != lastLoggedResult) {
+            lastLoggedResult = result
+            Logx.d(
+                LogTags.SIGNAL,
+                "车身状态",
+                "source" to source,
+                "valid" to (allClosed != null),
+                "allClosed" to allClosed,
+                "items" to items.joinToString(",") { c -> c?.let { if (it) "关" else "开" } ?: "?" },
+                "doors" to (doors?.joinToString(",") { c -> c?.let { if (it) "关" else "开" } ?: "?" } ?: "不可读"),
+            )
+        }
+        return result
     }
+
+    private var lastLoggedResult: Result? = null
 
     /**
      * 源3 的整体聚合。

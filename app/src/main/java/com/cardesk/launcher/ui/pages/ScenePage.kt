@@ -204,7 +204,34 @@ class ScenePage(context: Context) : View(context) {
             if (field == value) return
             field = value
             sceneDirty = true
+            syncSpectrumSubscription()
         }
+
+    private var sceneAttached: Boolean = false
+    private var sceneVisible: Boolean = false
+    private var spectrumSubscribed: Boolean = false
+
+    fun setSceneVisible(visible: Boolean) {
+        if (sceneVisible == visible) return
+        sceneVisible = visible
+        syncSpectrumSubscription()
+    }
+
+    private fun syncSpectrumSubscription() {
+        val want = sceneAttached && sceneVisible && mediaPlaying
+        if (want == spectrumSubscribed) return
+        val analyzer = com.cardesk.launcher.core.audio.SpectrumAnalyzer.get()
+        if (want) {
+            spectrumSubscribed = true
+            analyzer.addListener(foliaSpectrumListener)
+            if (analyzer.state == com.cardesk.launcher.core.audio.SpectrumAnalyzer.State.IDLE) {
+                analyzer.start(context)
+            }
+        } else {
+            spectrumSubscribed = false
+            analyzer.removeListener(foliaSpectrumListener)
+        }
+    }
     var mediaArtwork: Bitmap? = null
         set(value) {
             if (field === value) return
@@ -1552,20 +1579,17 @@ class ScenePage(context: Context) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        sceneAttached = true
         layoutStore?.load()?.let { cardLayout = it }
         // 排障场景：「开机后卡片顺序/尺寸和上次不一样」——把实际读到的布局落盘。
         Logx.i(LogTags.SCENE, "桌面卡片布局加载", "layout" to com.cardesk.launcher.core.CardLayout.encode(cardLayout))
-        // 只订阅；采集本来归氛围灯控制器管 —— 它没在采时（灯没开）这里自己起一份，
-        // 免得歌词的节拍要跟着氛围灯开关走。摘除时只退订，不停采集（那会打断氛围灯）。
-        val analyzer = com.cardesk.launcher.core.audio.SpectrumAnalyzer.get()
-        analyzer.addListener(foliaSpectrumListener)
-        if (analyzer.state == com.cardesk.launcher.core.audio.SpectrumAnalyzer.State.IDLE) {
-            analyzer.start(context)
-        }
+        // 仅在负一屏可见且正在播放音乐时订阅频谱，避免在导航页或静音空闲时白跑 10Hz FFT。
+        syncSpectrumSubscription()
     }
 
     override fun onDetachedFromWindow() {
-        com.cardesk.launcher.core.audio.SpectrumAnalyzer.get().removeListener(foliaSpectrumListener)
+        sceneAttached = false
+        syncSpectrumSubscription()
         super.onDetachedFromWindow()
     }
 

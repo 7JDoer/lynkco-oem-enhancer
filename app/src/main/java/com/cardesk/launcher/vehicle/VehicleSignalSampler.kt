@@ -66,8 +66,11 @@ object VehicleSignalSampler {
     /** 后台线程名（诊断用）。 */
     const val THREAD_NAME = "cardesk-vehicle-signal"
 
-    /** 采样周期（毫秒）。 */
-    const val PERIOD_MS = 1000L
+    /** 前台采样周期（毫秒）。 */
+    const val PERIOD_MS = 2000L
+
+    /** 后台（桌面不在屏上）采样周期（毫秒）：仅用于自动任务/启停兜底，点火事件仍走实时回调。 */
+    const val BACKGROUND_PERIOD_MS = 5000L
 
     /** 最近一份车辆快照（主线程读）。 */
     @Volatile
@@ -116,7 +119,12 @@ object VehicleSignalSampler {
         val r = object : Runnable {
             override fun run() {
                 readOnce()
-                h.postDelayed(this, PERIOD_MS)
+                val delayMs = if (com.cardesk.launcher.core.HomeForeground.isOnScreen) {
+                    PERIOD_MS
+                } else {
+                    BACKGROUND_PERIOD_MS
+                }
+                h.postDelayed(this, delayMs)
             }
         }
         task = r

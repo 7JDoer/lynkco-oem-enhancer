@@ -124,7 +124,7 @@ cat > "$WORK/oem/res/layout/oem_card_widget_placeholder.xml" <<'EOF'
     android:layout_height="match_parent" />
 EOF
 
-OEM_DOCK_HEIGHT_DP="$OEM_DOCK_HEIGHT_DP" python3 - "$WORK/oem/res" <<'PYEOF'
+OEM_TARGET="$OEM_TARGET" OEM_DOCK_HEIGHT_DP="$OEM_DOCK_HEIGHT_DP" python3 - "$WORK/oem/res" <<'PYEOF'
 import os, re, sys
 
 res_dir = sys.argv[1]
@@ -177,10 +177,18 @@ if generated == 0:
             '</resources>\n'
         )
 
-# 原厂页面指示器按「Dock 高 112dp + 32dp 间距」贴底定位（DeviceProfile 每次都重读这个 dimen，
-# 用代码改 bottomMargin 会被覆盖）。Dock 改高度后同步平移，间距保持原厂设计值。
+# 原厂页面指示器按底栏高度贴底定位：
+# - 820A 将 112dp 收窄到 96dp 时下移 16dp；
+# - E03 原厂 sw720dp 为 96dp，指示点位于 y=914..924px 与卡片底边（y=913px）紧贴叠加，
+#   下移 10dp（15px@240dpi）至 y=929..939px，与卡片底边留出 16px 间距且仍在 Dock 顶边（943px）之上。
+oem_target = os.environ.get("OEM_TARGET", "820a")
 dock_dp = float(os.environ.get("OEM_DOCK_HEIGHT_DP", "112"))
-delta = 112.0 - dock_dp
+if oem_target == "820a":
+    delta = 112.0 - dock_dp
+elif oem_target == "e03":
+    delta = 10.0
+else:
+    delta = 0.0
 if abs(delta) > 1e-6:
     pi_re = re.compile(r'(<dimen name="page_indicator_margin_bottom">)([0-9.]+)dp(</dimen>)')
     for entry in sorted(os.listdir(res_dir)):
@@ -201,31 +209,44 @@ if abs(delta) > 1e-6:
 PYEOF
 
 for key in quick_control music_lyric vehicle_status climate quick_apps clock_weather trip_energy; do
-  cat > "$WORK/oem/res/xml/oem_widget_${key}.xml" <<EOF
+  cat > "$WORK/oem/res/xml/oem_widget_${key}_1x2.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:initialLayout="@layout/oem_card_widget_placeholder"
     android:minHeight="@dimen/oem_widget_2y_h"
+    android:minResizeHeight="@dimen/oem_widget_2y_h"
+    android:minResizeWidth="@dimen/oem_widget_1x_w"
+    android:minWidth="@dimen/oem_widget_1x_w"
+    android:previewImage="@drawable/oem_widget_preview_${key}"
+    android:resizeMode="none"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen" />
+EOF
+  cat > "$WORK/oem/res/xml/oem_widget_${key}_1x1.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:initialLayout="@layout/oem_card_widget_placeholder"
+    android:minHeight="@dimen/oem_widget_1y_h"
     android:minResizeHeight="@dimen/oem_widget_1y_h"
     android:minResizeWidth="@dimen/oem_widget_1x_w"
     android:minWidth="@dimen/oem_widget_1x_w"
     android:previewImage="@drawable/oem_widget_preview_${key}"
-    android:resizeMode="horizontal|vertical"
+    android:resizeMode="none"
     android:updatePeriodMillis="0"
     android:widgetCategory="home_screen" />
 EOF
 done
 
-cat > "$WORK/oem/res/xml/oem_widget_amap_pip.xml" <<EOF
+cat > "$WORK/oem/res/xml/oem_widget_amap_pip_1x2.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:initialLayout="@layout/oem_card_widget_placeholder"
     android:minHeight="@dimen/oem_widget_2y_h"
-    android:minResizeHeight="@dimen/oem_widget_1y_h"
+    android:minResizeHeight="@dimen/oem_widget_2y_h"
     android:minResizeWidth="@dimen/oem_widget_1x_w"
-    android:minWidth="@dimen/oem_widget_2x_w"
+    android:minWidth="@dimen/oem_widget_1x_w"
     android:previewImage="@drawable/oem_widget_preview_amap_pip"
-    android:resizeMode="horizontal|vertical"
+    android:resizeMode="none"
     android:updatePeriodMillis="0"
     android:widgetCategory="home_screen" />
 EOF
@@ -409,7 +430,7 @@ extra_components_xml = """
     </receiver>
 
     <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemQuickControlWidgetProvider"
+        android:name="com.cardesk.launcher.oem.widgets.OemQuickControlWidgetProvider1x2"
         android:exported="true"
         android:label="快捷车控">
         <intent-filter>
@@ -417,11 +438,22 @@ extra_components_xml = """
         </intent-filter>
         <meta-data
             android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_quick_control" />
+            android:resource="@xml/oem_widget_quick_control_1x2" />
+    </receiver>
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemQuickControlWidgetProvider1x1"
+        android:exported="true"
+        android:label="快捷车控">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_quick_control_1x1" />
     </receiver>
 
     <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemMusicLyricWidgetProvider"
+        android:name="com.cardesk.launcher.oem.widgets.OemMusicLyricWidgetProvider1x2"
         android:exported="true"
         android:label="音乐歌词">
         <intent-filter>
@@ -429,11 +461,22 @@ extra_components_xml = """
         </intent-filter>
         <meta-data
             android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_music_lyric" />
+            android:resource="@xml/oem_widget_music_lyric_1x2" />
+    </receiver>
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemMusicLyricWidgetProvider1x1"
+        android:exported="true"
+        android:label="音乐歌词">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_music_lyric_1x1" />
     </receiver>
 
     <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemVehicleStatusWidgetProvider"
+        android:name="com.cardesk.launcher.oem.widgets.OemVehicleStatusWidgetProvider1x2"
         android:exported="true"
         android:label="车况续航">
         <intent-filter>
@@ -441,11 +484,22 @@ extra_components_xml = """
         </intent-filter>
         <meta-data
             android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_vehicle_status" />
+            android:resource="@xml/oem_widget_vehicle_status_1x2" />
+    </receiver>
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemVehicleStatusWidgetProvider1x1"
+        android:exported="true"
+        android:label="车况续航">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_vehicle_status_1x1" />
     </receiver>
 
     <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider"
+        android:name="com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider1x2"
         android:exported="true"
         android:label="空调控制">
         <intent-filter>
@@ -453,11 +507,22 @@ extra_components_xml = """
         </intent-filter>
         <meta-data
             android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_climate" />
+            android:resource="@xml/oem_widget_climate_1x2" />
+    </receiver>
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider1x1"
+        android:exported="true"
+        android:label="空调控制">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_climate_1x1" />
     </receiver>
 
     <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemQuickAppsWidgetProvider"
+        android:name="com.cardesk.launcher.oem.widgets.OemQuickAppsWidgetProvider1x2"
         android:exported="true"
         android:label="快捷应用">
         <intent-filter>
@@ -465,11 +530,22 @@ extra_components_xml = """
         </intent-filter>
         <meta-data
             android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_quick_apps" />
+            android:resource="@xml/oem_widget_quick_apps_1x2" />
+    </receiver>
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemQuickAppsWidgetProvider1x1"
+        android:exported="true"
+        android:label="快捷应用">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_quick_apps_1x1" />
     </receiver>
 
     <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemClockWeatherWidgetProvider"
+        android:name="com.cardesk.launcher.oem.widgets.OemClockWeatherWidgetProvider1x2"
         android:exported="true"
         android:label="时钟天气">
         <intent-filter>
@@ -477,11 +553,22 @@ extra_components_xml = """
         </intent-filter>
         <meta-data
             android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_clock_weather" />
+            android:resource="@xml/oem_widget_clock_weather_1x2" />
+    </receiver>
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemClockWeatherWidgetProvider1x1"
+        android:exported="true"
+        android:label="时钟天气">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_clock_weather_1x1" />
     </receiver>
 
     <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemTripEnergyWidgetProvider"
+        android:name="com.cardesk.launcher.oem.widgets.OemTripEnergyWidgetProvider1x2"
         android:exported="true"
         android:label="行程能耗">
         <intent-filter>
@@ -489,11 +576,22 @@ extra_components_xml = """
         </intent-filter>
         <meta-data
             android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_trip_energy" />
+            android:resource="@xml/oem_widget_trip_energy_1x2" />
+    </receiver>
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemTripEnergyWidgetProvider1x1"
+        android:exported="true"
+        android:label="行程能耗">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_trip_energy_1x1" />
     </receiver>
 
     <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemAmapPipWidgetProvider"
+        android:name="com.cardesk.launcher.oem.widgets.OemAmapPipWidgetProvider1x2"
         android:exported="true"
         android:label="高德画中画">
         <intent-filter>
@@ -501,7 +599,7 @@ extra_components_xml = """
         </intent-filter>
         <meta-data
             android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_amap_pip" />
+            android:resource="@xml/oem_widget_amap_pip_1x2" />
     </receiver>
 </components>
 """
@@ -549,7 +647,29 @@ else:
 .end method
 """
 
-extra_methods = resume_method + """
+stop_pattern = r"(\.method protected onStop\(\)V[\s\S]*?)(\n\s+return-void\n\.end method)"
+if re.search(stop_pattern, l_text):
+    l_text = re.sub(
+        stop_pattern,
+        r"\1\n\n    invoke-static {p0}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->onLauncherStop(Landroid/app/Activity;)V\2",
+        l_text,
+        count=1,
+    )
+    stop_method = ""
+else:
+    stop_method = """
+.method protected onStop()V
+    .locals 0
+
+    invoke-super {p0}, Lecarx/launcher3/BaseActivity;->onStop()V
+
+    invoke-static {p0}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->onLauncherStop(Landroid/app/Activity;)V
+
+    return-void
+.end method
+"""
+
+extra_methods = resume_method + stop_method + """
 .method protected onPause()V
     .locals 0
 

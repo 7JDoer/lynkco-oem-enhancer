@@ -63,6 +63,8 @@ internal class OemAppDockBackdrop {
     private var attached = false
     private var wantShown = false
     private var navHidden = false
+    /** 底栏可见性与 Home 键层级回调（复用同一次 dumpsys，零额外开销）。 */
+    var onNavBarSnapshot: ((navVisible: Boolean, homeAboveNav: Boolean) -> Unit)? = null
     /** null = 尚未校验；true = 已确认位于底栏之下；false = 底栏重排后仍不满足。 */
     @Volatile
     private var zOrderSafe: Boolean? = null
@@ -79,7 +81,8 @@ internal class OemAppDockBackdrop {
         override fun run() {
             if (!wantShown) return
             verifyOrApply()
-            main.postDelayed(this, RECHECK_INTERVAL_MS)
+            val nextInterval = if (zOrderSafe == true && !navHidden) RECHECK_STABLE_INTERVAL_MS else RECHECK_INTERVAL_MS
+            main.postDelayed(this, nextInterval)
         }
     }
 
@@ -129,7 +132,15 @@ internal class OemAppDockBackdrop {
 
     private fun attach(ctx: Context) {
         if (attached) return
-        val navH = (OemTargetProfile.dockHeightDp * ctx.resources.displayMetrics.density + 0.5f).toInt()
+        val sysNavH = runCatching {
+            val resId = ctx.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            if (resId > 0) ctx.resources.getDimensionPixelSize(resId) else 0
+        }.getOrDefault(0)
+        val navH = if (sysNavH > 0) {
+            sysNavH
+        } else {
+            (OemTargetProfile.dockHeightDp * ctx.resources.displayMetrics.density + 0.5f).toInt()
+        }
         if (navH <= 0) return
         val v = view ?: BackdropView(ctx).also { view = it }
         runCatching {
@@ -165,12 +176,14 @@ internal class OemAppDockBackdrop {
         lastVerifyMs = android.os.SystemClock.uptimeMillis()
         Thread {
             var navVisible = true
+            var homeAboveNav = true
             val safe = runCatching {
                 val p = Runtime.getRuntime().exec(arrayOf("/system/bin/dumpsys", "window", "windows"))
                 val lines = p.inputStream.bufferedReader().readLines()
                 p.waitFor()
                 var mine = -1
                 var nav = -1
+                var homeBtn = -1
                 var curIsNav = false
                 lines.forEach { line ->
                     val t = line.trim()
@@ -179,6 +192,7 @@ internal class OemAppDockBackdrop {
                         curIsNav = t.contains("CarNavigationBar")
                         if (mine < 0 && t.contains(WINDOW_TITLE)) mine = idx
                         if (nav < 0 && curIsNav) nav = idx
+                        if (homeBtn < 0 && t.contains(OemDockHomeButton.WINDOW_TITLE)) homeBtn = idx
                         return@forEach
                     }
                     // 底栏窗口自己的可见态：0 = VISIBLE，其余（GONE/INVISIBLE）都算「底栏不在屏上」。
@@ -190,14 +204,16 @@ internal class OemAppDockBackdrop {
                             .let { it == "0" || it == "0x0" }
                     }
                 }
-                Log.i(TAG, "zorder check mine=$mine nav=$nav navVisible=$navVisible lines=${lines.size}")
+                Log.i(TAG, "zorder check mine=$mine nav=$nav homeBtn=$homeBtn navVisible=$navVisible lines=${lines.size}")
                 if (nav < 0) navVisible = false
+                homeAboveNav = homeBtn >= 0 && (nav < 0 || homeBtn < nav)
                 mine >= 0 && nav >= 0 && mine > nav
             }.onFailure {
                 Log.w(TAG, "zorder check failed", it)
             }.getOrDefault(false)
             main.post {
                 verifying = false
+                onNavBarSnapshot?.invoke(navVisible, homeAboveNav)
                 if (navVisible != !navHidden) {
                     navHidden = !navVisible
                     Log.i(TAG, "navbar visibility changed hidden=$navHidden")
@@ -319,5 +335,6 @@ internal class OemAppDockBackdrop {
         const val VERIFY_COOLDOWN_MS = 2500L
         const val GIVE_UP_COOLDOWN_MS = 60_000L
         const val RECHECK_INTERVAL_MS = 5_000L
+        const val RECHECK_STABLE_INTERVAL_MS = 20_000L
     }
 }

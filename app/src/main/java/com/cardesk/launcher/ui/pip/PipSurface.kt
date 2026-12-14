@@ -253,6 +253,8 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
      * 直到手动点击画中画。这里置位后，在导航页可见且桌面在屏上时自动聚焦虚拟屏栈一次。
      */
     private var needsResumeWake: Boolean = false
+    /** 承载面是否真的经历过 surfaceDestroyed（高德 MapSurfaceView 必已被销毁，回可见态必须补一次 onResume）。 */
+    private var surfaceWasDestroyed: Boolean = false
     private var resumeWakeTag: String = ""
     private var resumeWakeRetries: Int = 0
 
@@ -793,6 +795,7 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         lastSurfaceHealth = null
         surfaceLostStreak = 0
         needsResumeWake = false
+        surfaceWasDestroyed = false
         resumeWakeRetries = 0
         cancelPendingWake()
         // 镜像路线自己建的虚拟屏要自己释放（`ActivityView.release` 管不到它）
@@ -846,8 +849,11 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
             // 镜像路线离屏停放时触摸排除区在屏外；切页动画落位后刷新成屏内坐标。
             handler.removeCallbacks(tapExcludeRefresh)
             handler.postDelayed(tapExcludeRefresh, TAP_EXCLUDE_SETTLE_MS)
-            // 切回导航页**不补唤醒**：用户滑到导航页那一刻抢焦点，高德同样会把全屏地图弹到主屏
-            // （与 [onHostStarted] / [onHostResumed] 同一条自维持循环）。欠的唤醒只记账。
+            // 若承载面离屏期间确实被销毁重建过（如从其它 App / 设置页回到首页后再滑到画中画页），
+            // 高德的 MapSurfaceView 已被销毁且尚未收到 onResume，此处补一次受短冷却保护的唤醒。
+            if (surfaceWasDestroyed && HomeForeground.isOnScreen) {
+                scheduleResumeWake("切回画中画页-承载面已重建", RESUME_WAKE_REBUILD_DELAY_MS, WakeKind.SURFACE_REBUILD)
+            }
         } else {
             handler.removeCallbacks(surfaceRecheck)
             handler.removeCallbacks(tapExcludeRefresh)
@@ -1069,7 +1075,10 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         if (wake) {
             // 搬完补一次 onResume：任务从后台屏切回来时 Activity 可能停在 pause 态。
             needsResumeWake = true
-            if (HomeForeground.isOnScreen) scheduleResumeWake("承载任务搬回", RESUME_WAKE_REBUILD_DELAY_MS)
+            surfaceWasDestroyed = true
+            if (HomeForeground.isOnScreen) {
+                scheduleResumeWake("承载任务搬回", RESUME_WAKE_REBUILD_DELAY_MS, WakeKind.SURFACE_REBUILD)
+            }
         }
     }
 
@@ -1107,6 +1116,9 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         hostResumeAtMs = SystemClock.elapsedRealtime()
         if (contentVisible && ready && content != null && packageName.isNotBlank()) {
             checkDisplaySurface("回桌面恢复")
+            if (surfaceWasDestroyed && HomeForeground.isOnScreen) {
+                scheduleResumeWake("回桌面-承载面已重建", RESUME_WAKE_REBUILD_DELAY_MS, WakeKind.SURFACE_REBUILD)
+            }
         }
     }
 
@@ -1225,12 +1237,14 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
     private fun bindSurfaceWakeListeners(view: View, host: PipMirrorHost?) {
         val onDestroyed = {
             needsResumeWake = true
+            surfaceWasDestroyed = true
             cancelPendingAutoWake()
         }
         val onRebuilt = {
             needsResumeWake = true
+            surfaceWasDestroyed = true
             if (contentVisible && HomeForeground.isOnScreen) {
-                scheduleResumeWake("承载面重建", RESUME_WAKE_REBUILD_DELAY_MS)
+                scheduleResumeWake("承载面重建", RESUME_WAKE_REBUILD_DELAY_MS, WakeKind.SURFACE_REBUILD)
             }
         }
         if (host != null) {
@@ -1250,7 +1264,7 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
     }
 
     /** 唤醒的来源档位 —— 决定要不要过「冷却 / 桌面稳定期」那两道闸。 */
-    private enum class WakeKind { AUTO, LAUNCH, USER }
+    private enum class WakeKind { AUTO, SURFACE_REBUILD, LAUNCH, USER }
 
     /** 已经排进队列、还没执行的唤醒是哪一档；null = 队列里没有。 */
     private var pendingWakeKind: WakeKind? = null
@@ -1309,6 +1323,22 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         // [WakeKind.LAUNCH]（承载应用刚启动落地）**不过这两道闸**：那一刻它必然停在 PAUSED、
         // 一帧都没画（AVD 实测永久黑屏），而启动本身是离散事件（进导航页 / 刷新 / 自愈重拉），
         // 不会自维持成循环。
+        if (kind == WakeKind.SURFACE_REBUILD) {
+            val now = SystemClock.elapsedRealtime()
+            val sinceWake = if (lastWakeAtMs == 0L) Long.MAX_VALUE else now - lastWakeAtMs
+            if (sinceWake < SURFACE_REBUILD_WAKE_COOLDOWN_MS) {
+                needsResumeWake = true
+                Logx.i(
+                    LogTags.NAV_UI,
+                    "承载面重建唤醒短冷却内跳过",
+                    "pkg" to packageName,
+                    "role" to role,
+                    "tag" to tag,
+                    "sinceWakeMs" to sinceWake,
+                )
+                return
+            }
+        }
         if (kind == WakeKind.AUTO) {
             val now = SystemClock.elapsedRealtime()
             val sinceWake = if (lastWakeAtMs == 0L) Long.MAX_VALUE else now - lastWakeAtMs
@@ -1399,6 +1429,18 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
     }
 
     /**
+     * 优先将画中画承载应用所在的独占栈直接迁到主屏全屏显示（不触发 AMS reparent 混栈）。
+     * 成功返回 `true`；失败时调用方应退回普通 `startActivity(launch)`。
+     */
+    fun moveHostToMainDisplayForFullscreen(): Boolean {
+        val c = content ?: return false
+        val pkg = packageName
+        if (!ready || pkg.isBlank()) return false
+        notifyUserOpenedFullscreen()
+        return HostTaskMigration.moveHostToMainDisplay(c, pkg)
+    }
+
+    /**
      * 主动**回收焦点**（双画布局落定 / 副画启动落地 / 覆盖层退出后调用）。
      *
      * 只给主画用：内部仍会过 [PipFocusPolicy.mayWake] 那道闸，
@@ -1464,11 +1506,14 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
             // 唤醒前先体检输出面：若 360 退出或重建期间 VirtualDisplay 丢了 Surface，
             // 先把 Surface 绑回再 setFocusedStack，避免只唤醒栈却无处出帧。
             checkDisplaySurface(resumeWakeTag)
+            // 唤醒前挂 4 秒逃逸守护：若高德拿到焦点后把 Activity 弹到主屏，onPause 立刻拦回虚拟屏。
+            HostTaskMigration.armEscapeGuard(v, packageName)
             val woke = runCatching { ActivityEmbed.resumeHostedTask(v, packageName) }
                 .onFailure { Logx.w(LogTags.NAV_UI, "唤醒画中画承载任务异常", it, "role" to role, "tag" to resumeWakeTag) }
                 .getOrDefault(false)
             if (woke) {
                 needsResumeWake = false
+                surfaceWasDestroyed = false
                 resumeWakeRetries = 0
                 lastWakeAtMs = SystemClock.elapsedRealtime()
                 Logx.i(
@@ -1605,7 +1650,8 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         // 「看门狗只要欠账就补一次 `setFocusedStack`」（3 秒一轮）。
         // 现在两条都收口：欠账只在 [autoWakeGateOpen]（冷却 + 桌面稳定期）都满足时还一次，
         // 否则继续记账 —— 画面真没了由下面的黑屏自愈接手，用户想立刻弄活就点「刷新」。
-        if (needsResumeWake && autoWakeGateOpen()) {
+        // 仅当承载面确实经历过销毁重建且通过两道闸时才补唤醒，避免地图正常渲染时看门狗定时抢焦点诱发高德全屏。
+        if (needsResumeWake && surfaceWasDestroyed && autoWakeGateOpen()) {
             scheduleResumeWake("看门狗补唤醒", 0L)
         }
         // 黑屏自愈：进程活着但画面没了的情形
@@ -2461,6 +2507,9 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         /** 首次唤醒未拿到虚拟屏栈时的重试间隔与上限。 */
         const val RESUME_WAKE_RETRY_MS = 350L
         const val RESUME_WAKE_MAX_RETRIES = 2
+
+        /** 两次承载面重建唤醒之间的冷却（避免实车承载面频繁重建时反复抢焦点诱发高德弹全屏）。 */
+        const val SURFACE_REBUILD_WAKE_COOLDOWN_MS = 15_000L
 
         /**
          * 两次**自动**唤醒（抢焦点）之间的最小间隔。

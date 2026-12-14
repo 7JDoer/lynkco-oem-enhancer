@@ -311,8 +311,12 @@ object AdaptapiSensors {
     private var listener: Any? = null
     private val registeredIds = LinkedHashSet<Int>()
 
-    /** 续航探针的调度器（`main` handler）。 */
-    private val main = Handler(Looper.getMainLooper())
+    /** 续航探针的调度器（独立低优先级后台线程，避免同步 Binder 调用阻塞主线程）。 */
+    private val main: Handler by lazy {
+        val t = android.os.HandlerThread("cardesk-sensor-probe", android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        t.start()
+        Handler(t.looper)
+    }
 
     /** 剩余续航（km）；-1 = 不可读。 */
     private val rangeKm = AtomicInteger(-1)
@@ -887,6 +891,10 @@ object AdaptapiSensors {
         // 刚读到过就先用缓存（容量是车机常量，不会变）
         if (fuelCapacityCache > 0f && now - fuelCapacityAt < FUEL_CAPACITY_CACHE_MS) {
             return fuelCapacityCache
+        }
+        // 读不到时同样退避 30s，避免每轮采样反复跨进程调 CarInfoManager
+        if (fuelCapacityCache <= 0f && fuelCapacityAt > 0L && now - fuelCapacityAt < 30_000L) {
+            return 0f
         }
         val v = runCatching { readFuelCapacity(c) }.getOrElse {
             Logx.w(LogTags.SIGNAL, "读油箱容量失败", it, "id" to INFO_FUEL_CAPACITY)

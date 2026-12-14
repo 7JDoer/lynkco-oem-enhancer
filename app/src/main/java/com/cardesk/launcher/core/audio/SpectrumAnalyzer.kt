@@ -85,7 +85,11 @@ class SpectrumAnalyzer private constructor() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val listeners = LinkedHashSet<Listener>()
+    private val listeners = java.util.concurrent.CopyOnWriteArraySet<Listener>()
+    @Volatile
+    private var silentStreak = 0
+    @Volatile
+    private var silencePublished = false
     private var appContext: Context? = null
     private var audioManager: AudioManager? = null
 
@@ -478,15 +482,25 @@ class SpectrumAnalyzer private constructor() {
 
     // ------------------------------------------------------------------ 轮询
 
-    /** 排下一次轮询（10Hz）。 */
+    /** 排下一次轮询（播放中 10Hz；无订阅或静音无播放时降频至 1Hz，避免空转占 CPU 与主线程）。 */
     private fun schedulePoll() {
         val h = worker ?: return
         pollTask?.let { h.removeCallbacks(it) }
         val task = object : Runnable {
             override fun run() {
                 if (!started) return
-                captureOnce()
-                h.postDelayed(this, SpectrumCapture.POLL_INTERVAL_MS)
+                val nextDelayMs = if (listeners.isEmpty()) {
+                    IDLE_POLL_INTERVAL_MS
+                } else {
+                    captureOnce()
+                    val musicActive = runCatching { audioManager?.isMusicActive == true }.getOrDefault(true)
+                    if (!musicActive && silentStreak >= SILENT_IDLE_FRAMES) {
+                        IDLE_POLL_INTERVAL_MS
+                    } else {
+                        SpectrumCapture.POLL_INTERVAL_MS
+                    }
+                }
+                h.postDelayed(this, nextDelayMs)
             }
         }
         pollTask = task
@@ -542,7 +556,20 @@ class SpectrumAnalyzer private constructor() {
         val calibrated = SpectrumBands.calibrate(raw)
         smoothed = SpectrumBands.smooth(smoothed, calibrated, SMOOTH_DECAY)
         bands = smoothed
-        level = smoothed.maxOrNull() ?: 0f
+        val lv = smoothed.maxOrNull() ?: 0f
+        level = lv
+        if (lv < SILENCE_LEVEL_THRESHOLD) {
+            if (silentStreak < SILENT_IDLE_FRAMES) silentStreak++
+            if (silentStreak >= SILENT_IDLE_FRAMES && silencePublished) {
+                return
+            }
+            if (silentStreak >= SILENT_IDLE_FRAMES) {
+                silencePublished = true
+            }
+        } else {
+            silentStreak = 0
+            silencePublished = false
+        }
         publish()
     }
 
@@ -611,6 +638,15 @@ class SpectrumAnalyzer private constructor() {
          * 以前是对称 EMA（α=0.35），上升沿只有 35% 权重 ⇒ 灯跟不上鼓点。
          */
         const val SMOOTH_DECAY = 0.70f
+
+        /** 无订阅者或持续静音无播放时的低频检测间隔（毫秒）。 */
+        private const val IDLE_POLL_INTERVAL_MS = 1000L
+
+        /** 连续多少帧低于静音阈值后进入低频空闲态（30 帧 ≈ 3 秒）。 */
+        private const val SILENT_IDLE_FRAMES = 30
+
+        /** 静音判定电平阈值。 */
+        private const val SILENCE_LEVEL_THRESHOLD = 0.005f
 
         @Volatile
         private var instance: SpectrumAnalyzer? = null

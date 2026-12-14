@@ -436,7 +436,49 @@ object ActivityEmbed {
             )
         }
 
-        val picked = PipResumeWake.pickStackOnDisplay(ourId, pkg, targets) ?: return false
+        val picked = PipResumeWake.pickStackOnDisplay(ourId, pkg, targets)
+        if (picked == null) {
+            // 若虚拟屏上只有异包名栈（如 QQ 音乐），先将其迁回主屏，绝不误唤醒它。
+            HostTaskMigration.evictForeignStacksFromVirtualDisplay(ourId, pkg)
+            return false
+        }
+        // 清理同屏上的其它异包名栈，避免遮挡目标承载栈。
+        HostTaskMigration.evictForeignStacksFromVirtualDisplay(ourId, pkg)
+        val pickedTarget = targets.firstOrNull { it.stackId == picked.stackId }
+
+        // 防御：若虚拟屏栈顶被其它应用（如 820A 上的 ecarx.launcher3/.AppPane 应用抽屉）压住，
+        // 直接 setFocusedStack 只会唤醒栈顶的应用抽屉！先把目标应用的 task 提到栈顶。
+        if (pickedTarget != null && !pickedTarget.topPackage.isNullOrBlank() && pickedTarget.topPackage != pkg) {
+            val hostIdx = pickedTarget.taskNames.indexOfLast { name ->
+                name.startsWith("$pkg/") || name == pkg
+            }
+            val hostTaskId = pickedTarget.taskIds.getOrNull(hostIdx)
+            var brought = false
+            if (hostTaskId != null) {
+                val am = view.context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                brought = runCatching {
+                    am?.moveTaskToFront(hostTaskId, 0)
+                    am != null
+                }.getOrDefault(false)
+            }
+            if (!brought) {
+                runCatching {
+                    val launch = view.context.packageManager.getLaunchIntentForPackage(pkg)
+                        ?.addFlags(PIP_LAUNCH_FLAGS)
+                    if (launch != null) startActivity(view, launch)
+                }
+            }
+            Logx.w(
+                LogTags.NAV_UI,
+                "虚拟屏栈顶被其它应用占压，已将目标应用提到最前",
+                "pkg" to pkg,
+                "intruder" to pickedTarget.topPackage,
+                "display" to ourId,
+                "stack" to picked.stackId,
+                "hostTaskId" to hostTaskId,
+                "brought" to brought,
+            )
+        }
 
         val focusedByStack = runCatching {
             svc.javaClass.getMethod("setFocusedStack", Int::class.javaPrimitiveType)
@@ -500,38 +542,37 @@ object ActivityEmbed {
      *
      * 详见 [HostTaskMigration]。
      */
-    fun startActivity(view: View, intent: Intent) {
+    fun startActivity(view: View, intent: Intent, scheduleMigration: Boolean = true) {
         val pkg = intent.`package`
 
         // —— 1) 隐藏 API：startActivity(PendingIntent, ActivityOptions) ——
         if (startViaPendingIntent(view, intent)) {
             Logx.i(LogTags.NAV_UI, "ActivityView 启动承载应用", "pkg" to pkg, "api" to "pendingIntent")
-            HostTaskMigration.schedule(view, pkg)
+            if (scheduleMigration) HostTaskMigration.schedule(view, pkg)
             return
         }
         // —— 2) startActivityForResult(Intent, int)（API 29 上带 displayId）——
         if (startViaIntentForResult(view, intent)) {
             Logx.i(LogTags.NAV_UI, "ActivityView 启动承载应用", "pkg" to pkg, "api" to "startActivityForResult")
-            HostTaskMigration.schedule(view, pkg)
+            if (scheduleMigration) HostTaskMigration.schedule(view, pkg)
             return
         }
         // —— 3) 兜底：startActivity(Intent) ——
         // API 28 / 30+ 都带 displayId（会落在 VirtualDisplay 上）；
-        // 只有 API 29 的 `startActivity(Intent)` 不带 displayId → 应用全屏抢屏。
+        // API 29（E03）的 `startActivity(Intent)` 不带 displayId → 必落主屏全屏抢屏，绝不走此兜底。
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            Logx.w(
+                LogTags.NAV_UI,
+                "API 29 跳过不带 displayId 的 startActivity(Intent) 兜底，防止全屏抢屏",
+                "pkg" to pkg,
+            )
+            return
+        }
         runCatching {
             view.javaClass.getMethod("startActivity", Intent::class.java).invoke(view, intent)
         }.onSuccess {
-            // 排障场景：「画中画变成全屏 / 桌面被应用盖住」——API 29 上这条路径就是全屏抢屏。
-            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-                Logx.w(
-                    LogTags.NAV_UI,
-                    "ActivityView 走 startActivity(Intent) 兜底：应用会全屏抢屏",
-                    "pkg" to pkg,
-                )
-            } else {
-                Logx.i(LogTags.NAV_UI, "ActivityView 启动承载应用", "pkg" to pkg, "api" to "startActivity")
-            }
-            HostTaskMigration.schedule(view, pkg)
+            Logx.i(LogTags.NAV_UI, "ActivityView 启动承载应用", "pkg" to pkg, "api" to "startActivity")
+            if (scheduleMigration) HostTaskMigration.schedule(view, pkg)
         }.onFailure {
             Logx.w(LogTags.NAV_UI, "ActivityView 启动承载应用失败", it, "pkg" to pkg)
         }

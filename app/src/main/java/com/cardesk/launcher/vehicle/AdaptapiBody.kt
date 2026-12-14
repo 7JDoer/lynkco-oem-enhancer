@@ -324,7 +324,11 @@ object AdaptapiBody {
             // `DOOR_POS`（`0x16400B00`，AOSP 标准属性 id），我们之前没接这一档。
             val viaProp = CarBodySignals.readDoorsViaProperty()
             if (viaProp != null) {
-                Logx.i(LogTags.SIGNAL, "车门状态走 DOOR_POS 属性", "closed" to viaProp.joinToString(","))
+                val summary = viaProp.joinToString(",")
+                if (summary != lastLoggedDoorPropSummary) {
+                    lastLoggedDoorPropSummary = summary
+                    Logx.i(LogTags.SIGNAL, "车门状态走 DOOR_POS 属性", "closed" to summary)
+                }
                 return DoorState(viaProp, BodyState.aggregateAllClosed(viaProp), hood = hood, trunk = trunk)
             }
             // 这条日志**必须节流**——
@@ -359,28 +363,33 @@ object AdaptapiBody {
     /** 「车门读不到」日志的节流间隔（毫秒）。 */
     private const val DOOR_LOG_THROTTLE_MS = 60_000L
 
+    /** 辅助区域（引擎盖/后备箱）固件不支持时的退避间隔（毫秒）。 */
+    private const val AUX_UNSUPPORTED_RETRY_MS = 60_000L
+
     /** 上次打「车门读不到」日志的时间。 */
     private var lastDoorFailLogAt = 0L
 
-    /**
-     * 读一个「非门位」的区域（引擎盖 / 后备箱）。
-     *
-     * 区域号按名解析（`DOOR_HOOD` / `DOOR_REAR`），解析不到就返回 null ——
-     * 不拿别的区域号顶替。
-     *
-     * 口径用 [CarSignalMath.interpretLatchClosed]：`0` = 关、`1` = 开，
-     * 其余（厂商把 `IDLE` / `STOP` 也映射到 `553844993`）一律**读不出来** ——
-     * 「静止不动」说成「关着」是编的。
-     */
+    /** 上次落盘的 DOOR_POS 属性摘要（值未变时不重复写盘）。 */
+    private var lastLoggedDoorPropSummary: String? = null
+
+    /** 不支持的辅助区域退避表（key = func << 32 | zone -> nextTryAtMs）。 */
+    private val auxUnsupportedUntil = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
     private fun readAuxZone(gw: VehicleGateway, func: Int, zone: Int?, label: String): Boolean? {
         if (zone == null) return null
+        if (supported(gw, func, zone) == false) return null
+        val key = (func.toLong() shl 32) or (zone.toLong() and 0xFFFF_FFFFL)
+        val now = System.currentTimeMillis()
+        val retryAt = auxUnsupportedUntil[key]
+        if (retryAt != null && now < retryAt) return null
         val raw = gw.readRawFunctionValue(func, zone) ?: return null
         if (CarSignalMath.isUnsupportedRaw(raw)) {
+            auxUnsupportedUntil[key] = now + AUX_UNSUPPORTED_RETRY_MS
             Logx.d(LogTags.SIGNAL, "车身区域不被固件支持", "label" to label, "zone" to zone, "raw" to raw)
             return null
         }
+        auxUnsupportedUntil.remove(key)
         val closed = CarSignalMath.interpretLatchClosed(raw) ?: return null
-        Logx.d(LogTags.SIGNAL, "车身区域", "label" to label, "zone" to zone, "raw" to raw, "closed" to closed)
         return closed
     }
 
@@ -557,26 +566,15 @@ object AdaptapiBody {
         var any = false
         for (i in WINDOW_ZONES.indices) {
             val zone = zoneOf(i)
+            val supported = supported(gw, func, zone)
+            // 先查固件支持探针：明确不支持的区域直接跳过，避免每轮触发 4 次必然失败的浮点 Binder 调用。
+            if (supported == false) continue
             val raw = gw.readCustomizeFunctionValue(func, zone)
             if (raw == null) {
-                Logx.d(
-                    LogTags.SIGNAL,
-                    "车窗读不到（浮点通道无返回）",
-                    "zone" to zone,
-                    "func" to func,
-                )
                 continue
             }
-            val supported = supported(gw, func, zone)
             val open = CarSignalMath.interpretWindowPosition(raw, supported)
             if (open == null) {
-                Logx.d(
-                    LogTags.SIGNAL,
-                    "车窗开度值解释不出来",
-                    "zone" to zone,
-                    "raw" to raw,
-                    "supported" to supported,
-                )
                 continue
             }
             out[i] = open

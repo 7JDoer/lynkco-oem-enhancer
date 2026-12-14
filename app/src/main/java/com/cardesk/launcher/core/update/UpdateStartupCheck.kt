@@ -25,8 +25,17 @@ object UpdateStartupCheck {
     /** 桌面起来后等多久再查（把启动带宽让给天气/车控）。 */
     const val CHECK_DELAY_MS = 3_000L
 
+    /** 网络尚未就绪导致检查失败后，允许下次回到桌面重试的最小间隔（毫秒）。 */
+    const val RETRY_COOLDOWN_MS = 60_000L
+
     @Volatile
     private var checked = false
+
+    @Volatile
+    private var inFlight = false
+
+    @Volatile
+    private var lastAttemptAtMs = 0L
 
     /** 是否应该弹窗：新版本号非 0，且不是用户刚点过「稍后」的那个版本。 */
     fun shouldPrompt(latestVersionCode: Long, skippedVersionCode: Long): Boolean =
@@ -35,39 +44,53 @@ object UpdateStartupCheck {
     /**
      * 启动检测一次（阻塞部分在后台线程）。
      *
+     * 若开机时网络尚未就绪导致拉取失败，不锁死本进程，60 秒后再次回到桌面时自动补检一次；
+     * 一旦成功拉到清单（无论有新版还是已是最新），本进程内不再重复请求。
+     *
      * @param onAvailable 查到**需要提示**的新版本时回调（主线程）。
      */
     fun maybeCheck(context: Context, prefs: Prefs, onAvailable: (R2Release) -> Unit) {
-        if (checked) return
-        checked = true
+        if (checked || inFlight) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lastAttemptAtMs > 0L && now - lastAttemptAtMs < RETRY_COOLDOWN_MS) return
+        inFlight = true
+        lastAttemptAtMs = now
         val app = context.applicationContext
         Thread({
-            val channel = AppUpdate.normalizeChannel(prefs.updateChannel)
-            val result = runCatching { AppUpdate.check(app, channel) }.getOrElse {
-                Logx.w(LogTags.SETTING, "启动检查更新失败", it)
-                return@Thread
-            }
-            when (result) {
-                is AppUpdate.CheckResult.Available -> {
-                    val code = result.release.versionCode
-                    if (shouldPrompt(code, prefs.updateSkippedVersionCode)) {
-                        Logx.event(
-                            LogTags.SETTING, "启动检测到新版本",
-                            "channel" to AppUpdate.channelLabel(channel),
-                            "version" to result.release.version, "versionCode" to code,
-                        )
-                        Handler(Looper.getMainLooper()).post { onAvailable(result.release) }
-                    } else {
-                        Logx.i(LogTags.SETTING, "启动检查更新：该版本已被稍后掉", "versionCode" to code)
-                    }
+            try {
+                val channel = AppUpdate.normalizeChannel(prefs.updateChannel)
+                val result = runCatching { AppUpdate.check(app, channel) }.getOrElse {
+                    Logx.w(LogTags.SETTING, "启动检查更新失败", it)
+                    return@Thread
                 }
-                is AppUpdate.CheckResult.UpToDate -> Logx.i(
-                    LogTags.SETTING, "启动检查更新：已是最新",
-                    "channel" to AppUpdate.channelLabel(channel), "current" to result.current,
-                )
-                is AppUpdate.CheckResult.Failed -> Logx.w(
-                    LogTags.SETTING, "启动检查更新失败（静默）", "reason" to result.reason,
-                )
+                when (result) {
+                    is AppUpdate.CheckResult.Available -> {
+                        checked = true
+                        val code = result.release.versionCode
+                        if (shouldPrompt(code, prefs.updateSkippedVersionCode)) {
+                            Logx.event(
+                                LogTags.SETTING, "启动检测到新版本",
+                                "channel" to AppUpdate.channelLabel(channel),
+                                "version" to result.release.version, "versionCode" to code,
+                            )
+                            Handler(Looper.getMainLooper()).post { onAvailable(result.release) }
+                        } else {
+                            Logx.i(LogTags.SETTING, "启动检查更新：该版本已被稍后掉", "versionCode" to code)
+                        }
+                    }
+                    is AppUpdate.CheckResult.UpToDate -> {
+                        checked = true
+                        Logx.i(
+                            LogTags.SETTING, "启动检查更新：已是最新",
+                            "channel" to AppUpdate.channelLabel(channel), "current" to result.current,
+                        )
+                    }
+                    is AppUpdate.CheckResult.Failed -> Logx.w(
+                        LogTags.SETTING, "启动检查更新失败（静默，稍后将重试）", "reason" to result.reason,
+                    )
+                }
+            } finally {
+                inFlight = false
             }
         }, "update-startup-check").start()
     }
@@ -75,5 +98,7 @@ object UpdateStartupCheck {
     /** 测试/诊断用：清掉「本进程已查过」的标记。 */
     fun resetForTest() {
         checked = false
+        inFlight = false
+        lastAttemptAtMs = 0L
     }
 }
