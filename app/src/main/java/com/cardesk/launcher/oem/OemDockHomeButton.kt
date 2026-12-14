@@ -71,6 +71,15 @@ internal class OemDockHomeButton {
         ensureAboveNavBar(force = false)
     }
 
+    /** 一键卸载或退出时立即移除底栏 Home/抽屉浮层。 */
+    fun release() {
+        main.removeCallbacksAndMessages(null)
+        val v = view ?: return
+        view = null
+        attached = false
+        runCatching { wm?.removeViewImmediate(v) }
+    }
+
     /**
      * 复用 [OemAppDockBackdrop] 的 `dumpsys window windows` 扫描结果，零额外开销同步底栏可见性与层级。
      */

@@ -565,6 +565,16 @@ object OemCardEnhancer {
         }
     }
 
+    /** 一键卸载前在主线程撤掉 Dock 浮层与画中画，避免卸载过程中残留悬浮窗口。 */
+    @JvmStatic
+    fun releaseOverlaysForUninstall() {
+        mainHandler.post {
+            runCatching { dockHomeButton.release() }
+            runCatching { appDockBackdrop.hide() }
+            runCatching { activePipRef?.get()?.release("oem_uninstall") }
+        }
+    }
+
     /**
      * 修复原车底部空调 Dock（CarNavigationBar）与状态栏被沉浸模式隐藏的问题：
      * 清空全局 `policy_control` 沉浸标志与状态栏禁用位，确保原厂底部 Dock 常驻可见。

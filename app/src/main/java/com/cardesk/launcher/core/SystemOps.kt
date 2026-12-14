@@ -163,6 +163,42 @@ object SystemOps {
         return ok
     }
 
+    /**
+     * 静默卸载指定包（或卸载系统应用的 `/data/app` 覆盖更新以恢复原厂系统版本）。
+     * 需要 `DELETE_PACKAGES`（平台签名 / system uid）；先走 `PackageInstaller.uninstall`，失败兜底 `pm uninstall`。
+     */
+    fun uninstallPackage(context: Context, packageName: String): Boolean {
+        if (packageName.isBlank()) return false
+        val hasDelete = hasPermission(context, "android.permission.DELETE_PACKAGES") || isPlatformSigned(context)
+        if (hasDelete) {
+            val piOk = runCatching {
+                val installer = context.packageManager.packageInstaller
+                val callback = PendingIntent.getBroadcast(
+                    context,
+                    packageName.hashCode(),
+                    Intent(ACTION_UNINSTALL_COMMIT).setPackage(context.packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                installer.uninstall(packageName, callback.intentSender)
+                true
+            }.getOrDefault(false)
+            if (piOk) {
+                Logx.i(LogTags.SYS, "静默卸载已提交(PackageInstaller)", "pkg" to packageName)
+                return true
+            }
+        }
+        val shellOk = runCatching {
+            val proc = Runtime.getRuntime().exec(arrayOf("pm", "uninstall", packageName))
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+        if (shellOk) {
+            Logx.i(LogTags.SYS, "静默卸载成功(pm)", "pkg" to packageName)
+        } else {
+            Logx.w(LogTags.SYS, "静默卸载失败", "pkg" to packageName, "hasDelete" to hasDelete)
+        }
+        return shellOk
+    }
+
     /** 下载并安装（更新链）。 */
     fun downloadAndInstall(context: Context, url: String): Boolean {
         if (url.isBlank()) {
@@ -472,6 +508,7 @@ object SystemOps {
     }
 
     const val ACTION_INSTALL_COMMIT = "com.cardesk.launcher.action.INSTALL_COMMIT"
+    const val ACTION_UNINSTALL_COMMIT = "com.cardesk.launcher.action.UNINSTALL_COMMIT"
 
     /** 原车 Dock/状态栏策略键。 */
     const val POLICY_CONTROL = "policy_control"

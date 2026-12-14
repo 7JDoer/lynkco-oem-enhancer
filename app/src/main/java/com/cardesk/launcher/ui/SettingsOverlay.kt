@@ -435,6 +435,7 @@ class SettingsOverlay(
                 NavItem("restart", "重启车机"),
                 // 调试工具（没有这一页，是为真机排障加的）
                 NavItem("logs", "诊断日志"),
+                NavItem("maintenance", "清理与卸载"),
                 NavItem("about", "关于"),
             ),
         ),
@@ -925,6 +926,7 @@ class SettingsOverlay(
             "diagnostics" -> pageDiagnostics()
             "restart" -> pageRestart()
             "logs" -> pageLogs()
+            "maintenance" -> pageMaintenance()
             "ambient" -> pageAmbient()
             "about" -> pageAbout()
         }
@@ -6405,10 +6407,14 @@ class SettingsOverlay(
             if (files.isEmpty()) {
                 return
             }
-            for (f in files.take(10)) {
-                kvRow(f.name, fmtSize(f.length()), true, parent = listBox)
+            for (f in files.take(30)) {
+                if (isInstallableLanApk(f)) {
+                    lanApkRow(f, fmtSize(f.length()), listBox)
+                } else {
+                    kvRow(f.name, fmtSize(f.length()), true, parent = listBox)
+                }
             }
-            if (files.size > 10) note("… 还有 ${files.size - 10} 个文件", listBox)
+            if (files.size > 30) note("… 还有 ${files.size - 30} 个文件", listBox)
         }
 
         /** 当前这一帧的状态快照（纯数据，交给 [LanTransferRenderGate] 比较）。 */
@@ -7278,6 +7284,216 @@ class SettingsOverlay(
         runCatching {
             com.cardesk.launcher.core.Permissions.ensureRecordAudio(activity)
         }.onFailure { Logx.w(LogTags.SETTING, "申请录音权限失败", it) }
+    }
+
+    /** 局域网传输文件是否为可安装的 `.apk` 或 `.apk.1`（微信等传来的自动加 `.1` 后缀）。 */
+    private fun isInstallableLanApk(file: File): Boolean {
+        val lower = file.name.lowercase(java.util.Locale.ROOT)
+        return lower.endsWith(".apk") || lower.endsWith(".apk.1")
+    }
+
+    /** 局域网传输页的可安装 APK / APK.1 文件行（带手动点击「安装」按钮）。 */
+    private fun lanApkRow(file: File, sizeLabel: String, parent: LinearLayout) {
+        val isApk1 = file.name.lowercase(java.util.Locale.ROOT).endsWith(".apk.1")
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.round(pal.surfaceSoft, CARD_RADIUS, 1f, Skin.CHIP_STROKE)
+            setPadding(24, 16, 20, 16)
+            isClickable = true
+            setOnClickListener { installLanApkFile(file) }
+        }
+        val infoCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        infoCol.addView(
+            Ui.text(context, file.name, 20f, pal.text, bold = true).apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            },
+            LinearLayout.LayoutParams(-1, -2),
+        )
+        val tagLabel = if (isApk1) "APK.1 安装包 · $sizeLabel" else "APK 安装包 · $sizeLabel"
+        infoCol.addView(
+            Ui.text(context, tagLabel, 15f, pal.textDim),
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = 4 },
+        )
+        row.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = 16 })
+
+        val installBtn = Ui.text(context, "安装", 17f, Skin.ACCENT_INK, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(28, 10, 28, 10)
+            background = Skin.solid(Skin.ACCENT, PILL)
+            isClickable = true
+            setOnClickListener { installLanApkFile(file) }
+        }
+        row.addView(installBtn, LinearLayout.LayoutParams(-2, -2))
+        parent.addView(
+            row,
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10 },
+        )
+    }
+
+    /** 手动安装局域网传输过来的 `.apk` 或 `.apk.1` 文件（`.apk.1` 自动转为临时 `.apk` 后提交安装）。 */
+    private fun installLanApkFile(file: File) {
+        if (!file.exists() || !file.isFile) {
+            Toast.makeText(context, "文件不存在：${file.name}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Logx.event(LogTags.LAN, "手动点击安装局域网 APK", "name" to file.name, "bytes" to file.length())
+        Toast.makeText(context, "正在准备安装：${file.name}", Toast.LENGTH_SHORT).show()
+        val appCtx = context.applicationContext
+        Thread({
+            val targetApk = runCatching {
+                val lower = file.name.lowercase(java.util.Locale.ROOT)
+                if (lower.endsWith(".apk.1")) {
+                    val dir = File(appCtx.cacheDir, "lan_install").apply { mkdirs() }
+                    val cleanName = file.name.dropLast(2) // 去掉末尾 `.1`，保留 `.apk`
+                    val dst = File(dir, cleanName)
+                    file.inputStream().use { input ->
+                        dst.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    dst
+                } else {
+                    file
+                }
+            }.getOrElse { err ->
+                Logx.w(LogTags.LAN, "准备局域网安装包失败", err, "name" to file.name)
+                post { Toast.makeText(context, "读取安装包失败：${err.message}", Toast.LENGTH_LONG).show() }
+                return@Thread
+            }
+
+            val silentOk = com.cardesk.launcher.core.SystemOps.installApk(appCtx, targetApk, allowDowngrade = false)
+            if (silentOk) {
+                post {
+                    Toast.makeText(context, "已提交静默安装：${file.name}，请稍候…", Toast.LENGTH_LONG).show()
+                }
+                return@Thread
+            }
+            // 无静默安装权限时回退系统安装器
+            post {
+                val opened = runCatching {
+                    val uri = com.cardesk.launcher.core.update.ApkFileProvider.uriFor(appCtx, targetApk)
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(intent)
+                    true
+                }.getOrDefault(false)
+                if (!opened) {
+                    Toast.makeText(context, "调起安装器失败，请检查文件完整性", Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "cardesk-lan-apk-install").start()
+    }
+
+    /**
+     * 清理与卸载（增强桌面缓存/数据清理 + 一键卸载恢复原厂桌面）。
+     */
+    private fun pageMaintenance() {
+        fun fmtSize(bytes: Long): String = when {
+            bytes >= 1 shl 20 -> String.format("%.2f MB", bytes / 1048576f)
+            bytes >= 1 shl 10 -> String.format("%.1f KB", bytes / 1024f)
+            else -> "$bytes B"
+        }
+
+        section("缓存与数据清理")
+        val cacheRow = kvRow("增强桌面缓存", "计算中…", false)
+        val dataRow = kvRow("增强配置与私有数据", "计算中…", false)
+        note("仅清理增强桌面自身的缓存、日志、壁纸/3D 车模缓存与配置数据（cardesk*.xml），不会删除原车桌面卡片布局数据库，也不会删除局域网传输目录中的文件。")
+
+        fun refreshStorage() {
+            val appCtx = context.applicationContext
+            Thread({
+                val stats = com.cardesk.launcher.oem.OemMaintenance.inspectStorage(appCtx)
+                post {
+                    cacheRow.text = fmtSize(stats.cacheBytes)
+                    dataRow.text = fmtSize(stats.dataBytes)
+                }
+            }, "cardesk-storage-inspect").start()
+        }
+
+        actionButton("仅清理缓存", primary = false, full = true) {
+            val appCtx = context.applicationContext
+            Thread({
+                val freed = com.cardesk.launcher.oem.OemMaintenance.clearCache(appCtx)
+                post {
+                    Toast.makeText(context, "缓存已清理，释放 ${fmtSize(freed)}", Toast.LENGTH_LONG).show()
+                    refreshStorage()
+                }
+            }, "cardesk-clear-cache").start()
+        }
+
+        actionButton("清理缓存与增强数据", primary = false, full = true) {
+            android.app.AlertDialog.Builder(context)
+                .setTitle("清理缓存与增强数据")
+                .setMessage("将清空增强桌面的全部缓存、日志、壁纸/车模缓存及增强设置项（恢复默认配置），原车桌面卡片布局不受影响。是否继续？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认清理") { _, _ ->
+                    val appCtx = context.applicationContext
+                    Thread({
+                        val freed = com.cardesk.launcher.oem.OemMaintenance.clearEnhancerData(appCtx)
+                        post {
+                            Toast.makeText(
+                                context,
+                                "已清理缓存与增强数据（释放 ${fmtSize(freed)}），部分设置重启桌面后生效",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            refreshStorage()
+                        }
+                    }, "cardesk-clear-data").start()
+                }
+                .show()
+        }
+
+        refreshStorage()
+
+        section("一键卸载（恢复原厂桌面）")
+        kvRow("已检测增强插件", com.cardesk.launcher.oem.OemMaintenance.installedPluginSummary(context), true)
+        val uninstallStatus = Ui.text(context, "", 16f, pal.textDim).apply {
+            setLineSpacing(6f, 1f)
+            visibility = View.GONE
+        }
+        hostCol.addView(uninstallStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8 })
+        note(
+            "一键卸载将依次执行：\n" +
+                "1. 关闭并复原方控桥接、按键增强、原车最近任务、系统栏与通知监听；\n" +
+                "2. 清理增强桌面自身的缓存与配置数据；\n" +
+                "3. 卸载透明 Dock 插件（RRO）、修改版系统插件（XCSystemUIPlugin）及修改版媒体中心（ecarx.xsf.mediacenter），均回退原厂；\n" +
+                "4. 卸载增强桌面更新包，自动恢复车机原厂默认桌面版本。",
+        )
+
+        val uninstallBtn = actionButton("一键卸载并恢复原厂桌面", primary = true, full = true) {}
+        uninstallBtn.background = Ui.round(0xFFD9383A.toInt(), PILL)
+        uninstallBtn.setTextColor(0xFFFFFFFF.toInt())
+        uninstallBtn.setOnClickListener {
+            android.app.AlertDialog.Builder(context)
+                .setTitle("确认一键卸载增强桌面？")
+                .setMessage("将复原方控/按键增强，卸载所有配套插件及增强桌面，并恢复车机原厂默认桌面。确定继续吗？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认卸载") { _, _ ->
+                    uninstallBtn.isEnabled = false
+                    uninstallBtn.alpha = 0.6f
+                    uninstallStatus.visibility = View.VISIBLE
+                    uninstallStatus.text = "正在准备卸载…"
+                    com.cardesk.launcher.oem.OemMaintenance.uninstallAllAndRestoreOem(
+                        context = context,
+                        onProgress = { msg ->
+                            uninstallStatus.text = msg
+                        },
+                        onFinished = { ok, msg ->
+                            uninstallStatus.text = msg
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (!ok) {
+                                uninstallBtn.isEnabled = true
+                                uninstallBtn.alpha = 1f
+                            }
+                        },
+                    )
+                }
+                .show()
+        }
     }
 
     /**
