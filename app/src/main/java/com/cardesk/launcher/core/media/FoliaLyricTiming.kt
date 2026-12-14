@@ -210,9 +210,12 @@ object FoliaLyricTiming {
         var cursor = 0
         var lastResolved = lineStartMs.toFloat()
         words.forEachIndexed { wordIndex, word ->
-            val start = graphemeAt(word.charStart.coerceIn(0, text.length))
-            val endChar = (word.charEnd - 1).coerceIn(word.charStart, (text.length - 1).coerceAtLeast(0))
-            val end = if (text.isEmpty()) 0 else graphemeAt(endChar) + 1
+            if (text.isEmpty() || word.charStart >= text.length) return@forEachIndexed
+            val maxChar = (text.length - 1).coerceAtLeast(0)
+            val startChar = word.charStart.coerceIn(0, maxChar)
+            val start = graphemeAt(startChar)
+            val endChar = (word.charEnd - 1).coerceIn(startChar, maxChar)
+            val end = graphemeAt(endChar) + 1
             if (end <= start) return@forEachIndexed
             // 词前的间隙：零长窗口，等下一个词开口。
             for (g in cursor until start) {

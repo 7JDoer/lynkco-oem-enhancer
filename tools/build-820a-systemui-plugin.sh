@@ -152,6 +152,22 @@ public final class ThirdPartyDockHelper {
         }
     }
 
+    /** 仅在模拟器环境返回 true，用于在 820A AVD 上强制显示底栏 360 图标，不影响实车原厂硬件配置判定。 */
+    public static boolean isEmulator() {
+        try {
+            String hw = android.os.Build.HARDWARE;
+            if (hw != null && (hw.contains("ranchu") || hw.contains("goldfish"))) {
+                return true;
+            }
+            String fp = android.os.Build.FINGERPRINT;
+            if (fp != null && (fp.contains("generic") || fp.contains("emulator"))) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     /**
      * 对齐 112px 底栏中的空调中区（温度/风量）与两侧分割线，使其与座椅/内外循环/吹风等 DockIconView
      * 处于同一条水平中轴线（cy=1032px），消除原厂 136px 布局在 112px 底栏里上下错位的问题。
@@ -242,6 +258,34 @@ new_support = """.method public isSupportThirdApp(Ljava/lang/String;)Z
     return v0
 .end method"""
 pdm = pdm[:m_support.start()] + new_support + pdm[m_support.end():]
+
+# 1d) isAvmSupport(): 模拟器环境强制返回 true 以便在 820A AVD 调试底栏 360 图标，实车保持原厂 AdaptAPI 判定
+m_avm = re.search(
+    r"\.method public isAvmSupport\(\)Z.*?\.end method",
+    pdm,
+    flags=re.S,
+)
+assert m_avm, "isAvmSupport method not found in PanelDataManager.smali"
+new_avm = """.method public isAvmSupport()Z
+    .locals 1
+
+    invoke-static {}, Lcom/ecarx/systemui/plugin/panel/ThirdPartyDockHelper;->isEmulator()Z
+
+    move-result v0
+
+    if-eqz v0, :cond_real_avm
+
+    const/4 v0, 0x1
+
+    return v0
+
+    :cond_real_avm
+    iget-boolean v0, p0, Lcom/ecarx/systemui/plugin/panel/PanelDataManager;->isAvmSupport:Z
+
+    return v0
+.end method"""
+pdm = pdm[:m_avm.start()] + new_avm + pdm[m_avm.end():]
+
 open(pdm_path, "w", encoding="utf-8").write(pdm)
 print("  [patch] PanelDataManager.smali OK")
 
@@ -404,6 +448,98 @@ assert m_nbv, "onFinishInflate not found in NavigationBarView.smali"
 nbv = nbv[:m_nbv.start(2)] + "\n    invoke-static {p0}, Lcom/ecarx/systemui/plugin/panel/ThirdPartyDockHelper;->alignCenterClimateBar(Landroid/view/View;)V" + nbv[m_nbv.start(2):]
 open(nbv_path, "w", encoding="utf-8").write(nbv)
 print("  [patch] NavigationBarView.smali OK")
+
+# 5) HvacController.smali: 模拟器环境强制返回支持主副驾座椅加热/通风与全部空调项，实车保持原厂 AdaptAPI 硬件判定
+hc_path = os.path.join(dec, "smali", "com", "ecarx", "systemui", "plugin", "manager", "HvacController.smali")
+hc = open(hc_path, "r", encoding="utf-8").read()
+emu_support_methods = [
+    "getAVMSupport",
+    "isSupportDriverSeatHeating",
+    "isSupportDriverSeatVentilation",
+    "isSupportPassengerSeatHeating",
+    "isSupportPassengerSeatVentilation",
+    "isSupportAc",
+    "isSupportAuto",
+    "isSupportBlowingMode",
+    "isSupportCirculation",
+    "isSupportDriverTemp",
+    "isSupportPassengerTemp",
+    "isSupportDual",
+    "isSupportEco",
+    "isSupportFan",
+    "isSupportFrontDefrost",
+    "isSupportFrontDefrostMax",
+    "isSupportMaxAc",
+    "isSupportPower",
+    "isSupportRearDefrost",
+]
+patched_hc = 0
+for mname in emu_support_methods:
+    pat = _re.compile(rf"(\.method public {mname}\(\)Z\s+\.locals \d+\s*\n)")
+    m_hc = pat.search(hc)
+    if not m_hc:
+        continue
+    inject = (
+        f"    invoke-static {{}}, Lcom/ecarx/systemui/plugin/panel/ThirdPartyDockHelper;->isEmulator()Z\n\n"
+        f"    move-result v0\n\n"
+        f"    if-eqz v0, :cond_emu_skip_{mname}\n\n"
+        f"    const/4 v0, 0x1\n\n"
+        f"    return v0\n\n"
+        f"    :cond_emu_skip_{mname}\n"
+    )
+    hc = hc[:m_hc.end(1)] + inject + hc[m_hc.end(1):]
+    patched_hc += 1
+assert patched_hc >= 10, f"Too few HvacController methods patched: {patched_hc}"
+
+# 5b) HvacController.smali: 模拟器环境将座椅加热/通风状态返回 FunctionStatus.active
+emu_status_methods = [
+    "getDriverSeatHeatStatus",
+    "getDriverSeatVentilationStatus",
+    "getPassengerSeatHeatStatus",
+    "getPassengerSeatVentilationStatus",
+]
+patched_status = 0
+for mname in emu_status_methods:
+    pat = _re.compile(rf"(\.method public {mname}\(\)Lcom/ecarx/xui/adaptapi/FunctionStatus;\s+\.locals \d+\s*\n)")
+    m_st = pat.search(hc)
+    if not m_st:
+        continue
+    inject = (
+        f"    invoke-static {{}}, Lcom/ecarx/systemui/plugin/panel/ThirdPartyDockHelper;->isEmulator()Z\n\n"
+        f"    move-result v0\n\n"
+        f"    if-eqz v0, :cond_emu_st_{mname}\n\n"
+        f"    sget-object v0, Lcom/ecarx/xui/adaptapi/FunctionStatus;->active:Lcom/ecarx/xui/adaptapi/FunctionStatus;\n\n"
+        f"    return-object v0\n\n"
+        f"    :cond_emu_st_{mname}\n"
+    )
+    hc = hc[:m_st.end(1)] + inject + hc[m_st.end(1):]
+    patched_status += 1
+assert patched_status == 4, f"Expected 4 seat status methods, patched {patched_status}"
+open(hc_path, "w", encoding="utf-8").write(hc)
+print(f"  [patch] HvacController.smali OK ({patched_hc} bool + {patched_status} status emulator-gated)")
+
+# 6) SharedPreferencesManager.smali: 模拟器环境放行 isDriverSeatSupport / isPassengerSeatSupport
+spm_path = os.path.join(dec, "smali", "com", "ecarx", "systemui", "plugin", "panel", "SharedPreferencesManager.smali")
+spm = open(spm_path, "r", encoding="utf-8").read()
+patched_spm = 0
+for mname in ("isDriverSeatSupport", "isPassengerSeatSupport"):
+    pat = _re.compile(rf"(\.method public {mname}\(Landroid/content/Context;\)Z\s+\.locals \d+\s*\n)")
+    m_sp = pat.search(spm)
+    if not m_sp:
+        continue
+    inject = (
+        f"    invoke-static {{}}, Lcom/ecarx/systemui/plugin/panel/ThirdPartyDockHelper;->isEmulator()Z\n\n"
+        f"    move-result v0\n\n"
+        f"    if-eqz v0, :cond_emu_sp_{mname}\n\n"
+        f"    const/4 v0, 0x1\n\n"
+        f"    return v0\n\n"
+        f"    :cond_emu_sp_{mname}\n"
+    )
+    spm = spm[:m_sp.end(1)] + inject + spm[m_sp.end(1):]
+    patched_spm += 1
+assert patched_spm == 2, f"Expected 2 SharedPreferencesManager seat methods, patched {patched_spm}"
+open(spm_path, "w", encoding="utf-8").write(spm)
+print(f"  [patch] SharedPreferencesManager.smali OK ({patched_spm} emulator-gated)")
 PYEOF
 
 echo "==> [4/5] Patching manifest versionCode=$TARGET_VERSION_CODE, rebuilding APK and injecting classes2.dex..."

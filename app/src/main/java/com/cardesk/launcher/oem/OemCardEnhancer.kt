@@ -74,10 +74,21 @@ import com.cardesk.launcher.core.media.TrackInfo
 import com.cardesk.launcher.oem.widgets.OemAmapPipCard
 import com.cardesk.launcher.oem.widgets.OemCabinControlWidgetCard
 import com.cardesk.launcher.oem.widgets.OemClockWeatherCard
+import com.cardesk.launcher.oem.widgets.OemEqBarsView
+import com.cardesk.launcher.oem.widgets.OemGlassPalette
+import com.cardesk.launcher.oem.widgets.OemIcon
+import com.cardesk.launcher.oem.widgets.OemIconView
+import com.cardesk.launcher.oem.widgets.OemPillProgressBar
 import com.cardesk.launcher.oem.widgets.OemQuickAppsCard
+import com.cardesk.launcher.oem.widgets.OemQuickControlCard
 import com.cardesk.launcher.oem.widgets.OemRangeEnergyWidgetCard
 import com.cardesk.launcher.oem.widgets.OemVehicleStateWidgetCard
 import com.cardesk.launcher.oem.widgets.OemWidgetKind
+import com.cardesk.launcher.oem.widgets.oemCardBg
+import com.cardesk.launcher.oem.widgets.oemDp
+import com.cardesk.launcher.oem.widgets.oemDpInt
+import com.cardesk.launcher.oem.widgets.oemIsNight
+import com.cardesk.launcher.oem.widgets.oemPillBg
 import com.cardesk.launcher.core.update.AppUpdate
 import com.cardesk.launcher.core.update.R2Release
 import com.cardesk.launcher.core.update.UpdateStartupCheck
@@ -132,7 +143,7 @@ object OemCardEnhancer {
     private var activePipRef: WeakReference<PipSurface>? = null
     private var activeLibraryPipCardRef: WeakReference<OemAmapPipCard>? = null
     private var activeMediaCardRef: WeakReference<OemMediaCard>? = null
-    private var activeVehicleCardRef: WeakReference<OemVehicleCard>? = null
+    private var activeVehicleCardRef: WeakReference<OemQuickControlCard>? = null
     private var activeWallpaperRef: WeakReference<OemWallpaperHost>? = null
     private var activeScenePageRef: WeakReference<OemScenePageHost>? = null
     private var activeVehiclePageRef: WeakReference<VehiclePage>? = null
@@ -419,8 +430,12 @@ object OemCardEnhancer {
                     return
                 }
                 activeCustomHostByKind[customKind] = WeakReference(hostView)
-                val compact1x1 = OemWidgetKind.isCompact1x1(provider) ||
-                    ((readFieldAny(widgetInfo, "spanY", "OooO0oo") as? Int) == 1)
+                val widgetSpanY = readFieldAny(widgetInfo, "spanY", "OooO0oo") as? Int
+                val compact1x1 = if (widgetSpanY != null && widgetSpanY > 0) {
+                    widgetSpanY == 1
+                } else {
+                    OemWidgetKind.isCompact1x1(provider)
+                }
                 if (customKind == OemWidgetKind.AMAP_PIP) {
                     val wantSpanX = readAmapPipSpanX(hostCtx)
                     applyWideHostViewSpan(widgetInfo, hostView, wantSpanX, "AMAP_PIP")
@@ -2488,17 +2503,21 @@ object OemCardEnhancer {
 
     private class OemMediaCard(
         context: Context,
-        private val night: Boolean,
+        initialNight: Boolean,
         private val compact: Boolean = false,
     ) : LinearLayout(context),
         MusicController.Listener,
         MusicController.ActionStateListener {
 
-        private val bgCard = if (night) 0xFF1A1F29.toInt() else 0xFFFFFFFF.toInt()
-        private val bgSoft = if (night) 0xFF262D3B.toInt() else 0xFFF2F5F8.toInt()
-        private val accent = 0xFF00B8A0.toInt()
-        private val textMain = if (night) 0xFFF5F7FA.toInt() else 0xFF18202A.toInt()
-        private val textSub = if (night) 0xFF9AA5B4.toInt() else 0xFF6B7785.toInt()
+        private var night: Boolean = initialNight
+        private var headerTitle: TextView
+        private var eqBars: OemEqBarsView
+        private var settingsBtn: FrameLayout
+        private var settingsIcon: OemIconView
+        private var coverWrap: FrameLayout
+        private var coverFallbackIcon: OemIconView
+        private var lyricBox: LinearLayout
+        private var compactEqBars: OemEqBarsView? = null
 
         private val sourceBadge: TextView
         private val coverView: ImageView
@@ -2507,14 +2526,19 @@ object OemCardEnhancer {
         private val lyricPrevView: TextView
         private val lyricMainView: TextView
         private val lyricNextView: TextView
-        private val progressBar: ProgressBar
+        private val progressBar: OemPillProgressBar
         private val timeCurView: TextView
         private val timeTotalView: TextView
-        private val btnFav: TextView
-        private val btnPrev: TextView
-        private val btnPlay: TextView
-        private val btnNext: TextView
-        private val btnMode: TextView
+        private val btnFav: FrameLayout?
+        private val iconFav: OemIconView?
+        private val btnPrev: FrameLayout
+        private val iconPrev: OemIconView
+        private val btnPlay: FrameLayout
+        private val iconPlay: OemIconView
+        private val btnNext: FrameLayout
+        private val iconNext: OemIconView
+        private val btnMode: FrameLayout?
+        private val iconMode: OemIconView?
 
         private var currentTrack: TrackInfo? = null
         private var currentFav = MediaActions.FavoriteState.UNKNOWN
@@ -2522,76 +2546,79 @@ object OemCardEnhancer {
 
         init {
             orientation = VERTICAL
-            background = roundRect(bgCard, dp(context, 16))
             clipToOutline = true
             if (compact) {
-                setPadding(dpInt(context, 16), dpInt(context, 12), dpInt(context, 16), dpInt(context, 12))
+                setPadding(oemDpInt(context, 16), oemDpInt(context, 14), oemDpInt(context, 16), oemDpInt(context, 14))
             } else {
-                setPadding(dpInt(context, 24), dpInt(context, 20), dpInt(context, 24), dpInt(context, 22))
+                setPadding(oemDpInt(context, 22), oemDpInt(context, 18), oemDpInt(context, 22), oemDpInt(context, 18))
             }
             isClickable = true
 
-            // 顶栏：标题 + 来源胶囊（点击打开播放器）
+            // 顶栏：律动波形 + 标题 + 来源胶囊 + 设置图标按钮
             val header = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val headerTitle = TextView(context).apply {
+            eqBars = OemEqBarsView(context)
+            header.addView(eqBars, LayoutParams(oemDpInt(context, 22), oemDpInt(context, 18)))
+
+            headerTitle = TextView(context).apply {
                 text = "媒体播放"
-                setTextColor(textMain)
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 15f else 18f))
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 18f else 22f))
                 typeface = Typeface.DEFAULT_BOLD
             }
-            header.addView(headerTitle, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            header.addView(headerTitle, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = oemDpInt(context, 10)
+            })
 
             sourceBadge = TextView(context).apply {
                 text = "通用音乐"
-                setTextColor(accent)
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 12f else 13f))
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 14f else 15f))
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(
-                    dpInt(context, if (compact) 10 else 12),
-                    dpInt(context, if (compact) 3 else 5),
-                    dpInt(context, if (compact) 10 else 12),
-                    dpInt(context, if (compact) 3 else 5),
+                    oemDpInt(context, if (compact) 10 else 14),
+                    oemDpInt(context, if (compact) 4 else 5),
+                    oemDpInt(context, if (compact) 10 else 14),
+                    oemDpInt(context, if (compact) 4 else 5),
                 )
-                background = roundRect(bgSoft, dp(context, 14))
                 isClickable = true
                 setOnClickListener { openCurrentPlayer() }
             }
             header.addView(sourceBadge)
-            val settingsBtn = TextView(context).apply {
-                text = "设置"
-                setTextColor(textSub)
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 12f else 13f))
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(
-                    dpInt(context, if (compact) 8 else 10),
-                    dpInt(context, if (compact) 3 else 5),
-                    dpInt(context, if (compact) 8 else 10),
-                    dpInt(context, if (compact) 3 else 5),
-                )
-                background = roundRect(bgSoft, dp(context, 14))
+
+            settingsIcon = OemIconView(context, OemIcon.SETTINGS)
+            val sBtnSz = oemDpInt(context, if (compact) 34 else 38)
+            val sIconSz = oemDpInt(context, if (compact) 18 else 20)
+            settingsBtn = FrameLayout(context).apply {
                 isClickable = true
                 setOnClickListener { openEnhancedSettings(context) }
+                addView(settingsIcon, FrameLayout.LayoutParams(sIconSz, sIconSz, Gravity.CENTER))
             }
-            header.addView(settingsBtn, LayoutParams(-2, -2).apply { leftMargin = dpInt(context, if (compact) 6 else 8) })
+            header.addView(settingsBtn, LayoutParams(sBtnSz, sBtnSz).apply { leftMargin = oemDpInt(context, 8) })
             addView(header, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
+            coverFallbackIcon = OemIconView(context, OemIcon.DISC, strokeWeight = 1.7f)
+            coverView = ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+                isClickable = true
+                setOnClickListener { openCurrentPlayer() }
+            }
+            coverWrap = FrameLayout(context).apply {
+                clipToOutline = true
+                isClickable = true
+                setOnClickListener { openCurrentPlayer() }
+                val discSz = oemDpInt(context, if (compact) 42 else 74)
+                addView(coverFallbackIcon, FrameLayout.LayoutParams(discSz, discSz, Gravity.CENTER))
+                addView(coverView, FrameLayout.LayoutParams(-1, -1))
+            }
+
             if (compact) {
-                // 1×1 紧凑横排：左侧小封面 + 右侧歌名/歌手/当前歌词，严格适配 1×1 卡片高度不溢出
-                coverView = ImageView(context).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    background = roundRect(bgSoft, dp(context, 14))
-                    clipToOutline = true
-                    isClickable = true
-                    setOnClickListener { openCurrentPlayer() }
-                }
+                // 1×1 紧凑版：左封面 + 右歌名/歌手/进度条 + 独立大字歌词栏 + 3 大核心控制键
                 titleView = TextView(context).apply {
                     text = "暂无播放"
                     gravity = Gravity.START
-                    setTextColor(textMain)
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 18f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 21f))
                     typeface = Typeface.DEFAULT_BOLD
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -2599,176 +2626,243 @@ object OemCardEnhancer {
                 artistView = TextView(context).apply {
                     text = "点击播放开始听歌"
                     gravity = Gravity.START
-                    setTextColor(textSub)
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 13f))
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                lyricPrevView = TextView(context).apply { visibility = View.GONE }
-                lyricNextView = TextView(context).apply { visibility = View.GONE }
-                lyricMainView = TextView(context).apply {
-                    text = ""
-                    gravity = Gravity.START
-                    setTextColor(accent)
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 14f))
-                    typeface = Typeface.DEFAULT_BOLD
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-
-                val infoCol = LinearLayout(context).apply {
-                    orientation = VERTICAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(titleView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-                    addView(artistView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dpInt(context, 3)
-                    })
-                    addView(lyricMainView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dpInt(context, 6)
-                    })
-                }
-                val heroRow = LinearLayout(context).apply {
-                    orientation = HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(coverView, LayoutParams(dpInt(context, 92), dpInt(context, 92)))
-                    addView(infoCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                        leftMargin = dpInt(context, 14)
-                    })
-                }
-                addView(heroRow, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                    topMargin = dpInt(context, 8)
-                })
-            } else {
-                // 大号居中专辑封面
-                coverView = ImageView(context).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    background = roundRect(bgSoft, dp(context, 20))
-                    clipToOutline = true
-                    isClickable = true
-                    setOnClickListener { openCurrentPlayer() }
-                }
-                addView(
-                    coverView,
-                    LayoutParams(dpInt(context, 220), dpInt(context, 220)).apply {
-                        gravity = Gravity.CENTER_HORIZONTAL
-                        topMargin = dpInt(context, 24)
-                    },
-                )
-
-                // 歌名 + 歌手（居中）
-                titleView = TextView(context).apply {
-                    text = "暂无播放"
-                    gravity = Gravity.CENTER
-                    setTextColor(textMain)
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 22f))
-                    typeface = Typeface.DEFAULT_BOLD
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                artistView = TextView(context).apply {
-                    text = "点击播放开始听歌"
-                    gravity = Gravity.CENTER
-                    setTextColor(textSub)
                     setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 15f))
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 }
-                addView(titleView, LayoutParams(-1, -2).apply { topMargin = dpInt(context, 20) })
-                addView(artistView, LayoutParams(-1, -2).apply { topMargin = dpInt(context, 6) })
-
-                // 三行实时歌词舞台（占据中部弹性空间）
-                val lyricStage = LinearLayout(context).apply {
-                    orientation = VERTICAL
-                    gravity = Gravity.CENTER
-                    setPadding(dpInt(context, 6), dpInt(context, 10), dpInt(context, 6), dpInt(context, 10))
+                progressBar = OemPillProgressBar(context).apply {
+                    max = 1000
+                    progress = 0
                 }
+                timeCurView = TextView(context).apply { visibility = View.GONE }
+                timeTotalView = TextView(context).apply { visibility = View.GONE }
+
+                val infoCol = LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(titleView, LayoutParams(-1, -2))
+                    addView(artistView, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 3) })
+                    addView(progressBar, LayoutParams(-1, oemDpInt(context, 7)).apply { topMargin = oemDpInt(context, 10) })
+                }
+                val heroRow = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(coverWrap, LayoutParams(oemDpInt(context, 90), oemDpInt(context, 90)))
+                    addView(infoCol, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 14) })
+                }
+                addView(heroRow, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 10) })
+
+                // 独立磨砂大字歌词栏
+                lyricPrevView = TextView(context).apply { visibility = View.GONE }
+                lyricNextView = TextView(context).apply { visibility = View.GONE }
+                compactEqBars = OemEqBarsView(context)
+                lyricMainView = TextView(context).apply {
+                    text = "等待歌词同步"
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 24f))
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                lyricBox = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(oemDpInt(context, 14), oemDpInt(context, 10), oemDpInt(context, 14), oemDpInt(context, 10))
+                    addView(compactEqBars, LayoutParams(oemDpInt(context, 18), oemDpInt(context, 16)))
+                    addView(lyricMainView, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 10) })
+                }
+                addView(lyricBox, LayoutParams(-1, 0, 1f).apply {
+                    topMargin = oemDpInt(context, 10)
+                    bottomMargin = oemDpInt(context, 10)
+                })
+
+                // 1×1 底部 3 大键（上一首 / 播放暂停 / 下一首，纯矢量图标零 Emoji）
+                val controls = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER
+                }
+                val btnH = oemDpInt(context, 52)
+                val btnGap = oemDpInt(context, 10)
+                btnFav = null
+                iconFav = null
+                btnMode = null
+                iconMode = null
+                val pPrev = vectorBtn(OemIcon.PREV, 24) { MusicController.get().previous() }
+                btnPrev = pPrev.first; iconPrev = pPrev.second
+                val pPlay = vectorBtn(OemIcon.PLAY, 26) { MusicController.get().playPause("原车桌面媒体卡") }
+                btnPlay = pPlay.first; iconPlay = pPlay.second
+                val pNext = vectorBtn(OemIcon.NEXT, 24) { MusicController.get().next() }
+                btnNext = pNext.first; iconNext = pNext.second
+                controls.addView(btnPrev, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
+                controls.addView(btnPlay, LayoutParams(0, btnH, 1.35f).apply { rightMargin = btnGap })
+                controls.addView(btnNext, LayoutParams(0, btnH, 1f))
+                addView(controls, LayoutParams(-1, -2))
+            } else {
+                // 1×2 标准版：适度收紧封面为超大号 3 行歌词留出充裕舞台
+                addView(
+                    coverWrap,
+                    LayoutParams(oemDpInt(context, 180), oemDpInt(context, 180)).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        topMargin = oemDpInt(context, 14)
+                    },
+                )
+
+                titleView = TextView(context).apply {
+                    text = "暂无播放"
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 24f))
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                artistView = TextView(context).apply {
+                    text = "点击播放开始听歌"
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 16f))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                addView(titleView, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 14) })
+                addView(artistView, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 4) })
+
+                // 磨砂玻璃 3 行超大歌词舞台
                 lyricPrevView = TextView(context).apply {
                     text = ""
                     gravity = Gravity.CENTER
-                    setTextColor(textSub)
                     alpha = 0.72f
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 19f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 22f))
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 }
                 lyricMainView = TextView(context).apply {
                     text = ""
                     gravity = Gravity.CENTER
-                    setTextColor(accent)
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 26f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 34f))
                     typeface = Typeface.DEFAULT_BOLD
-                    setLineSpacing(dp(context, 4), 1f)
+                    setLineSpacing(oemDp(context, 4), 1f)
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                 }
                 lyricNextView = TextView(context).apply {
                     text = ""
                     gravity = Gravity.CENTER
-                    setTextColor(textSub)
-                    alpha = 0.72f
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 19f))
+                    alpha = 0.80f
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 23f))
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 }
-                lyricStage.addView(lyricPrevView, LayoutParams(-1, -2))
-                lyricStage.addView(lyricMainView, LayoutParams(-1, -2).apply { topMargin = dpInt(context, 14) })
-                lyricStage.addView(lyricNextView, LayoutParams(-1, -2).apply { topMargin = dpInt(context, 14) })
-                addView(lyricStage, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpInt(context, 8) })
+                lyricBox = LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    gravity = Gravity.CENTER
+                    setPadding(oemDpInt(context, 14), oemDpInt(context, 14), oemDpInt(context, 14), oemDpInt(context, 14))
+                    addView(lyricPrevView, LayoutParams(-1, -2))
+                    addView(lyricMainView, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 12) })
+                    addView(lyricNextView, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 12) })
+                }
+                addView(lyricBox, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                    topMargin = oemDpInt(context, 14)
+                    bottomMargin = oemDpInt(context, 14)
+                })
+
+                // 进度条 + 时间
+                val progRow = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                timeCurView = TextView(context).apply {
+                    text = "00:00"
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 14f))
+                }
+                progressBar = OemPillProgressBar(context).apply {
+                    max = 1000
+                    progress = 0
+                }
+                timeTotalView = TextView(context).apply {
+                    text = "00:00"
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 14f))
+                }
+                progRow.addView(timeCurView)
+                progRow.addView(progressBar, LayoutParams(0, oemDpInt(context, 8), 1f).apply {
+                    leftMargin = oemDpInt(context, 10)
+                    rightMargin = oemDpInt(context, 10)
+                })
+                progRow.addView(timeTotalView)
+                addView(progRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+                // 底部 5 键矢量播控栏（零 Emoji）
+                val controls = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER
+                }
+                val btnH = oemDpInt(context, 60)
+                val btnGap = oemDpInt(context, 10)
+                val pFav = vectorBtn(OemIcon.HEART, 24) { MusicController.get().toggleFavorite() }
+                btnFav = pFav.first; iconFav = pFav.second
+                val pPrev = vectorBtn(OemIcon.PREV, 24) { MusicController.get().previous() }
+                btnPrev = pPrev.first; iconPrev = pPrev.second
+                val pPlay = vectorBtn(OemIcon.PLAY, 28) { MusicController.get().playPause("原车桌面媒体卡") }
+                btnPlay = pPlay.first; iconPlay = pPlay.second
+                val pNext = vectorBtn(OemIcon.NEXT, 24) { MusicController.get().next() }
+                btnNext = pNext.first; iconNext = pNext.second
+                val pMode = vectorBtn(OemIcon.REPEAT, 24) { MusicController.get().cyclePlayMode() }
+                btnMode = pMode.first; iconMode = pMode.second
+
+                controls.addView(btnFav, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
+                controls.addView(btnPrev, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
+                controls.addView(btnPlay, LayoutParams(0, btnH, 1.35f).apply { rightMargin = btnGap })
+                controls.addView(btnNext, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
+                controls.addView(btnMode, LayoutParams(0, btnH, 1f))
+                addView(controls, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = oemDpInt(context, 14)
+                })
             }
 
-            // 进度条 + 时间
-            val progRow = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            timeCurView = TextView(context).apply {
-                text = "00:00"
-                setTextColor(textSub)
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 11f else 12f))
-            }
-            progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-                max = 1000
-                progress = 0
-                progressDrawable?.setTint(accent)
-            }
-            timeTotalView = TextView(context).apply {
-                text = "00:00"
-                setTextColor(textSub)
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 11f else 12f))
-            }
-            progRow.addView(timeCurView)
-            progRow.addView(progressBar, LayoutParams(0, dpInt(context, if (compact) 5 else 6), 1f).apply {
-                leftMargin = dpInt(context, if (compact) 8 else 10)
-                rightMargin = dpInt(context, if (compact) 8 else 10)
-            })
-            progRow.addView(timeTotalView)
-            addView(progRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                if (compact) topMargin = dpInt(context, 6)
-            })
-
-            // 底部控制栏：收藏 / 上曲 / 播停 / 下曲 / 播放模式
-            val controls = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER
-            }
-            val btnH = dpInt(context, if (compact) 42 else 56)
-            val btnGap = dpInt(context, if (compact) 8 else 10)
-            btnFav = iconBtn("♡", if (compact) 17f else 20f, bgSoft, textSub) { MusicController.get().toggleFavorite() }
-            btnPrev = iconBtn("⏮", if (compact) 17f else 20f, bgSoft, textMain) { MusicController.get().previous() }
-            btnPlay = iconBtn("▶", if (compact) 19f else 22f, accent, Color.WHITE) { MusicController.get().playPause("原车桌面媒体卡") }
-            btnNext = iconBtn("⏭", if (compact) 17f else 20f, bgSoft, textMain) { MusicController.get().next() }
-            btnMode = iconBtn("循环", if (compact) 12f else 13f, bgSoft, textSub) { MusicController.get().cyclePlayMode() }
-
-            controls.addView(btnFav, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
-            controls.addView(btnPrev, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
-            controls.addView(btnPlay, LayoutParams(0, btnH, 1.35f).apply { rightMargin = btnGap })
-            controls.addView(btnNext, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
-            controls.addView(btnMode, LayoutParams(0, btnH, 1f))
-            addView(controls, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, if (compact) 8 else 14)
-            })
-
+            applyTheme()
             MusicController.get().addListener(this)
+        }
+
+        override fun onConfigurationChanged(newConfig: Configuration?) {
+            super.onConfigurationChanged(newConfig)
+            val nowNight = oemIsNight(context)
+            if (nowNight != night) {
+                night = nowNight
+                applyTheme()
+            }
+        }
+
+        private fun pal(): OemGlassPalette = OemGlassPalette.of(night)
+
+        private fun applyTheme() {
+            val p = pal()
+            background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+            headerTitle.setTextColor(p.textMain)
+            eqBars.setState(currentTrack?.playing == true, p.accent)
+            compactEqBars?.setState(currentTrack?.playing == true, p.accent)
+            sourceBadge.setTextColor(p.accent)
+            sourceBadge.background = oemCardBg(context, p.accentSoft, p.accentBorder, oemDp(context, 14))
+            settingsBtn.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
+            settingsIcon.setColor(p.textSub)
+            coverWrap.background = oemCardBg(context, p.softBg, p.border, oemDp(context, if (compact) 14 else 20))
+            coverFallbackIcon.setColor(p.accent)
+            titleView.setTextColor(p.textMain)
+            artistView.setTextColor(p.textSub)
+            lyricBox.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+            lyricPrevView.setTextColor(p.textSub)
+            lyricMainView.setTextColor(p.accent)
+            lyricNextView.setTextColor(p.textSub)
+            progressBar.setColors(if (night) 0x26FFFFFF else 0x1A0F172A, p.accent)
+            timeCurView.setTextColor(p.textSub)
+            timeTotalView.setTextColor(p.textSub)
+            btnFav?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+            iconFav?.setColor(if (currentFav.isFavorited) 0xFFE53935.toInt() else p.textSub)
+            btnPrev.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+            iconPrev.setColor(p.textMain)
+            btnPlay.background = oemPillBg(p.accent, oemDp(context, 12))
+            iconPlay.setColor(Color.WHITE)
+            btnNext.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+            iconNext.setColor(p.textMain)
+            btnMode?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+            iconMode?.setColor(p.textSub)
         }
 
         fun detach() {
@@ -2782,16 +2876,21 @@ object OemCardEnhancer {
 
         override fun onMediaChanged(track: TrackInfo?) {
             post {
+                val p = pal()
                 currentTrack = track
+                val isPlaying = track?.playing == true
+                eqBars.setState(isPlaying, p.accent)
+                compactEqBars?.setState(isPlaying, p.accent)
                 if (track == null || track.title.isBlank()) {
                     sourceBadge.text = "通用音乐"
                     titleView.text = "暂无播放"
                     artistView.text = "点击播放开始听歌"
                     coverView.setImageBitmap(null)
+                    coverFallbackIcon.visibility = View.VISIBLE
                     progressBar.progress = 0
                     timeCurView.text = "00:00"
                     timeTotalView.text = "00:00"
-                    btnPlay.text = "▶"
+                    iconPlay.setIcon(OemIcon.PLAY)
                     return@post
                 }
                 sourceBadge.text = labelForPkg(track.pkg)
@@ -2799,15 +2898,17 @@ object OemCardEnhancer {
                 artistView.text = track.artist.ifBlank { labelForPkg(track.pkg) }
                 if (track.artwork != null && !track.artwork.isRecycled) {
                     coverView.setImageBitmap(track.artwork)
+                    coverFallbackIcon.visibility = View.GONE
                 } else {
                     coverView.setImageBitmap(null)
+                    coverFallbackIcon.visibility = View.VISIBLE
                 }
                 val dur = track.durationMs.coerceAtLeast(0L)
                 val pos = track.positionMs.coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
                 progressBar.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
                 timeCurView.text = fmtTime(pos)
                 timeTotalView.text = fmtTime(dur)
-                btnPlay.text = if (track.playing) "⏸" else "▶"
+                iconPlay.setIcon(if (isPlaying) OemIcon.PAUSE else OemIcon.PLAY)
             }
         }
 
@@ -2819,7 +2920,6 @@ object OemCardEnhancer {
                         lyricMainView.text = timeline.lines[index].text
                         lyricNextView.text = timeline.lines.getOrNull(index + 1)?.text ?: ""
                     } else {
-                        // 歌曲前奏或爱趣听刚起播（positionMs=0 尚未到第一句时间戳）：先展示首句预告，避免空白
                         lyricPrevView.text = ""
                         lyricMainView.text = timeline.lines[0].text
                         lyricNextView.text = timeline.lines.getOrNull(1)?.text ?: ""
@@ -2828,7 +2928,7 @@ object OemCardEnhancer {
                 }
                 val fallback = MusicController.get().lyricState
                 lyricPrevView.text = ""
-                lyricMainView.text = fallback
+                lyricMainView.text = fallback.ifBlank { if (compact) "等待歌词同步" else "" }
                 lyricNextView.text = ""
             }
         }
@@ -2841,14 +2941,15 @@ object OemCardEnhancer {
                 currentFav = favorite
                 currentMode = playMode
                 val favOn = favorite.isFavorited
-                btnFav.text = if (favOn) "♥" else "♡"
-                btnFav.setTextColor(if (favOn) 0xFFE53935.toInt() else textSub)
-                btnMode.text = when (playMode.mode) {
-                    MediaActions.PlayMode.REPEAT_ONE -> "单曲"
-                    MediaActions.PlayMode.SHUFFLE -> "随机"
-                    MediaActions.PlayMode.REPEAT_ALL -> "循环"
-                    else -> "循环"
-                }
+                iconFav?.setIcon(if (favOn) OemIcon.HEART_FILLED else OemIcon.HEART)
+                iconFav?.setColor(if (favOn) 0xFFE53935.toInt() else pal().textSub)
+                iconMode?.setIcon(
+                    when (playMode.mode) {
+                        MediaActions.PlayMode.REPEAT_ONE -> OemIcon.REPEAT_ONE
+                        MediaActions.PlayMode.SHUFFLE -> OemIcon.SHUFFLE
+                        else -> OemIcon.REPEAT
+                    },
+                )
             }
         }
 
@@ -2870,20 +2971,19 @@ object OemCardEnhancer {
             return String.format("%02d:%02d", sec / 60L, sec % 60L)
         }
 
-        private fun iconBtn(label: String, sp: Float, bg: Int, fg: Int, onClick: () -> Unit): TextView =
-            TextView(context).apply {
-                text = label
-                gravity = Gravity.CENTER
-                setTextColor(fg)
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, sp))
-                typeface = Typeface.DEFAULT_BOLD
-                background = roundRect(bg, dp(context, 12))
+        private fun vectorBtn(icon: OemIcon, iconDp: Int, onClick: () -> Unit): Pair<FrameLayout, OemIconView> {
+            val iv = OemIconView(context, icon)
+            val sz = oemDpInt(context, iconDp)
+            val box = FrameLayout(context).apply {
                 isClickable = true
                 setOnClickListener { onClick() }
+                addView(iv, FrameLayout.LayoutParams(sz, sz, Gravity.CENTER))
             }
+            return box to iv
+        }
     }
 
-    // ------------------------------------------------------------------ 卡片库独立 1×2 增强卡片挂载
+    // ------------------------------------------------------------------ 卡片库独立增强卡片挂载（支持 1×1 ↔ 1×2 实时热切）
 
     private fun attachCustomLibraryCard(
         hostView: AppWidgetHostView,
@@ -2893,124 +2993,153 @@ object OemCardEnhancer {
         widgetInfo: Any,
         compact1x1: Boolean,
     ) {
-        if (hostView.findViewWithTag<View>(kind.viewTag) != null) return
         ensureBackendStarted(ctx.applicationContext)
 
-        val night = isNightMode(ctx)
-        val innerCard: View = when (kind) {
-            OemWidgetKind.QUICK_CONTROL -> OemVehicleCard(ctx, night).also {
-                activeVehicleCardRef?.get()?.detachObserver()
-                activeVehicleCardRef = WeakReference(it)
-            }
-            OemWidgetKind.MUSIC_LYRIC -> OemMediaCard(ctx, night, compact = compact1x1)
-            OemWidgetKind.VEHICLE_STATUS -> OemVehicleStateWidgetCard(
-                context = ctx,
-                initialNight = night,
-                onTrigger360 = { triggerCamera360Direct(ctx) },
-                onOpenVehicleDetail = { openVehicleDetail(activity ?: ctx) },
-            )
-            OemWidgetKind.CLIMATE -> OemCabinControlWidgetCard(ctx, night)
-            OemWidgetKind.QUICK_APPS -> OemQuickAppsCard(ctx, night)
-            OemWidgetKind.CLOCK_WEATHER -> OemClockWeatherCard(ctx, night)
-            OemWidgetKind.TRIP_ENERGY -> OemRangeEnergyWidgetCard(ctx, night) {
-                openVehicleDetail(activity ?: ctx)
-            }
-            OemWidgetKind.AMAP_PIP -> {
-                val pkg = detectAmapPackage(ctx) ?: "com.autonavi.amapauto"
-                val initSpanX = readAmapPipSpanX(ctx)
-                OemAmapPipCard(ctx, pkg, night, initialSpanX = initSpanX).also { pipCard ->
-                    activeLibraryPipCardRef = WeakReference(pipCard)
-                    activePipRef = WeakReference(pipCard.pipSurface)
-                    activePipPkg = pkg
-                    pipCard.onToggleSpan = { nextSpanX ->
-                        saveAmapPipSpanX(ctx, nextSpanX)
-                        applyWideHostViewSpan(widgetInfo, hostView, nextSpanX, "AMAP_PIP")
-                        pipCard.postDelayed({ pipCard.pipSurface.notifyLocationChanged() }, 150L)
-                        Logx.i(LogTags.HOME, "切换高德画中画卡片尺寸", "span" to "${nextSpanX}x2")
-                    }
-                    pipCard.onDetachedCallback = { surface ->
-                        if (activePipRef?.get() === surface) {
-                            activePipRef = null
-                        }
-                        if (activeLibraryPipCardRef?.get() === pipCard) {
-                            activeLibraryPipCardRef = null
-                        }
-                        if (activeCustomHostByKind[kind]?.get() === hostView) {
-                            activeCustomHostByKind.remove(kind)
-                        }
-                    }
-                    // 挂载后触发一次工作区同步：位于当前页则懒加载拉起高德，位于他页则保持休眠。
-                    pipCard.post {
-                        val act = activity ?: launcherActivityRef?.get() ?: return@post
-                        val decor = act.window?.decorView as? ViewGroup ?: return@post
-                        val ws = findViewByClassName(decor, OemTargetProfile.workspaceClassName) as? ViewGroup
-                            ?: return@post
-                        if (!initialDefaultPageApplied && ws.childCount > 1) {
-                            val defaultIdx = resolveNavDefaultPageIndex(ws)
-                            runCatching {
-                                writeIntField(ws, "mDefaultPage", defaultIdx)
-                                writeIntField(ws, "mOriginalDefaultPage", defaultIdx)
-                                ws.javaClass.getMethod("setCurrentPage", Int::class.javaPrimitiveType).invoke(ws, defaultIdx)
-                                initialDefaultPageApplied = true
-                            }
-                        }
-                        syncPipWithWorkspace(ws)
-                    }
-                }
-            }
+        val supportsDualSize = kind != OemWidgetKind.AMAP_PIP && kind != OemWidgetKind.VEHICLE_STATUS
+        val resizeThresholdPx = dpInt(ctx, 560)
+        val initialCompact = if (supportsDualSize && hostView.height > 0) {
+            hostView.height < resizeThresholdPx
+        } else {
+            compact1x1
         }
 
-        // 1×1 紧凑模式下，除自带原生 1×1 / 2×2 布局的卡片外，其余用无滚动条 ScrollView 包裹
-        val nativeFit = kind == OemWidgetKind.AMAP_PIP ||
-            kind == OemWidgetKind.MUSIC_LYRIC ||
-            kind == OemWidgetKind.VEHICLE_STATUS ||
-            kind == OemWidgetKind.TRIP_ENERGY ||
-            kind == OemWidgetKind.CLIMATE
-        val card: View = if (compact1x1 && !nativeFit) {
-            android.widget.ScrollView(ctx).apply {
-                isVerticalScrollBarEnabled = false
-                isFillViewport = true
-                overScrollMode = View.OVER_SCROLL_NEVER
-                addView(
-                    innerCard,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ),
+        fun createInnerCard(isCompact: Boolean): View {
+            val night = isNightMode(ctx)
+            return when (kind) {
+                OemWidgetKind.QUICK_CONTROL -> OemQuickControlCard(
+                    context = ctx,
+                    initialNight = night,
+                    compact = isCompact,
+                    onTrigger360 = { triggerCamera360Direct(ctx) },
+                ).also {
+                    activeVehicleCardRef?.get()?.detachObserver()
+                    activeVehicleCardRef = WeakReference(it)
+                }
+                OemWidgetKind.MUSIC_LYRIC -> OemMediaCard(ctx, night, compact = isCompact)
+                OemWidgetKind.VEHICLE_STATUS -> OemVehicleStateWidgetCard(
+                    context = ctx,
+                    initialNight = night,
+                    onTrigger360 = { triggerCamera360Direct(ctx) },
+                    onOpenVehicleDetail = { openVehicleDetail(activity ?: ctx) },
                 )
+                OemWidgetKind.CLIMATE -> OemCabinControlWidgetCard(ctx, night, compact = isCompact)
+                OemWidgetKind.QUICK_APPS -> OemQuickAppsCard(ctx, night, compact = isCompact)
+                OemWidgetKind.CLOCK_WEATHER -> OemClockWeatherCard(ctx, night, compact = isCompact)
+                OemWidgetKind.TRIP_ENERGY -> OemRangeEnergyWidgetCard(ctx, night, compact = isCompact) {
+                    openVehicleDetail(activity ?: ctx)
+                }
+                OemWidgetKind.AMAP_PIP -> {
+                    val pkg = detectAmapPackage(ctx) ?: "com.autonavi.amapauto"
+                    val initSpanX = readAmapPipSpanX(ctx)
+                    OemAmapPipCard(ctx, pkg, night, initialSpanX = initSpanX).also { pipCard ->
+                        activeLibraryPipCardRef = WeakReference(pipCard)
+                        activePipRef = WeakReference(pipCard.pipSurface)
+                        activePipPkg = pkg
+                        pipCard.onToggleSpan = { nextSpanX ->
+                            saveAmapPipSpanX(ctx, nextSpanX)
+                            applyWideHostViewSpan(widgetInfo, hostView, nextSpanX, "AMAP_PIP")
+                            pipCard.postDelayed({ pipCard.pipSurface.notifyLocationChanged() }, 150L)
+                            Logx.i(LogTags.HOME, "切换高德画中画卡片尺寸", "span" to "${nextSpanX}x2")
+                        }
+                        pipCard.onDetachedCallback = { surface ->
+                            if (activePipRef?.get() === surface) {
+                                activePipRef = null
+                            }
+                            if (activeLibraryPipCardRef?.get() === pipCard) {
+                                activeLibraryPipCardRef = null
+                            }
+                            if (activeCustomHostByKind[kind]?.get() === hostView) {
+                                activeCustomHostByKind.remove(kind)
+                            }
+                        }
+                        pipCard.post {
+                            val act = activity ?: launcherActivityRef?.get() ?: return@post
+                            val decor = act.window?.decorView as? ViewGroup ?: return@post
+                            val ws = findViewByClassName(decor, OemTargetProfile.workspaceClassName) as? ViewGroup
+                                ?: return@post
+                            if (!initialDefaultPageApplied && ws.childCount > 1) {
+                                val defaultIdx = resolveNavDefaultPageIndex(ws)
+                                runCatching {
+                                    writeIntField(ws, "mDefaultPage", defaultIdx)
+                                    writeIntField(ws, "mOriginalDefaultPage", defaultIdx)
+                                    ws.javaClass.getMethod("setCurrentPage", Int::class.javaPrimitiveType).invoke(ws, defaultIdx)
+                                    initialDefaultPageApplied = true
+                                }
+                            }
+                            syncPipWithWorkspace(ws)
+                        }
+                    }
+                }
+            }.apply {
+                tag = kind.viewTag
             }
-        } else {
-            innerCard
-        }.apply {
-            tag = kind.viewTag
         }
 
         val insetH = dpInt(
             ctx,
-            when {
-                kind == OemWidgetKind.AMAP_PIP || kind == OemWidgetKind.VEHICLE_STATUS -> 12
-                compact1x1 -> 14
-                else -> 20
+            when (kind) {
+                OemWidgetKind.VEHICLE_STATUS, OemWidgetKind.TRIP_ENERGY, OemWidgetKind.CLIMATE -> 12
+                else -> 12
             },
         )
         val insetV = dpInt(
             ctx,
-            when {
-                kind == OemWidgetKind.VEHICLE_STATUS || compact1x1 -> 14
+            when (kind) {
+                OemWidgetKind.VEHICLE_STATUS, OemWidgetKind.TRIP_ENERGY, OemWidgetKind.CLIMATE -> 14
                 else -> 20
             },
         )
-        hostView.addView(
-            card,
-            FrameLayout.LayoutParams(
+        fun mountCard(isCompact: Boolean) {
+            hostView.setOnHierarchyChangeListener(null)
+            val prev = hostView.findViewWithTag<View>(kind.viewTag)
+            if (prev != null) {
+                if (prev is OemMediaCard) prev.detach()
+                if (prev is OemQuickControlCard) prev.detachObserver()
+                hostView.removeView(prev)
+            }
+            val card = createInnerCard(isCompact)
+            card.visibility = View.VISIBLE
+            val lp = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ).apply {
-                setMargins(insetH, insetV, insetH, insetV)
-            },
-        )
-        keepOverlayOnTop(hostView, card, hideSiblings = true)
-        Logx.i(LogTags.HOME, "挂载原车卡片库自定义卡片", "kind" to kind.name, "label" to kind.label, "compact1x1" to compact1x1)
+                leftMargin = insetH
+                rightMargin = insetH
+                topMargin = insetV
+                bottomMargin = insetV
+            }
+            hostView.addView(card, lp)
+            keepOverlayOnTop(hostView, card, hideSiblings = true)
+        }
+
+        val existing = hostView.findViewWithTag<View>(kind.viewTag)
+        if (existing != null) return
+
+        var mountedCompact = initialCompact
+        mountCard(mountedCompact)
+
+        // 实时监听编辑态 1×1 ↔ 1×2 缩放高度变化，跨阈值立即重建对应尺寸布局（零裁切、零留白）
+        if (supportsDualSize) {
+            var pendingSwap = false
+            hostView.addOnLayoutChangeListener { v, _, top, _, bottom, _, _, _, _ ->
+                val h = bottom - top
+                if (h <= 0) return@addOnLayoutChangeListener
+                val wantCompact = h < resizeThresholdPx
+                if (wantCompact != mountedCompact && !pendingSwap) {
+                    pendingSwap = true
+                    mountedCompact = wantCompact
+                    v.post {
+                        pendingSwap = false
+                        if (v.isAttachedToWindow) {
+                            mountCard(mountedCompact)
+                            Logx.i(LogTags.HOME, "卡片实时缩放重排", "kind" to kind.name, "compact" to mountedCompact, "h" to h)
+                        }
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "attached custom library card: kind=$kind compact=$mountedCompact")
+        Logx.i(LogTags.HOME, "挂载原车卡片库自定义卡片", "kind" to kind.name, "label" to kind.label, "compact1x1" to mountedCompact)
     }
 
     // ------------------------------------------------------------------ 第2屏左侧整列：车控增强卡（保留兼容方法）
@@ -3019,7 +3148,12 @@ object OemCardEnhancer {
         if (hostView.findViewWithTag<View>(TAG_VEHICLE_OVERLAY) != null) return
         ensureBackendStarted(ctx.applicationContext)
 
-        val card = OemVehicleCard(ctx, isNightMode(ctx)).apply {
+        val card = OemQuickControlCard(
+            context = ctx,
+            initialNight = isNightMode(ctx),
+            compact = false,
+            onTrigger360 = { triggerCamera360Direct(ctx) },
+        ).apply {
             tag = TAG_VEHICLE_OVERLAY
         }
         hostView.addView(
@@ -3059,6 +3193,7 @@ object OemCardEnhancer {
 
             override fun onChildViewRemoved(parent: View?, child: View?) = Unit
         })
+        overlay.visibility = View.VISIBLE
         overlay.bringToFront()
     }
 

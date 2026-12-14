@@ -2,6 +2,7 @@ package com.cardesk.launcher.oem.widgets
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
@@ -34,588 +35,465 @@ import com.cardesk.launcher.ui.pip.PipSurface
 import com.cardesk.launcher.vehicle.HvacIds
 import com.cardesk.launcher.vehicle.HvacState
 import com.cardesk.launcher.vehicle.VehicleController
-import com.cardesk.launcher.vehicle.VehicleInfo
 import com.cardesk.launcher.vehicle.VehicleSignalSampler
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
 private const val TAG = "OemLibraryCards"
 
-private fun designScale(ctx: Context): Float {
-    val w = ctx.resources.displayMetrics.widthPixels
-    return if (w > 0) (w / 1920f).coerceIn(0.6f, 1.5f) else 1f
-}
-
-private fun dp(ctx: Context, value: Int): Float = value * designScale(ctx)
-
-private fun dpInt(ctx: Context, value: Int): Int = (dp(ctx, value) + 0.5f).toInt()
-
-private fun roundRect(color: Int, radiusPx: Float, strokeWidth: Int = 0, strokeColor: Int = 0): GradientDrawable =
-    GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = radiusPx
-        setColor(color)
-        if (strokeWidth > 0) setStroke(strokeWidth, strokeColor)
-    }
-
 // ==================================================================
-// 1. 车况续航卡（1×2）
+// 1. 快捷车控卡（统一磨砂玻璃 + 矢量图标 + 3 档 LED · 支持 1×2 与 1×1）
 // ==================================================================
 
-class OemVehicleStatusCard(
+class OemQuickControlCard(
     context: Context,
-    private val night: Boolean,
-    private val onOpenDetail: (() -> Unit)? = null,
+    initialNight: Boolean,
+    private val compact: Boolean = false,
+    private val onTrigger360: () -> Unit,
 ) : LinearLayout(context) {
 
-    private val bgCard = if (night) 0xFF1A1F29.toInt() else 0xFFFFFFFF.toInt()
-    private val bgTile = if (night) 0xFF242B38.toInt() else 0xFFF3F6FA.toInt()
-    private val accent = 0xFF00C2A8.toInt()
-    private val warnColor = 0xFFFF6B57.toInt()
-    private val textMain = if (night) 0xFFF5F7FA.toInt() else 0xFF18202A.toInt()
-    private val textSub = if (night) 0xFF9AA5B4.toInt() else 0xFF6B7785.toInt()
+    private var night: Boolean = initialNight
+    private var latestState: HvacState = runCatching { VehicleController.state }.getOrDefault(HvacState())
 
-    private val gearBadge: TextView
-    private val rangeText: TextView
-    private val fuelSubText: TextView
-    private val tireViews = ArrayList<TextView>(4)
-    private val doorChip: TextView
-    private val windowChip: TextView
-    private val odoText: TextView
+    private val headerBadge: OemHeaderBadge
+    private val titleView: TextView
+    private val statusBadge: TextView
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val ticker = object : Runnable {
-        override fun run() {
-            refreshNow()
-            mainHandler.postDelayed(this, 1500L)
-        }
+    // 1x2 rich seat tiles
+    private var seatHeatD: SeatTile? = null
+    private var seatVentD: SeatTile? = null
+    private var seatHeatP: SeatTile? = null
+    private var seatVentP: SeatTile? = null
+    private var btnMaxFan: IconRowBtn? = null
+    private var btn360Wide: IconRowBtn? = null
+    private var chipDefrostF: MiniIconChip? = null
+    private var chipDefrostR: MiniIconChip? = null
+    private var chipAc: MiniIconChip? = null
+    private var chipCirc: MiniIconChip? = null
+
+    // 1x1 compact 3x2 tiles
+    private var cHeatD: CompactIconTile? = null
+    private var cVentD: CompactIconTile? = null
+    private var c360: CompactIconTile? = null
+    private var cHeatP: CompactIconTile? = null
+    private var cVentP: CompactIconTile? = null
+    private var cDefrostF: CompactIconTile? = null
+
+    private val observer: (HvacState) -> Unit = { state ->
+        latestState = state
+        post { render(state) }
     }
 
     init {
         orientation = VERTICAL
-        background = roundRect(bgCard, dp(context, 16))
-        setPadding(dpInt(context, 20), dpInt(context, 18), dpInt(context, 20), dpInt(context, 18))
         isClickable = true
+        val padH = oemDpInt(context, if (compact) 16 else 20)
+        val padV = oemDpInt(context, if (compact) 14 else 18)
+        setPadding(padH, padV, padH, padV)
 
         // 顶栏
         val header = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(
-            TextView(context).apply {
-                text = "车况续航"
-                setTextColor(textMain)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                typeface = Typeface.DEFAULT_BOLD
-            },
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-        )
-        gearBadge = TextView(context).apply {
-            text = "P 档"
-            setTextColor(accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = roundRect(if (night) 0xFF1D3436.toInt() else 0xFFE6F8F5.toInt(), dp(context, 10))
-            setPadding(dpInt(context, 10), dpInt(context, 4), dpInt(context, 10), dpInt(context, 4))
-        }
-        header.addView(gearBadge)
-        addView(header, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-
-        // 主续航区
-        val heroBox = LinearLayout(context).apply {
-            orientation = VERTICAL
-            background = roundRect(bgTile, dp(context, 14))
-            setPadding(dpInt(context, 16), dpInt(context, 14), dpInt(context, 16), dpInt(context, 14))
-            setOnClickListener { onOpenDetail?.invoke() }
-        }
-        heroBox.addView(
-            TextView(context).apply {
-                text = "表显续航"
-                setTextColor(textSub)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            },
-        )
-        rangeText = TextView(context).apply {
-            text = "-- km"
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        heroBox.addView(
-            rangeText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 2)
-            },
-        )
-        fuelSubText = TextView(context).apply {
-            text = "余油 -- · 油耗 --"
-            setTextColor(textSub)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        headerBadge = OemHeaderBadge(context, OemIcon.CAR, sizeDp = if (compact) 30 else 36, iconDp = if (compact) 18 else 22)
+        titleView = oemText(context, "快捷车控", if (compact) 21f else 25f, bold = true)
+        statusBadge = oemText(context, "空调待命", if (compact) 14f else 15f, bold = true).apply {
+            setPadding(oemDpInt(context, 12), oemDpInt(context, 5), oemDpInt(context, 12), oemDpInt(context, 5))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        heroBox.addView(
-            fuelSubText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 4)
-            },
-        )
-        addView(
-            heroBox,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 12)
-            },
-        )
+        header.addView(headerBadge)
+        header.addView(titleView, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 10) })
+        header.addView(statusBadge)
+        addView(header, LayoutParams(-1, -2))
 
-        // 四轮胎压 2×2
-        val tireLabels = arrayOf("左前胎压", "右前胎压", "左后胎压", "右后胎压")
-        for (rowIdx in 0 until 2) {
-            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-            for (colIdx in 0 until 2) {
-                val idx = rowIdx * 2 + colIdx
-                val cell = LinearLayout(context).apply {
-                    orientation = VERTICAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = roundRect(bgTile, dp(context, 12))
-                    setPadding(dpInt(context, 12), dpInt(context, 10), dpInt(context, 12), dpInt(context, 10))
-                }
-                cell.addView(
-                    TextView(context).apply {
-                        text = tireLabels[idx]
-                        setTextColor(textSub)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    },
-                )
-                val valView = TextView(context).apply {
-                    text = "--"
-                    setTextColor(textMain)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                    typeface = Typeface.DEFAULT_BOLD
-                }
-                tireViews.add(valView)
-                cell.addView(
-                    valView,
-                    LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dpInt(context, 2)
-                    },
-                )
-                row.addView(
-                    cell,
-                    LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                        if (colIdx == 0) rightMargin = dpInt(context, 8)
-                    },
-                )
-            }
-            addView(
-                row,
-                LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                    topMargin = dpInt(context, 10)
-                },
-            )
+        if (compact) {
+            // 1×1：3×2 高频带图标快捷键
+            val gap = oemDpInt(context, 10)
+            val r1 = LinearLayout(context).apply { orientation = HORIZONTAL }
+            cHeatD = CompactIconTile(context, OemIcon.SEAT_HEAT, "主驾热") { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, true) }
+            cVentD = CompactIconTile(context, OemIcon.SEAT_VENT, "主驾风") { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, false) }
+            c360 = CompactIconTile(context, OemIcon.CAMERA_360, "360 环影") { onTrigger360() }
+            r1.addView(cHeatD, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
+            r1.addView(cVentD, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
+            r1.addView(c360, LayoutParams(0, -1, 1f))
+
+            val r2 = LinearLayout(context).apply { orientation = HORIZONTAL }
+            cHeatP = CompactIconTile(context, OemIcon.SEAT_HEAT, "副驾热") { VehicleController.cycleSeat(HvacIds.ZONE_PASSENGER, true) }
+            cVentP = CompactIconTile(context, OemIcon.SEAT_VENT, "副驾风") { VehicleController.cycleSeat(HvacIds.ZONE_PASSENGER, false) }
+            cDefrostF = CompactIconTile(context, OemIcon.DEFROST_FRONT, "前除霜") { VehicleController.toggleDefrostFront() }
+            r2.addView(cHeatP, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
+            r2.addView(cVentP, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
+            r2.addView(cDefrostF, LayoutParams(0, -1, 1f))
+
+            addView(r1, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(context, 12) })
+            addView(r2, LayoutParams(-1, 0, 1f).apply { topMargin = gap })
+        } else {
+            // 1×2：完整车控台（2×2 座椅 + 最大风挡/360 + 底部 4 图标芯片）
+            val gap = oemDpInt(context, 12)
+            val r1 = LinearLayout(context).apply { orientation = HORIZONTAL }
+            seatHeatD = SeatTile(context, OemIcon.SEAT_HEAT, "主驾加热", isHeat = true) { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, true) }
+            seatVentD = SeatTile(context, OemIcon.SEAT_VENT, "主驾通风", isHeat = false) { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, false) }
+            r1.addView(seatHeatD, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
+            r1.addView(seatVentD, LayoutParams(0, -1, 1f))
+            addView(r1, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(context, 14) })
+
+            val r2 = LinearLayout(context).apply { orientation = HORIZONTAL }
+            seatHeatP = SeatTile(context, OemIcon.SEAT_HEAT, "副驾加热", isHeat = true) { VehicleController.cycleSeat(HvacIds.ZONE_PASSENGER, true) }
+            seatVentP = SeatTile(context, OemIcon.SEAT_VENT, "副驾通风", isHeat = false) { VehicleController.cycleSeat(HvacIds.ZONE_PASSENGER, false) }
+            r2.addView(seatHeatP, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
+            r2.addView(seatVentP, LayoutParams(0, -1, 1f))
+            addView(r2, LayoutParams(-1, 0, 1f).apply { topMargin = gap })
+
+            val r3 = LinearLayout(context).apply { orientation = HORIZONTAL }
+            btnMaxFan = IconRowBtn(context, OemIcon.WIND, "最大风挡") { VehicleController.toggleMaxFan() }
+            btn360Wide = IconRowBtn(context, OemIcon.CAMERA_360, "360 环影") { onTrigger360() }
+            r3.addView(btnMaxFan, LayoutParams(0, oemDpInt(context, 72), 1f).apply { rightMargin = gap })
+            r3.addView(btn360Wide, LayoutParams(0, oemDpInt(context, 72), 1f))
+            addView(r3, LayoutParams(-1, -2).apply { topMargin = gap })
+
+            val r4 = LinearLayout(context).apply { orientation = HORIZONTAL }
+            val cGap = oemDpInt(context, 10)
+            chipDefrostF = MiniIconChip(context, OemIcon.DEFROST_FRONT, "前除霜") { VehicleController.toggleDefrostFront() }
+            chipDefrostR = MiniIconChip(context, OemIcon.DEFROST_REAR, "后除霜") { VehicleController.toggleDefrostRear() }
+            chipAc = MiniIconChip(context, OemIcon.SNOWFLAKE, "A/C") { VehicleController.toggleAc() }
+            chipCirc = MiniIconChip(context, OemIcon.CIRCULATION, "外循环") { VehicleController.toggleCirculation() }
+            r4.addView(chipDefrostF, LayoutParams(0, oemDpInt(context, 78), 1f).apply { rightMargin = cGap })
+            r4.addView(chipDefrostR, LayoutParams(0, oemDpInt(context, 78), 1f).apply { rightMargin = cGap })
+            r4.addView(chipAc, LayoutParams(0, oemDpInt(context, 78), 1f).apply { rightMargin = cGap })
+            r4.addView(chipCirc, LayoutParams(0, oemDpInt(context, 78), 1f))
+            addView(r4, LayoutParams(-1, -2).apply { topMargin = gap })
         }
 
-        // 底部车门/车窗/里程状态条
-        val statusRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        doorChip = makeStatusChip("车门关")
-        windowChip = makeStatusChip("车窗关")
-        statusRow.addView(
-            doorChip,
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dpInt(context, 8) },
-        )
-        statusRow.addView(windowChip, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        addView(
-            statusRow,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 10)
-            },
-        )
-
-        odoText = TextView(context).apply {
-            text = "总里程 -- km · 车外 --°C"
-            setTextColor(textSub)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        addView(
-            odoText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 8)
-            },
-        )
-
-        refreshNow()
-    }
-
-    private fun makeStatusChip(label: String): TextView = TextView(context).apply {
-        text = label
-        gravity = Gravity.CENTER
-        setTextColor(textMain)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        typeface = Typeface.DEFAULT_BOLD
-        background = roundRect(bgTile, dp(context, 10))
-        setPadding(dpInt(context, 8), dpInt(context, 8), dpInt(context, 8), dpInt(context, 8))
+        applyTheme()
+        render(latestState)
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        mainHandler.removeCallbacks(ticker)
-        mainHandler.post(ticker)
+        VehicleController.addObserver(observer)
+        refreshTheme()
+        latestState = runCatching { VehicleController.state }.getOrDefault(HvacState())
+        render(latestState)
     }
 
     override fun onDetachedFromWindow() {
-        mainHandler.removeCallbacks(ticker)
+        VehicleController.removeObserver(observer)
         super.onDetachedFromWindow()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        refreshTheme()
     }
 
     fun refreshNow() {
-        val info = runCatching {
-            VehicleSignalSampler.snapshot() ?: VehicleSignalSampler.ensureSnapshot()
-        }.getOrNull() ?: return
-        bind(info)
+        latestState = runCatching { VehicleController.state }.getOrDefault(HvacState())
+        render(latestState)
     }
 
-    fun bind(info: VehicleInfo) {
-        val gear = info.gear.ifBlank { "P" }
-        gearBadge.text = if (info.speedKmh > 0) "$gear · ${info.speedKmh}km/h" else "$gear 档"
-        rangeText.text = if (info.rangeKm > 0) "${info.rangeKm} km" else "-- km"
-
-        val fuelPart = when {
-            info.fuelPercent != null -> "余油 ${info.fuelPercent}%"
-            info.fuelLiters != null -> String.format(Locale.US, "余油 %.1fL", info.fuelLiters)
-            else -> "余油 --"
-        }
-        val avg = info.avgFuelConsumption ?: info.trip1AvgFuel
-        val avgPart = if (avg != null && avg > 0.0) String.format(Locale.US, "油耗 %.1fL", avg) else "油耗 --"
-        fuelSubText.text = "$fuelPart · $avgPart"
-
-        for (i in 0 until 4) {
-            val kpa = info.tires.getOrNull(i) ?: 0f
-            val tv = tireViews[i]
-            if (kpa > 10f) {
-                val bar = kpa / 100f
-                tv.text = String.format(Locale.US, "%.2f bar", bar)
-                val abnormal = bar < 2.0f || bar > 3.0f
-                tv.setTextColor(if (abnormal) warnColor else textMain)
-            } else {
-                tv.text = "--"
-                tv.setTextColor(textSub)
-            }
-        }
-
-        val doorOpen = info.doorsAllClosed == false || info.hoodClosed == false || info.trunkClosed == false
-        doorChip.text = if (doorOpen) "车门未关" else "车门已关"
-        doorChip.setTextColor(if (doorOpen) warnColor else textMain)
-
-        val winOpen = info.windowsAllClosed == false
-        windowChip.text = if (winOpen) "车窗未关" else "车窗已关"
-        windowChip.setTextColor(if (winOpen) warnColor else textMain)
-
-        val odoPart = if (info.odometerKm >= 0) "总里程 ${info.odometerKm} km" else "总里程 --"
-        val tempPart = if (!info.ambientTemp.isNaN()) {
-            String.format(Locale.US, "车外 %.1f°C", info.ambientTemp)
-        } else {
-            "车外 --°C"
-        }
-        odoText.text = "$odoPart · $tempPart"
-    }
-}
-
-// ==================================================================
-// 2. 空调控制卡（1×2）
-// ==================================================================
-
-class OemClimateCard(
-    context: Context,
-    private val night: Boolean,
-) : LinearLayout(context) {
-
-    private val bgCard = if (night) 0xFF1A1F29.toInt() else 0xFFFFFFFF.toInt()
-    private val bgTile = if (night) 0xFF242B38.toInt() else 0xFFF3F6FA.toInt()
-    private val bgActive = 0xFF00C2A8.toInt()
-    private val textMain = if (night) 0xFFF5F7FA.toInt() else 0xFF18202A.toInt()
-    private val textSub = if (night) 0xFF9AA5B4.toInt() else 0xFF6B7785.toInt()
-
-    private val powerBadge: TextView
-    private val driverTempText: TextView
-    private val passTempText: TextView
-    private val fanText: TextView
-    private val btnAc: TextView
-    private val btnAuto: TextView
-    private val btnDefrostF: TextView
-    private val btnDefrostR: TextView
-    private val btnCirc: TextView
-    private val btnSync: TextView
-
-    private val observer: (HvacState) -> Unit = { state ->
-        post { render(state) }
+    fun detachObserver() {
+        VehicleController.removeObserver(observer)
     }
 
-    init {
-        orientation = VERTICAL
-        background = roundRect(bgCard, dp(context, 16))
-        setPadding(dpInt(context, 20), dpInt(context, 18), dpInt(context, 20), dpInt(context, 18))
-        isClickable = true
-
-        // 顶栏 + 电源按钮
-        val header = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(
-            TextView(context).apply {
-                text = "空调控制"
-                setTextColor(textMain)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                typeface = Typeface.DEFAULT_BOLD
-            },
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-        )
-        powerBadge = TextView(context).apply {
-            text = "已关闭"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dpInt(context, 12), dpInt(context, 6), dpInt(context, 12), dpInt(context, 6))
-            setOnClickListener { runCatching { VehicleController.togglePower() } }
-        }
-        header.addView(powerBadge)
-        addView(header, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-
-        // 主驾温度
-        val driverPair = makeTempRow("主驾温度", HvacIds.ZONE_DRIVER)
-        driverTempText = driverPair.second
-        addView(
-            driverPair.first,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 12)
-            },
-        )
-
-        // 副驾温度
-        val passPair = makeTempRow("副驾温度", HvacIds.ZONE_PASSENGER)
-        passTempText = passPair.second
-        addView(
-            passPair.first,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 8)
-            },
-        )
-
-        // 风量条
-        val fanRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundRect(bgTile, dp(context, 12))
-            setPadding(dpInt(context, 10), dpInt(context, 8), dpInt(context, 10), dpInt(context, 8))
-        }
-        fanRow.addView(makeStepBtn("－") { runCatching { VehicleController.stepFan(-1) } })
-        fanText = TextView(context).apply {
-            text = "风量 0 挡"
-            gravity = Gravity.CENTER
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        fanRow.addView(fanText, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        fanRow.addView(makeStepBtn("＋") { runCatching { VehicleController.stepFan(+1) } })
-        addView(
-            fanRow,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 10)
-            },
-        )
-
-        // 快捷功能 3×2 网格
-        btnAc = makeToggle("A/C") { runCatching { VehicleController.toggleAc() } }
-        btnAuto = makeToggle("AUTO") { runCatching { VehicleController.toggleAuto() } }
-        btnDefrostF = makeToggle("前除霜") { runCatching { VehicleController.toggleDefrostFront() } }
-        btnDefrostR = makeToggle("后除霜") { runCatching { VehicleController.toggleDefrostRear() } }
-        btnCirc = makeToggle("内循环") { runCatching { VehicleController.toggleCirculation() } }
-        btnSync = makeToggle("双区同步") { runCatching { VehicleController.toggleSync() } }
-
-        addView(
-            makePairRow(btnAc, btnAuto),
-            LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpInt(context, 10) },
-        )
-        addView(
-            makePairRow(btnDefrostF, btnDefrostR),
-            LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpInt(context, 8) },
-        )
-        addView(
-            makePairRow(btnCirc, btnSync),
-            LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpInt(context, 8) },
-        )
-
-        runCatching {
-            if (VehicleController.initialized) render(VehicleController.state)
+    private fun refreshTheme() {
+        val nowNight = oemIsNight(context)
+        if (nowNight != night) {
+            night = nowNight
+            applyTheme()
+            render(latestState)
         }
     }
 
-    private fun makeTempRow(label: String, zone: Int): Pair<LinearLayout, TextView> {
-        val box = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundRect(bgTile, dp(context, 12))
-            setPadding(dpInt(context, 10), dpInt(context, 8), dpInt(context, 10), dpInt(context, 8))
-        }
-        box.addView(makeStepBtn("－") { runCatching { VehicleController.stepTemp(zone, -0.5f) } })
-        val mid = LinearLayout(context).apply {
-            orientation = VERTICAL
-            gravity = Gravity.CENTER
-        }
-        mid.addView(
-            TextView(context).apply {
-                text = label
-                setTextColor(textSub)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                gravity = Gravity.CENTER
-            },
-        )
-        val valueTv = TextView(context).apply {
-            text = "23.5°"
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-        }
-        mid.addView(valueTv)
-        box.addView(mid, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        box.addView(makeStepBtn("＋") { runCatching { VehicleController.stepTemp(zone, +0.5f) } })
-        return box to valueTv
-    }
+    private fun pal(): OemGlassPalette = OemGlassPalette.of(night)
 
-    private fun makeStepBtn(symbol: String, onClick: () -> Unit): TextView = TextView(context).apply {
-        text = symbol
-        gravity = Gravity.CENTER
-        setTextColor(textMain)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-        typeface = Typeface.DEFAULT_BOLD
-        background = roundRect(if (night) 0xFF323B4D.toInt() else 0xFFE5ECF3.toInt(), dp(context, 10))
-        layoutParams = LayoutParams(dpInt(context, 44), dpInt(context, 40))
-        setOnClickListener { onClick() }
-    }
-
-    private fun makeToggle(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
-        text = label
-        gravity = Gravity.CENTER
-        setTextColor(textMain)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        typeface = Typeface.DEFAULT_BOLD
-        background = roundRect(bgTile, dp(context, 12))
-        setOnClickListener { onClick() }
-    }
-
-    private fun makePairRow(left: View, right: View): LinearLayout = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        addView(left, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply { rightMargin = dpInt(context, 8) })
-        addView(right, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-    }
-
-    private fun styleToggle(tv: TextView, active: Boolean) {
-        tv.background = roundRect(if (active) bgActive else bgTile, dp(context, 12))
-        tv.setTextColor(if (active) 0xFFFFFFFF.toInt() else textMain)
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        runCatching {
-            VehicleController.addObserver(observer)
-            if (VehicleController.initialized) render(VehicleController.state)
-        }
-    }
-
-    override fun onDetachedFromWindow() {
-        runCatching { VehicleController.removeObserver(observer) }
-        super.onDetachedFromWindow()
+    private fun applyTheme() {
+        val p = pal()
+        background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+        headerBadge.applyPalette(p)
+        titleView.setTextColor(p.textMain)
     }
 
     private fun render(s: HvacState) {
-        powerBadge.text = if (s.power) "已开启" else "已关闭"
-        powerBadge.background = roundRect(if (s.power) bgActive else bgTile, dp(context, 10))
-        powerBadge.setTextColor(if (s.power) 0xFFFFFFFF.toInt() else textSub)
+        val p = pal()
+        if (s.power) {
+            val fanStr = if (s.fanAuto) "自动" else "${s.fanLevel}档"
+            statusBadge.text = String.format(Locale.US, "%.1f° · %s", s.tempDriver, fanStr)
+            statusBadge.setTextColor(p.accent)
+            statusBadge.background = oemCardBg(context, p.accentSoft, p.accentBorder, oemDp(context, 14))
+        } else {
+            statusBadge.text = "空调已关闭"
+            statusBadge.setTextColor(p.textSub)
+            statusBadge.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+        }
 
-        driverTempText.text = String.format(Locale.US, "%.1f°", s.tempDriver)
-        passTempText.text = String.format(Locale.US, "%.1f°", s.tempPassenger)
-        fanText.text = if (s.fanAuto) "风量 AUTO" else "风量 ${s.fanLevel} 挡"
+        if (compact) {
+            cHeatD?.bind(if (s.seatHeatDriver > 0) "主驾热·${s.seatHeatDriver}" else "主驾热", s.seatHeatDriver > 0, isWarm = true, isCool = false, p = p)
+            cVentD?.bind(if (s.seatVentDriver > 0) "主驾风·${s.seatVentDriver}" else "主驾风", s.seatVentDriver > 0, isWarm = false, isCool = true, p = p)
+            c360?.bind("360 环影", active = true, isWarm = false, isCool = false, p = p)
+            cHeatP?.bind(if (s.seatHeatPassenger > 0) "副驾热·${s.seatHeatPassenger}" else "副驾热", s.seatHeatPassenger > 0, isWarm = true, isCool = false, p = p)
+            cVentP?.bind(if (s.seatVentPassenger > 0) "副驾风·${s.seatVentPassenger}" else "副驾风", s.seatVentPassenger > 0, isWarm = false, isCool = true, p = p)
+            cDefrostF?.bind("前除霜", s.defrostFront, isWarm = true, isCool = false, p = p)
+        } else {
+            seatHeatD?.bind(s.seatHeatDriver, p)
+            seatVentD?.bind(s.seatVentDriver, p)
+            seatHeatP?.bind(s.seatHeatPassenger, p)
+            seatVentP?.bind(s.seatVentPassenger, p)
+            btnMaxFan?.bind("最大风挡", s.fanLevel >= 7, isTeal = false, isCool = true, p = p)
+            btn360Wide?.bind("360 环影", active = true, isTeal = true, isCool = false, p = p)
+            chipDefrostF?.bind("前除霜", s.defrostFront, isWarm = true, p = p)
+            chipDefrostR?.bind("后除霜", s.defrostRear, isWarm = true, p = p)
+            chipAc?.bind("A/C", s.ac, isWarm = false, p = p)
+            val isInner = s.circulation == 0
+            chipCirc?.bind(if (isInner) "内循环" else "外循环", isInner, isWarm = false, p = p)
+        }
+    }
 
-        styleToggle(btnAc, s.ac)
-        styleToggle(btnAuto, s.auto)
-        styleToggle(btnDefrostF, s.defrostFront)
-        styleToggle(btnDefrostR, s.defrostRear)
-        btnCirc.text = if (s.circulation == 0) "内循环" else "外循环"
-        styleToggle(btnCirc, s.circulation == 0)
-        styleToggle(btnSync, s.tempSynced)
+    private inner class SeatTile(
+        ctx: Context,
+        icon: OemIcon,
+        title: String,
+        private val isHeat: Boolean,
+        onClick: () -> Unit,
+    ) : LinearLayout(ctx) {
+        private val iconView = OemIconView(ctx, icon)
+        private val dotsView = OemSeatDotsView(ctx)
+        private val titleTv = oemText(ctx, title, 20f, true)
+        private val subTv = oemText(ctx, "已关闭", 15f, false)
+
+        init {
+            orientation = VERTICAL
+            setPadding(oemDpInt(ctx, 16), oemDpInt(ctx, 14), oemDpInt(ctx, 16), oemDpInt(ctx, 14))
+            isClickable = true
+            setOnClickListener { onClick() }
+
+            val topRow = LinearLayout(ctx).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val iSz = oemDpInt(ctx, 32)
+            topRow.addView(iconView, LayoutParams(iSz, iSz))
+            topRow.addView(View(ctx), LayoutParams(0, 1, 1f))
+            topRow.addView(dotsView, LayoutParams(oemDpInt(ctx, 42), oemDpInt(ctx, 14)))
+            addView(topRow, LayoutParams(-1, -2))
+            addView(View(ctx), LayoutParams(1, 0, 1f))
+            addView(titleTv, LayoutParams(-1, -2))
+            addView(subTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 2) })
+        }
+
+        fun bind(level: Int, p: OemGlassPalette) {
+            val active = level > 0
+            val accent = if (isHeat) p.warm else p.cool
+            val soft = if (isHeat) p.warmSoft else p.coolSoft
+            val border = if (isHeat) p.warmBorder else p.coolBorder
+            if (active) {
+                background = oemCardBg(context, soft, border, oemDp(context, 14))
+                iconView.setColor(accent)
+                titleTv.setTextColor(accent)
+                subTv.setTextColor(accent)
+                subTv.text = if (isHeat) "$level 档加热中" else "$level 档送风"
+                dotsView.setState(level, accent, (accent and 0x00FFFFFF) or 0x40000000)
+            } else {
+                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+                iconView.setColor(p.textSub)
+                titleTv.setTextColor(p.textMain)
+                subTv.setTextColor(p.textSub)
+                subTv.text = "已关闭"
+                dotsView.setState(0, p.textSub, (p.textSub and 0x00FFFFFF) or 0x35000000)
+            }
+        }
+    }
+
+    private inner class IconRowBtn(
+        ctx: Context,
+        icon: OemIcon,
+        label: String,
+        onClick: () -> Unit,
+    ) : LinearLayout(ctx) {
+        private val iconView = OemIconView(ctx, icon)
+        private val textView = oemText(ctx, label, 20f, true)
+
+        init {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(oemDpInt(ctx, 14), oemDpInt(ctx, 10), oemDpInt(ctx, 14), oemDpInt(ctx, 10))
+            isClickable = true
+            setOnClickListener { onClick() }
+            val iSz = oemDpInt(ctx, 28)
+            addView(iconView, LayoutParams(iSz, iSz))
+            addView(textView, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(ctx, 10) })
+        }
+
+        fun bind(label: String, active: Boolean, isTeal: Boolean, isCool: Boolean, p: OemGlassPalette) {
+            textView.text = label
+            if (active) {
+                val fg = if (isCool) p.cool else p.accent
+                val bg = if (isCool) p.coolSoft else p.accentSoft
+                val bd = if (isCool) p.coolBorder else p.accentBorder
+                background = oemCardBg(context, bg, bd, oemDp(context, 14))
+                iconView.setColor(fg)
+                textView.setTextColor(fg)
+            } else {
+                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+                iconView.setColor(if (isCool) p.cool else p.textSub)
+                textView.setTextColor(p.textMain)
+            }
+        }
+    }
+
+    private inner class MiniIconChip(
+        ctx: Context,
+        icon: OemIcon,
+        label: String,
+        onClick: () -> Unit,
+    ) : LinearLayout(ctx) {
+        private val iconView = OemIconView(ctx, icon)
+        private val textView = oemText(ctx, label, 15f, true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+        }
+
+        init {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(oemDpInt(ctx, 6), oemDpInt(ctx, 10), oemDpInt(ctx, 6), oemDpInt(ctx, 10))
+            isClickable = true
+            setOnClickListener { onClick() }
+            val iSz = oemDpInt(ctx, 24)
+            addView(iconView, LayoutParams(iSz, iSz))
+            addView(textView, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 6) })
+        }
+
+        fun bind(label: String, active: Boolean, isWarm: Boolean, p: OemGlassPalette) {
+            textView.text = label
+            if (active) {
+                val fg = if (isWarm) p.warm else p.accent
+                val bg = if (isWarm) p.warmSoft else p.accentSoft
+                val bd = if (isWarm) p.warmBorder else p.accentBorder
+                background = oemCardBg(context, bg, bd, oemDp(context, 12))
+                iconView.setColor(fg)
+                textView.setTextColor(fg)
+            } else {
+                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+                iconView.setColor(p.textSub)
+                textView.setTextColor(p.textMain)
+            }
+        }
+    }
+
+    private inner class CompactIconTile(
+        ctx: Context,
+        icon: OemIcon,
+        label: String,
+        onClick: () -> Unit,
+    ) : LinearLayout(ctx) {
+        private val iconView = OemIconView(ctx, icon)
+        private val textView = oemText(ctx, label, 17f, true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        init {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(oemDpInt(ctx, 8), oemDpInt(ctx, 8), oemDpInt(ctx, 8), oemDpInt(ctx, 8))
+            isClickable = true
+            setOnClickListener { onClick() }
+            val iSz = oemDpInt(ctx, 28)
+            addView(iconView, LayoutParams(iSz, iSz))
+            addView(textView, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 6) })
+        }
+
+        fun bind(label: String, active: Boolean, isWarm: Boolean, isCool: Boolean, p: OemGlassPalette) {
+            textView.text = label
+            if (active) {
+                val fg = when { isWarm -> p.warm; isCool -> p.cool; else -> p.accent }
+                val bg = when { isWarm -> p.warmSoft; isCool -> p.coolSoft; else -> p.accentSoft }
+                val bd = when { isWarm -> p.warmBorder; isCool -> p.coolBorder; else -> p.accentBorder }
+                background = oemCardBg(context, bg, bd, oemDp(context, 12))
+                iconView.setColor(fg)
+                textView.setTextColor(fg)
+            } else {
+                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+                iconView.setColor(p.textSub)
+                textView.setTextColor(p.textMain)
+            }
+        }
     }
 }
 
 // ==================================================================
-// 3. 快捷应用卡（1×2）
+// 2. 快捷应用卡（统一磨砂玻璃 + 图标柔光底框 · 1×2 六宫格 / 1×1 四宫格）
 // ==================================================================
 
 class OemQuickAppsCard(
     context: Context,
-    private val night: Boolean,
+    initialNight: Boolean,
+    private val compact: Boolean = false,
 ) : LinearLayout(context) {
 
-    private val bgCard = if (night) 0xFF1A1F29.toInt() else 0xFFFFFFFF.toInt()
-    private val bgTile = if (night) 0xFF242B38.toInt() else 0xFFF3F6FA.toInt()
-    private val textMain = if (night) 0xFFF5F7FA.toInt() else 0xFF18202A.toInt()
-    private val textSub = if (night) 0xFF9AA5B4.toInt() else 0xFF6B7785.toInt()
-
+    private var night: Boolean = initialNight
+    private val headerBadge: OemHeaderBadge
+    private val titleView: TextView
+    private val subBadge: TextView
     private val gridContainer: LinearLayout
 
     init {
         orientation = VERTICAL
-        background = roundRect(bgCard, dp(context, 16))
-        setPadding(dpInt(context, 20), dpInt(context, 18), dpInt(context, 20), dpInt(context, 18))
         isClickable = true
+        val padH = oemDpInt(context, if (compact) 16 else 20)
+        val padV = oemDpInt(context, if (compact) 14 else 18)
+        setPadding(padH, padV, padH, padV)
 
         val header = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(
-            TextView(context).apply {
-                text = "快捷应用"
-                setTextColor(textMain)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                typeface = Typeface.DEFAULT_BOLD
-            },
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-        )
-        header.addView(
-            TextView(context).apply {
-                text = "常用直达"
-                setTextColor(textSub)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            },
-        )
-        addView(header, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-
-        gridContainer = LinearLayout(context).apply {
-            orientation = VERTICAL
+        headerBadge = OemHeaderBadge(context, OemIcon.APPS_GRID, sizeDp = if (compact) 30 else 36, iconDp = if (compact) 18 else 22)
+        titleView = oemText(context, "快捷应用", if (compact) 21f else 25f, bold = true)
+        subBadge = oemText(context, if (compact) "精选 4 项" else "常用直达", if (compact) 14f else 15f, bold = true).apply {
+            setPadding(oemDpInt(context, 12), oemDpInt(context, 5), oemDpInt(context, 12), oemDpInt(context, 5))
         }
-        addView(
-            gridContainer,
-            LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = dpInt(context, 12)
-            },
-        )
+        header.addView(headerBadge)
+        header.addView(titleView, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 10) })
+        header.addView(subBadge)
+        addView(header, LayoutParams(-1, -2))
 
+        gridContainer = LinearLayout(context).apply { orientation = VERTICAL }
+        addView(gridContainer, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(context, if (compact) 12 else 14) })
+
+        applyTheme()
         rebuildApps()
     }
 
-    private fun resolvePackages(): List<String> {
-        val pm = context.packageManager
-        val result = ArrayList<String>(6)
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        val nowNight = oemIsNight(context)
+        if (nowNight != night) {
+            night = nowNight
+            applyTheme()
+            rebuildApps()
+        }
+    }
 
-        // 1) 优先读取用户已配置的 SceneQuickApps
+    private fun pal(): OemGlassPalette = OemGlassPalette.of(night)
+
+    private fun applyTheme() {
+        val p = pal()
+        background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+        headerBadge.applyPalette(p)
+        titleView.setTextColor(p.textMain)
+        subBadge.setTextColor(p.textSub)
+        subBadge.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+    }
+
+    private fun resolvePackages(limit: Int): List<String> {
+        val pm = context.packageManager
+        val result = ArrayList<String>(limit)
         runCatching {
             val store = SceneQuickApps.PrefsStore(Prefs(context.applicationContext))
             if (store.isConfigured()) {
@@ -626,33 +504,28 @@ class OemQuickAppsCard(
                 }
             }
         }
-
-        // 2) 补齐常用车机应用
         val preferred = listOf(
             "com.autonavi.amapauto",
-            "com.tencent.wecarflow",
+            "com.autonavi.amapautp.yh",
             "com.tencent.qqmusiccar",
             "com.netease.cloudmusic.iot",
-            "cn.kuwo.kwmusiccar",
             "com.ximalaya.ting.android.car",
-            "com.ecarx.settings",
             "com.ecarx.mycar",
+            "com.ecarx.settings",
             "com.android.settings",
         )
         for (pkg in preferred) {
-            if (result.size >= 6) break
+            if (result.size >= limit) break
             if (pkg !in result && pm.getLaunchIntentForPackage(pkg) != null) {
                 result.add(pkg)
             }
         }
-
-        // 3) 若仍不足 6 个，则从系统可启动应用里补齐
-        if (result.size < 6) {
+        if (result.size < limit) {
             runCatching {
                 val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                 val resolved = pm.queryIntentActivities(mainIntent, 0)
                 for (ri in resolved) {
-                    if (result.size >= 6) break
+                    if (result.size >= limit) break
                     val pkg = ri.activityInfo?.packageName ?: continue
                     if (pkg != context.packageName && pkg !in result) {
                         result.add(pkg)
@@ -660,106 +533,122 @@ class OemQuickAppsCard(
                 }
             }
         }
-        return result.take(6)
+        return result.take(limit)
     }
 
     fun rebuildApps() {
         gridContainer.removeAllViews()
+        val p = pal()
         val pm = context.packageManager
-        val pkgs = resolvePackages()
+        val rows = if (compact) 2 else 3
+        val cols = 2
+        val pkgs = resolvePackages(rows * cols)
+        val gap = oemDpInt(context, if (compact) 10 else 12)
 
-        for (rowIdx in 0 until 3) {
+        for (r in 0 until rows) {
             val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-            for (colIdx in 0 until 2) {
-                val idx = rowIdx * 2 + colIdx
-                val pkg = pkgs.getOrNull(idx)
+            for (c in 0 until cols) {
+                val pkg = pkgs.getOrNull(r * cols + c)
                 val cell = LinearLayout(context).apply {
-                    orientation = VERTICAL
-                    gravity = Gravity.CENTER
-                    background = roundRect(bgTile, dp(context, 14))
-                    setPadding(dpInt(context, 8), dpInt(context, 10), dpInt(context, 8), dpInt(context, 10))
+                    orientation = if (compact) HORIZONTAL else VERTICAL
+                    gravity = if (compact) Gravity.CENTER_VERTICAL else Gravity.CENTER
+                    background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+                    val ph = oemDpInt(context, if (compact) 14 else 10)
+                    val pv = oemDpInt(context, if (compact) 10 else 14)
+                    setPadding(ph, pv, ph, pv)
                 }
                 if (pkg != null) {
                     val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
                     val icon = runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
-                    val label = runCatching {
-                        appInfo?.let { pm.getApplicationLabel(it).toString() }
-                    }.getOrNull().orEmpty().ifBlank { pkg.substringAfterLast('.') }
+                    val label = runCatching { appInfo?.let { pm.getApplicationLabel(it).toString() } }
+                        .getOrNull().orEmpty().ifBlank { pkg.substringAfterLast('.') }
 
-                    cell.addView(
-                        ImageView(context).apply {
-                            setImageDrawable(icon)
-                            scaleType = ImageView.ScaleType.FIT_CENTER
-                        },
-                        LayoutParams(dpInt(context, 48), dpInt(context, 48)),
-                    )
-                    cell.addView(
-                        TextView(context).apply {
-                            text = label
-                            setTextColor(textMain)
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                            gravity = Gravity.CENTER
-                            maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
-                        },
-                        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                            topMargin = dpInt(context, 6)
-                        },
-                    )
+                    val iconSz = oemDpInt(context, if (compact) 54 else 68)
+                    val iconFrame = FrameLayout(context).apply {
+                        background = oemPillBg(if (night) 0x26FFFFFF else 0x120F172A, oemDp(context, 14))
+                        clipToOutline = true
+                        val pad = oemDpInt(context, 6)
+                        setPadding(pad, pad, pad, pad)
+                        addView(
+                            ImageView(context).apply {
+                                setImageDrawable(icon)
+                                scaleType = ImageView.ScaleType.FIT_CENTER
+                            },
+                            FrameLayout.LayoutParams(-1, -1),
+                        )
+                    }
+                    cell.addView(iconFrame, LayoutParams(iconSz, iconSz))
+
+                    val tv = oemText(context, label, if (compact) 19f else 18f, bold = true).apply {
+                        setTextColor(p.textMain)
+                        gravity = if (compact) Gravity.START else Gravity.CENTER
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                    if (compact) {
+                        cell.addView(tv, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 12) })
+                    } else {
+                        cell.addView(tv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 10) })
+                    }
                     cell.setOnClickListener {
                         runCatching {
                             val launch = pm.getLaunchIntentForPackage(pkg)?.apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                             if (launch != null) context.startActivity(launch)
-                        }.onFailure {
-                            Log.w(TAG, "launch $pkg failed", it)
-                        }
+                        }.onFailure { Log.w(TAG, "launch $pkg failed", it) }
                     }
                 } else {
                     cell.alpha = 0.35f
                 }
-                row.addView(
-                    cell,
-                    LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                        if (colIdx == 0) rightMargin = dpInt(context, 10)
-                    },
-                )
+                row.addView(cell, LayoutParams(0, -1, 1f).apply { if (c == 0) rightMargin = gap })
             }
-            gridContainer.addView(
-                row,
-                LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                    if (rowIdx > 0) topMargin = dpInt(context, 10)
-                },
-            )
+            gridContainer.addView(row, LayoutParams(-1, 0, 1f).apply { if (r > 0) topMargin = gap })
         }
     }
 }
 
 // ==================================================================
-// 4. 时钟天气卡（1×2）
+// 3. 时钟天气卡（统一磨砂玻璃 + 彩色矢量天气图 + 指针表盘 · 支持 1×2 与 1×1）
 // ==================================================================
 
 class OemClockWeatherCard(
     context: Context,
-    private val night: Boolean,
+    initialNight: Boolean,
+    private val compact: Boolean = false,
 ) : LinearLayout(context) {
 
-    private val bgCard = if (night) 0xFF1A1F29.toInt() else 0xFFFFFFFF.toInt()
-    private val bgTile = if (night) 0xFF242B38.toInt() else 0xFFF3F6FA.toInt()
-    private val accent = 0xFF00C2A8.toInt()
-    private val textMain = if (night) 0xFFF5F7FA.toInt() else 0xFF18202A.toInt()
-    private val textSub = if (night) 0xFF9AA5B4.toInt() else 0xFF6B7785.toInt()
-
+    private var night: Boolean = initialNight
+    private val pinIcon: OemIconView
     private val cityText: TextView
+    private var refreshBtn: FrameLayout? = null
+    private var refreshIcon: OemIconView? = null
     private val timeText: TextView
     private val dateText: TextView
+    private var calIcon: OemIconView? = null
+    private var dialView: OemMiniClockDialView? = null
+    private val weatherGraphic: OemWeatherGraphicView
     private val tempText: TextView
     private val skyText: TextView
-    private val ambientText: TextView
+    private var tipSubText: TextView? = null
+    private val ambientIcon: OemIconView
+    private val ambientValText: TextView
+    private var ambientLabelText: TextView? = null
+    private var adviceIcon: OemIconView? = null
+    private var adviceLabelText: TextView? = null
+    private var adviceValText: TextView? = null
+
+    private var clockBox: LinearLayout? = null
+    private var weatherBox: LinearLayout? = null
+    private var sensorDivider: View? = null
+    private var compactWeatherPill: LinearLayout? = null
+    private var compactAmbientBar: LinearLayout? = null
+
+    private var latestSky: String = "多云"
 
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.CHINA)
-    private val dateFmt = SimpleDateFormat("M月d日 EEEE", Locale.CHINA)
+    private val dateFmtFull = SimpleDateFormat("M月d日 EEEE", Locale.CHINA)
+    private val dateFmtShort = SimpleDateFormat("M月d日 E", Locale.CHINA)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var weatherDesk: WeatherDesk? = null
 
@@ -772,116 +661,185 @@ class OemClockWeatherCard(
 
     init {
         orientation = VERTICAL
-        background = roundRect(bgCard, dp(context, 16))
-        setPadding(dpInt(context, 20), dpInt(context, 18), dpInt(context, 20), dpInt(context, 18))
         isClickable = true
+        val padH = oemDpInt(context, if (compact) 16 else 20)
+        val padV = oemDpInt(context, if (compact) 14 else 18)
+        setPadding(padH, padV, padH, padV)
 
-        // 顶栏：城市 + 刷新
+        // 顶栏：定位图标 + 城市 + (1x2 刷新按钮 / 1x1 短日期)
         val header = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        cityText = TextView(context).apply {
-            text = "时钟天气"
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            typeface = Typeface.DEFAULT_BOLD
+        pinIcon = OemIconView(context, OemIcon.PIN)
+        val pSz = oemDpInt(context, if (compact) 22 else 24)
+        header.addView(pinIcon, LayoutParams(pSz, pSz))
+
+        cityText = oemText(context, "时钟天气", if (compact) 19f else 22f, bold = true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        header.addView(cityText, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(
-            TextView(context).apply {
-                text = "刷新"
-                setTextColor(accent)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.DEFAULT_BOLD
-                background = roundRect(if (night) 0xFF1D3436.toInt() else 0xFFE6F8F5.toInt(), dp(context, 10))
-                setPadding(dpInt(context, 10), dpInt(context, 4), dpInt(context, 10), dpInt(context, 4))
+        header.addView(cityText, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 8) })
+
+        if (compact) {
+            dateText = oemText(context, "--", 16f, bold = false).apply { gravity = Gravity.END }
+            header.addView(dateText)
+        } else {
+            dateText = oemText(context, "--", 18f, bold = false)
+            refreshIcon = OemIconView(context, OemIcon.REFRESH)
+            val rSz = oemDpInt(context, 40)
+            val riSz = oemDpInt(context, 20)
+            refreshBtn = FrameLayout(context).apply {
+                isClickable = true
                 setOnClickListener { refreshWeather() }
-            },
-        )
-        addView(header, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                addView(refreshIcon, FrameLayout.LayoutParams(riSz, riSz, Gravity.CENTER))
+            }
+            header.addView(refreshBtn, LayoutParams(rSz, rSz))
+        }
+        addView(header, LayoutParams(-1, -2))
 
-        // 时钟区
-        val clockBox = LinearLayout(context).apply {
-            orientation = VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = roundRect(bgTile, dp(context, 14))
-            setPadding(dpInt(context, 16), dpInt(context, 22), dpInt(context, 16), dpInt(context, 22))
-        }
-        timeText = TextView(context).apply {
-            text = "--:--"
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 52f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-        }
-        clockBox.addView(timeText)
-        dateText = TextView(context).apply {
-            text = "--"
-            setTextColor(textSub)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            gravity = Gravity.CENTER
-        }
-        clockBox.addView(
-            dateText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 4)
-            },
-        )
-        addView(
-            clockBox,
-            LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = dpInt(context, 14)
-            },
-        )
+        if (compact) {
+            // 1×1 中部：左大号时钟 + 右彩色天气胶囊
+            val midRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            timeText = oemText(context, "--:--", 64f, bold = true)
+            midRow.addView(timeText, LayoutParams(0, -2, 1f))
 
-        // 天气区
-        val weatherBox = LinearLayout(context).apply {
-            orientation = VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundRect(bgTile, dp(context, 14))
-            setPadding(dpInt(context, 18), dpInt(context, 16), dpInt(context, 18), dpInt(context, 16))
-        }
-        tempText = TextView(context).apply {
-            text = "--°"
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 40f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        weatherBox.addView(tempText)
-        skyText = TextView(context).apply {
-            text = "正在获取天气..."
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        weatherBox.addView(
-            skyText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 4)
-            },
-        )
-        ambientText = TextView(context).apply {
-            text = "车外温度 --°C"
-            setTextColor(textSub)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        weatherBox.addView(
-            ambientText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 6)
-            },
-        )
-        addView(
-            weatherBox,
-            LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = dpInt(context, 12)
-            },
-        )
+            weatherGraphic = OemWeatherGraphicView(context)
+            tempText = oemText(context, "--°", 34f, bold = true)
+            skyText = oemText(context, "获取中", 16f, bold = true).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val wCol = LinearLayout(context).apply {
+                orientation = VERTICAL
+                addView(tempText)
+                addView(skyText, LayoutParams(-2, -2).apply { topMargin = oemDpInt(context, 2) })
+            }
+            compactWeatherPill = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(oemDpInt(context, 14), oemDpInt(context, 10), oemDpInt(context, 16), oemDpInt(context, 10))
+                isClickable = true
+                setOnClickListener { refreshWeather() }
+                addView(weatherGraphic, LayoutParams(oemDpInt(context, 56), oemDpInt(context, 56)))
+                addView(wCol, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(context, 10) })
+            }
+            midRow.addView(compactWeatherPill, LayoutParams(-2, -2))
+            addView(midRow, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(context, 6) })
 
+            // 1×1 底栏：车外温度条
+            ambientIcon = OemIconView(context, OemIcon.THERMOMETER)
+            ambientLabelText = oemText(context, "车外实测温度", 17f, bold = false)
+            ambientValText = oemText(context, "--°C", 19f, bold = true).apply { gravity = Gravity.END }
+            compactAmbientBar = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(oemDpInt(context, 14), oemDpInt(context, 10), oemDpInt(context, 14), oemDpInt(context, 10))
+                addView(ambientIcon, LayoutParams(oemDpInt(context, 22), oemDpInt(context, 22)))
+                addView(ambientLabelText, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 8) })
+                addView(ambientValText)
+            }
+            addView(compactAmbientBar, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 6) })
+        } else {
+            // 1×2 上半区：大时钟 + 日期 + 简约指针表盘
+            timeText = oemText(context, "--:--", 72f, bold = true)
+            calIcon = OemIconView(context, OemIcon.CALENDAR)
+            val dateRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(calIcon, LayoutParams(oemDpInt(context, 20), oemDpInt(context, 20)))
+                addView(dateText, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(context, 8) })
+            }
+            val leftClock = LinearLayout(context).apply {
+                orientation = VERTICAL
+                addView(timeText)
+                addView(dateRow, LayoutParams(-2, -2).apply { topMargin = oemDpInt(context, 10) })
+            }
+            dialView = OemMiniClockDialView(context)
+            clockBox = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(oemDpInt(context, 22), oemDpInt(context, 20), oemDpInt(context, 22), oemDpInt(context, 20))
+                addView(leftClock, LayoutParams(0, -2, 1f))
+                addView(dialView, LayoutParams(oemDpInt(context, 92), oemDpInt(context, 92)))
+            }
+            addView(clockBox, LayoutParams(-1, 0, 0.92f).apply { topMargin = oemDpInt(context, 14) })
+
+            // 1×2 下半区：大号彩色天气图 + 温度 + 车外实测/出行建议
+            tempText = oemText(context, "--°", 64f, bold = true)
+            skyText = oemText(context, "正在获取天气...", 22f, bold = true).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            tipSubText = oemText(context, "点击右上角刷新天气", 15f, bold = false)
+            val wTextCol = LinearLayout(context).apply {
+                orientation = VERTICAL
+                addView(tempText)
+                addView(skyText, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 4) })
+                addView(tipSubText, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 4) })
+            }
+            weatherGraphic = OemWeatherGraphicView(context)
+            val wTopRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(wTextCol, LayoutParams(0, -2, 1f))
+                addView(weatherGraphic, LayoutParams(oemDpInt(context, 120), oemDpInt(context, 120)))
+            }
+
+            sensorDivider = View(context)
+            ambientIcon = OemIconView(context, OemIcon.THERMOMETER)
+            ambientLabelText = oemText(context, "车外实测", 15f, false)
+            ambientValText = oemText(context, "--°C", 20f, true)
+            val ambCell = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(ambientIcon, LayoutParams(oemDpInt(context, 24), oemDpInt(context, 24)))
+                val col = LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    addView(ambientLabelText)
+                    addView(ambientValText)
+                }
+                addView(col, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(context, 8) })
+            }
+
+            adviceIcon = OemIconView(context, OemIcon.DROPLET)
+            adviceLabelText = oemText(context, "出行建议", 15f, false)
+            adviceValText = oemText(context, "适宜出行", 20f, true)
+            val advCell = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(adviceIcon, LayoutParams(oemDpInt(context, 24), oemDpInt(context, 24)))
+                val col = LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    addView(adviceLabelText)
+                    addView(adviceValText)
+                }
+                addView(col, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(context, 8) })
+            }
+
+            val bottomStrip = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                addView(ambCell, LayoutParams(0, -2, 1f))
+                addView(advCell, LayoutParams(0, -2, 1f))
+            }
+
+            weatherBox = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(oemDpInt(context, 22), oemDpInt(context, 18), oemDpInt(context, 22), oemDpInt(context, 18))
+                addView(wTopRow, LayoutParams(-1, 0, 1f))
+                addView(sensorDivider, LayoutParams(-1, oemDpInt(context, 1)).apply {
+                    topMargin = oemDpInt(context, 12)
+                    bottomMargin = oemDpInt(context, 12)
+                })
+                addView(bottomStrip, LayoutParams(-1, -2))
+            }
+            addView(weatherBox, LayoutParams(-1, 0, 1.08f).apply { topMargin = oemDpInt(context, 14) })
+        }
+
+        applyTheme()
         loadCachedWeather()
         updateClockAndAmbient()
     }
@@ -898,6 +856,44 @@ class OemClockWeatherCard(
         runCatching { weatherDesk?.stop() }
         weatherDesk = null
         super.onDetachedFromWindow()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        val nowNight = oemIsNight(context)
+        if (nowNight != night) {
+            night = nowNight
+            applyTheme()
+        }
+    }
+
+    private fun pal(): OemGlassPalette = OemGlassPalette.of(night)
+
+    private fun applyTheme() {
+        val p = pal()
+        background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+        pinIcon.setColor(p.accent)
+        cityText.setTextColor(p.textMain)
+        refreshBtn?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+        refreshIcon?.setColor(p.accent)
+        timeText.setTextColor(p.textMain)
+        dateText.setTextColor(p.textSub)
+        calIcon?.setColor(p.accent)
+        dialView?.applyPalette(p)
+        tempText.setTextColor(p.textMain)
+        skyText.setTextColor(p.textMain)
+        tipSubText?.setTextColor(p.textSub)
+        ambientIcon.setColor(p.accent)
+        ambientLabelText?.setTextColor(p.textSub)
+        ambientValText.setTextColor(p.textMain)
+        adviceIcon?.setColor(p.cool)
+        adviceLabelText?.setTextColor(p.textSub)
+        adviceValText?.setTextColor(p.textMain)
+        clockBox?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+        weatherBox?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+        sensorDivider?.setBackgroundColor(p.divider)
+        compactWeatherPill?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+        compactAmbientBar?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
     }
 
     private fun loadCachedWeather() {
@@ -925,240 +921,53 @@ class OemClockWeatherCard(
             } else {
                 weatherDesk?.requestFresh()
             }
-        }.onFailure {
-            Log.w(TAG, "refreshWeather failed", it)
-        }
+        }.onFailure { Log.w(TAG, "refreshWeather failed", it) }
     }
 
     private fun applyWeather(city: String, district: String, sky: String, temp: Int?) {
         val loc = listOf(city, district).filter { it.isNotBlank() }.joinToString(" · ")
         if (loc.isNotBlank()) cityText.text = loc
         if (temp != null) tempText.text = "${temp}°"
-        if (sky.isNotBlank()) skyText.text = sky
+        if (sky.isNotBlank()) {
+            latestSky = sky
+            skyText.text = sky
+            val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            weatherGraphic.setWeather(sky, h < 6 || h >= 19)
+            adviceValText?.text = when {
+                sky.contains("雨") -> "雨天慢行"
+                sky.contains("雪") -> "注意防滑"
+                sky.contains("晴") -> "适宜洗车"
+                else -> "适宜出行"
+            }
+            tipSubText?.text = when {
+                sky.contains("雨") -> "路面湿滑 · 注意车距"
+                sky.contains("晴") -> "能见度佳 · 适合自驾"
+                else -> "实时定位天气同步"
+            }
+        }
     }
 
     private fun updateClockAndAmbient() {
         val now = Date()
         timeText.text = timeFmt.format(now)
-        dateText.text = dateFmt.format(now)
+        dateText.text = if (compact) dateFmtShort.format(now) else dateFmtFull.format(now)
+        dialView?.invalidate()
+        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        weatherGraphic.setWeather(latestSky, h < 6 || h >= 19)
+
         val ambient = runCatching {
             (VehicleSignalSampler.snapshot() ?: VehicleSignalSampler.ensureSnapshot()).ambientTemp
         }.getOrNull()
-        if (ambient != null && !ambient.isNaN()) {
-            ambientText.text = String.format(Locale.US, "车外温度 %.1f°C", ambient)
+        ambientValText.text = if (ambient != null && !ambient.isNaN()) {
+            String.format(Locale.US, "%.1f°C", ambient)
         } else {
-            ambientText.text = "车外温度 --°C"
+            "--°C"
         }
     }
 }
 
 // ==================================================================
-// 5. 行程能耗卡（1×2）
-// ==================================================================
-
-class OemTripEnergyCard(
-    context: Context,
-    private val night: Boolean,
-) : LinearLayout(context) {
-
-    private val bgCard = if (night) 0xFF1A1F29.toInt() else 0xFFFFFFFF.toInt()
-    private val bgTile = if (night) 0xFF242B38.toInt() else 0xFFF3F6FA.toInt()
-    private val accent = 0xFF00C2A8.toInt()
-    private val textMain = if (night) 0xFFF5F7FA.toInt() else 0xFF18202A.toInt()
-    private val textSub = if (night) 0xFF9AA5B4.toInt() else 0xFF6B7785.toInt()
-
-    private val tripKmText: TextView
-    private val tripSubText: TextView
-    private val avgFuelVal: TextView
-    private val trip1KmVal: TextView
-    private val batteryVal: TextView
-    private val aqiVal: TextView
-    private val maintText: TextView
-
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val ticker = object : Runnable {
-        override fun run() {
-            refreshNow()
-            mainHandler.postDelayed(this, 2000L)
-        }
-    }
-
-    init {
-        orientation = VERTICAL
-        background = roundRect(bgCard, dp(context, 16))
-        setPadding(dpInt(context, 20), dpInt(context, 18), dpInt(context, 20), dpInt(context, 18))
-        isClickable = true
-
-        val header = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(
-            TextView(context).apply {
-                text = "行程能耗"
-                setTextColor(textMain)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                typeface = Typeface.DEFAULT_BOLD
-            },
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-        )
-        header.addView(
-            TextView(context).apply {
-                text = "本次行程"
-                setTextColor(accent)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.DEFAULT_BOLD
-                background = roundRect(if (night) 0xFF1D3436.toInt() else 0xFFE6F8F5.toInt(), dp(context, 10))
-                setPadding(dpInt(context, 10), dpInt(context, 4), dpInt(context, 10), dpInt(context, 4))
-            },
-        )
-        addView(header, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-
-        val heroBox = LinearLayout(context).apply {
-            orientation = VERTICAL
-            background = roundRect(bgTile, dp(context, 14))
-            setPadding(dpInt(context, 16), dpInt(context, 14), dpInt(context, 16), dpInt(context, 14))
-        }
-        heroBox.addView(
-            TextView(context).apply {
-                text = "本次行驶里程"
-                setTextColor(textSub)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            },
-        )
-        tripKmText = TextView(context).apply {
-            text = "-- km"
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        heroBox.addView(tripKmText)
-        tripSubText = TextView(context).apply {
-            text = "时长 -- · 本次耗油 --"
-            setTextColor(textSub)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        heroBox.addView(
-            tripSubText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 4)
-            },
-        )
-        addView(
-            heroBox,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 12)
-            },
-        )
-
-        val avgPair = makeMetricTile("平均油耗")
-        avgFuelVal = avgPair.second
-        val trip1Pair = makeMetricTile("累计行程")
-        trip1KmVal = trip1Pair.second
-        val batPair = makeMetricTile("电瓶电压")
-        batteryVal = batPair.second
-        val aqiPair = makeMetricTile("车内空气")
-        aqiVal = aqiPair.second
-
-        addView(
-            makePairRow(avgPair.first, trip1Pair.first),
-            LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpInt(context, 10) },
-        )
-        addView(
-            makePairRow(batPair.first, aqiPair.first),
-            LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpInt(context, 10) },
-        )
-
-        maintText = TextView(context).apply {
-            text = "距下次保养 -- km"
-            setTextColor(textSub)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
-        }
-        addView(
-            maintText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 10)
-            },
-        )
-        refreshNow()
-    }
-
-    private fun makeMetricTile(label: String): Pair<LinearLayout, TextView> {
-        val box = LinearLayout(context).apply {
-            orientation = VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundRect(bgTile, dp(context, 12))
-            setPadding(dpInt(context, 12), dpInt(context, 10), dpInt(context, 12), dpInt(context, 10))
-        }
-        box.addView(
-            TextView(context).apply {
-                text = label
-                setTextColor(textSub)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            },
-        )
-        val tv = TextView(context).apply {
-            text = "--"
-            setTextColor(textMain)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        box.addView(
-            tv,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dpInt(context, 4)
-            },
-        )
-        return box to tv
-    }
-
-    private fun makePairRow(left: View, right: View): LinearLayout = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        addView(left, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply { rightMargin = dpInt(context, 8) })
-        addView(right, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        mainHandler.removeCallbacks(ticker)
-        mainHandler.post(ticker)
-    }
-
-    override fun onDetachedFromWindow() {
-        mainHandler.removeCallbacks(ticker)
-        super.onDetachedFromWindow()
-    }
-
-    fun refreshNow() {
-        val info = runCatching {
-            VehicleSignalSampler.snapshot() ?: VehicleSignalSampler.ensureSnapshot()
-        }.getOrNull() ?: return
-        bind(info)
-    }
-
-    fun bind(info: VehicleInfo) {
-        tripKmText.text = info.tripKm?.let { String.format(Locale.US, "%.1f km", it) } ?: "-- km"
-        val durMin = info.tripDurationMs?.let { (it / 60_000.0).toInt() }
-        val durPart = if (durMin != null) "时长 ${durMin}分" else "时长 --"
-        val fuelPart = info.tripFuelConsumption?.let { String.format(Locale.US, "耗油 %.1fL", it) } ?: "耗油 --"
-        tripSubText.text = "$durPart · $fuelPart"
-
-        val avg = info.avgFuelConsumption ?: info.trip1AvgFuel
-        avgFuelVal.text = if (avg != null && avg > 0.0) String.format(Locale.US, "%.1f L", avg) else "--"
-        trip1KmVal.text = info.trip1Km?.let { String.format(Locale.US, "%.0f km", it) } ?: "--"
-        batteryVal.text = info.batteryVoltage?.let { String.format(Locale.US, "%.1f V", it) } ?: "--"
-        aqiVal.text = when {
-            info.aqiIndoor != null -> "AQI ${info.aqiIndoor}"
-            info.pm25Indoor != null -> "PM2.5 ${info.pm25Indoor}"
-            else -> "--"
-        }
-        maintText.text = info.maintenanceKm?.let { "距下次保养 $it km" } ?: "距下次保养 -- km"
-    }
-}
-
-// ==================================================================
-// 6. 高德画中画卡片（2×2 宽卡）
+// 4. 高德画中画卡片（保持原有逻辑不变）
 // ==================================================================
 
 class OemAmapPipCard(
@@ -1176,7 +985,7 @@ class OemAmapPipCard(
 
     val pipSurface = PipSurface(context, if (night) Palettes.night else Palettes.day).apply {
         role = PipSurface.ROLE_MAIN
-        cornerRadius = dp(context, 16)
+        cornerRadius = oemDp(context, 16)
         skipOffscreenShift = true
         setContentVisible(false)
         disableHeaderOverlay()
@@ -1197,8 +1006,8 @@ class OemAmapPipCard(
     var onDetachedCallback: ((PipSurface) -> Unit)? = null
 
     init {
-        val radius = dp(context, 16)
-        background = roundRect(if (night) 0xFF141923.toInt() else 0xFFEAF0F6.toInt(), radius)
+        val radius = oemDp(context, 16)
+        background = oemPillBg(if (night) 0xFF141923.toInt() else 0xFFEAF0F6.toInt(), radius)
         clipToOutline = true
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
@@ -1214,8 +1023,8 @@ class OemAmapPipCard(
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundRect(0xCC12161E.toInt(), dp(context, 12))
-            setPadding(dpInt(context, 8), dpInt(context, 4), dpInt(context, 8), dpInt(context, 4))
+            background = oemPillBg(0xCC12161E.toInt(), oemDp(context, 12))
+            setPadding(oemDpInt(context, 8), oemDpInt(context, 4), oemDpInt(context, 8), oemDpInt(context, 4))
         }
         bar.addView(
             TextView(context).apply {
@@ -1223,7 +1032,7 @@ class OemAmapPipCard(
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(dpInt(context, 4), 0, dpInt(context, 6), 0)
+                setPadding(oemDpInt(context, 4), 0, oemDpInt(context, 6), 0)
             },
         )
         bar.addView(
@@ -1234,7 +1043,6 @@ class OemAmapPipCard(
                 pipSurface.setContentVisible(true)
                 pipSurface.show(amapPkg, "高德地图")
                 pipSurface.notifyLocationChanged()
-                // 自动唤醒已全部收口（桌面回前台不再抢焦点），这里是用户显式的那一脚。
                 pipSurface.wakeByUser("用户点击刷新")
             },
         )
@@ -1243,25 +1051,23 @@ class OemAmapPipCard(
             updateSpanLabel(next)
             onToggleSpan?.invoke(next)
         }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = dpInt(context, 6)
+            (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = oemDpInt(context, 6)
         }
         bar.addView(sizeToggleBtn)
         bar.addView(
             makePill("全屏", 0xFF00C2A8.toInt()) {
                 runCatching {
-                    // 优先把画中画独占栈直接迁到主屏全屏（避免 API 28 与 QQ 音乐 / AppPane 混栈）
                     if (pipSurface.moveHostToMainDisplayForFullscreen()) return@runCatching
                     val launch = context.packageManager.getLaunchIntentForPackage(amapPkg)?.apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     if (launch != null) {
-                        // 先打标记：全屏期间不把高德搬回画中画。
                         pipSurface.notifyUserOpenedFullscreen()
                         context.startActivity(launch)
                     }
                 }
             }.apply {
-                (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = dpInt(context, 6)
+                (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = oemDpInt(context, 6)
             },
         )
         addView(
@@ -1271,8 +1077,8 @@ class OemAmapPipCard(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END,
             ).apply {
-                topMargin = dpInt(context, 10)
-                rightMargin = dpInt(context, 10)
+                topMargin = oemDpInt(context, 10)
+                rightMargin = oemDpInt(context, 10)
             },
         )
     }
@@ -1281,8 +1087,8 @@ class OemAmapPipCard(
         text = label
         setTextColor(Color.WHITE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        background = roundRect(bg, dp(context, 8))
-        setPadding(dpInt(context, 10), dpInt(context, 4), dpInt(context, 10), dpInt(context, 4))
+        background = oemPillBg(bg, oemDp(context, 8))
+        setPadding(oemDpInt(context, 10), oemDpInt(context, 4), oemDpInt(context, 10), oemDpInt(context, 4))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
