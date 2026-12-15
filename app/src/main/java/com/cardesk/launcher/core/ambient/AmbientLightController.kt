@@ -965,7 +965,7 @@ object AmbientLightController {
         logFrame(now, adjusted)
         // 界面预览节流到 20Hz —— 预览不需要 60Hz，再快也看不出来。
         // 预览回调回**主线程**（渲染线程不是 UI 线程）。
-        if (now - lastPublishAt >= PUBLISH_INTERVAL_MS) {
+        if (listeners.isNotEmpty() && now - lastPublishAt >= PUBLISH_INTERVAL_MS) {
             lastPublishAt = now
             onMain { listeners.forEach { it.onAmbientColor(adjusted) } }
         }

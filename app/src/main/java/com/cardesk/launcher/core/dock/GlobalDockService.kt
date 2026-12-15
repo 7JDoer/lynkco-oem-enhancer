@@ -477,7 +477,6 @@ class GlobalDockService : Service() {
                 NavSlot.ACTION_TASKS -> toLauncher(MainActivity.ACTION_DRAWER)
                 NavSlot.ACTION_SETTINGS -> toLauncher(MainActivity.ACTION_SETTINGS)
                 NavSlot.ACTION_SPLIT -> toLauncher(MainActivity.ACTION_SPLIT)
-                NavSlot.ACTION_CAMERA_360 -> toLauncher(MainActivity.ACTION_CAMERA360)
                 NavSlot.ACTION_MEDIA, NavSlot.ACTION_LYRIC -> toLauncher(MainActivity.ACTION_MEDIA)
                 NavSlot.ACTION_HVAC_POWER -> VehicleController.togglePower()
                 NavSlot.ACTION_HVAC_AC -> VehicleController.toggleAc()
@@ -1089,7 +1088,7 @@ class GlobalDockService : Service() {
      * **主页长按 = 系统返回**（UX 要求）：全局 Dock 盖住原车导航栏后
      * 系统返回键就没了，不加第 5 个键，
      *   于是借用「本来在桌面里就没有实际作用」的主页长按。
-     * - 需要页面的动作（抽屉 / 分屏 / 360 / 媒体）先回桌面，由
+     * - 需要页面的动作（抽屉 / 分屏 / 媒体）先回桌面，由
      *   [MainActivity.EXTRA_ACTION] 带过去再执行。
      * - 空调类动作直接调 [VehicleController]：进程内、全局有效、点了立即生效。
      */
@@ -1132,7 +1131,6 @@ class GlobalDockService : Service() {
         bar.onAppsDrawer = { toLauncher(MainActivity.ACTION_DRAWER) }
         bar.onSplit = { toLauncher(MainActivity.ACTION_SPLIT) }
         bar.onSplitLongPress = { toLauncher(MainActivity.ACTION_SPLIT_LONG) }
-        bar.on360 = { toLauncher(MainActivity.ACTION_CAMERA360) }
         // 点媒体卡的封面 / 歌名区 → 直接拉起**当前正在使用的**音乐 App。
         //
         // 全局 Dock 浮在别的 App 之上，这时拉起音乐 App 正是用户想要的

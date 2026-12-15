@@ -122,7 +122,7 @@ object AdaptapiInputHub {
                 created
             }
             val cb = callback ?: run {
-                val proxy = Proxy.newProxyInstance(callbackCls.classLoader, arrayOf(callbackCls)) { _, method, args ->
+                val proxy = Proxy.newProxyInstance(callbackCls.classLoader, arrayOf(callbackCls)) { proxyObj, method, args ->
                     when (method.name) {
                         M_PRESSED -> {
                             val code = (args?.firstOrNull() as? Int) ?: return@newProxyInstance false
@@ -133,8 +133,8 @@ object AdaptapiInputHub {
                             dispatchKey(code, pressed = false)
                         }
                         "toString" -> "CardeskSharedInputCallback"
-                        "hashCode" -> System.identityHashCode(this)
-                        "equals" -> false
+                        "hashCode" -> System.identityHashCode(proxyObj)
+                        "equals" -> (args?.firstOrNull() === proxyObj)
                         else -> null
                     }
                 }

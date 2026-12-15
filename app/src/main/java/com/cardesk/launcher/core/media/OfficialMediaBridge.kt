@@ -315,7 +315,14 @@ object OfficialMediaBridge {
      * 按 key 存就两种顺序都稳：[withExternalArtwork] 只取**当前这首歌**的那张。
      */
     private val artworkCache: MutableMap<String, ArtworkEntry> =
-        Collections.synchronizedMap(LinkedHashMap(8, 0.75f, true))
+        Collections.synchronizedMap(
+            object : LinkedHashMap<String, ArtworkEntry>(16, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ArtworkEntry>?): Boolean =
+                    size > 32
+            },
+        )
+
+    private val launchIntentCache = java.util.concurrent.ConcurrentHashMap<String, PendingIntent>()
 
     /**
      * 缓存里的一条封面：Uri + 烘焙时那张图的尺寸。
@@ -430,6 +437,8 @@ object OfficialMediaBridge {
         sessionSample = Sample.EMPTY
         broadcastSample = Sample.EMPTY
         artworkCache.clear()
+        launchIntentCache.clear()
+        sessionUpdateSeq++
         pendingArtwork = null
         worker.execute {
             release()
@@ -459,10 +468,26 @@ object OfficialMediaBridge {
      * `controller == null` 且之前有可用来源时不立刻清空，而是 2.5s 后清 ——
      * 车机音乐 App 暂停时常把会话销毁，立刻清空会让仪表上的歌名闪一下变空。
      */
+    @Volatile
+    private var sessionUpdateSeq: Long = 0L
+
     fun update(controller: MediaController?) {
         val ctx = context ?: return
-        sessionSample = Sample.from(ctx, controller)
-        applySample()
+        val seq = ++sessionUpdateSeq
+        if (controller == null) {
+            sessionSample = Sample.EMPTY
+            applySample()
+            return
+        }
+        if (!running) return
+        worker.execute {
+            val sampled = Sample.from(ctx, controller)
+            main.post {
+                if (!running || seq != sessionUpdateSeq) return@post
+                sessionSample = sampled
+                applySample()
+            }
+        }
     }
 
     /**
@@ -712,13 +737,16 @@ object OfficialMediaBridge {
         if (running) worker.execute { publish(next) }
     }
 
-    /** 启动 Intent 的 PendingIntent（拿不到就 null）。 */
+    /** 启动 Intent 的 PendingIntent（拿不到就 null；按包名缓存避免每秒 PackageManager/AMS IPC）。 */
     private fun launchIntentFor(ctx: Context?, pkg: String): PendingIntent? {
-        if (ctx == null) return null
+        if (ctx == null || pkg.isBlank()) return null
+        launchIntentCache[pkg]?.let { return it }
         return runCatching {
             val intent = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return null
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            PendingIntent.getActivity(ctx, 1, intent, PendingIntent.FLAG_UPDATE_CURRENT)
+            PendingIntent.getActivity(ctx, pkg.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT)?.also {
+                if (launchIntentCache.size < 32) launchIntentCache[pkg] = it
+            }
         }.getOrNull()
     }
 

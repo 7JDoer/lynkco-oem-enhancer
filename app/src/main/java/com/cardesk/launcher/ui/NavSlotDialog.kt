@@ -360,7 +360,6 @@ class NavSlotDialog(
             NavSlots.isTempSlot(slot) -> "温"
             NavSlots.isTextToggle(slot) -> "AC"
             NavSlots.isHvacAction(slot.actionId) -> "空"
-            slot.actionId == "camera_360" -> "360"
             slot.actionId == "back" -> "←"
             slot.actionId == "home" -> "⌂"
             slot.actionId == "tasks" -> "☰"

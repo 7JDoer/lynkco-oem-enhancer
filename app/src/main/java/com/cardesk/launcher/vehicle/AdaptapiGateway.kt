@@ -35,7 +35,6 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
 
     override val id: String = "adaptapi"
     override val displayName: String = "ECARX AdaptAPI"
-    override var on360State: ((Boolean) -> Unit)? = null
 
     private val listeners = CopyOnWriteArrayList<(Int, Int, Int) -> Unit>()
     private var car: Any? = null
@@ -45,9 +44,6 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
 
     /** 值变化回调是否已注册（句柄与监听者都到位后才注册一次）。 */
     private var watcherRegistered = false
-
-    /** 最近一次已知的 360 开关状态（用于只记录「变化」而不是每次回调都记）。 */
-    private var last360State: Boolean? = null
 
     /**
      * 反射方法的缓存（P0）。
@@ -445,57 +441,6 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
             "reason" to lastError,
         )
         return false
-    }
-
-    /**
-     * 打开/关闭 360 全景。
-     *
-     * 用的是**两参**重载
-     * `setFunctionValue(FUNCTION_360, value)`——360 不带 zone，
-     * 带 zone 的三参调用在这台车机上不生效。
-     */
-    override fun set360(on: Boolean): Boolean {
-        val f = ensureFunction() ?: run {
-            lastError = "拿不到 ICarFunction 句柄（车机服务未连接或当前应用无权限）"
-            Logx.w(LogTags.CAM360, "360 写入失败（拿不到句柄）", "on" to on, "reason" to lastError)
-            return false
-        }
-        val v = if (on) 1 else 0
-        findMethod(f, "setFunctionValue", INT, INT)?.let { m ->
-            if (invokeBool(m, f, HvacIds.FUNC_360, v) == true) {
-                Logx.d(LogTags.CAM360, "360 写入成功", "on" to on, "value" to v, "overload" to "2参")
-                return true
-            }
-        }
-        return setHvac(HvacIds.FUNC_360, HvacIds.ZONE_GLOBAL, v)
-    }
-
-    /**
-     * 切换 360 视角。
-     *
-     *
-     * 先试两参 `setFunctionValue(FUNCTION_VIEW, view)`，
-     * 再试旧固件的 `setFunctionValue(view + FUNCTION_VIEW, 1)`。
-     */
-    override fun select360View(view: Int): Boolean {
-        val f = ensureFunction() ?: run {
-            lastError = "拿不到 ICarFunction 句柄（车机服务未连接或当前应用无权限）"
-            Logx.w(LogTags.CAM360, "360 视角切换失败（拿不到句柄）", "view" to view, "reason" to lastError)
-            return false
-        }
-        findMethod(f, "setFunctionValue", INT, INT)?.let { m ->
-            if (invokeBool(m, f, HvacIds.FUNC_360_VIEW, view) == true) {
-                Logx.d(LogTags.CAM360, "360 视角切换成功", "view" to view, "overload" to "2参")
-                return true
-            }
-        }
-        findMethod(f, "setFunctionValue", INT, INT)?.let { m ->
-            if (invokeBool(m, f, view + HvacIds.FUNC_360_VIEW, 1) == true) {
-                Logx.d(LogTags.CAM360, "360 视角切换成功", "view" to view, "overload" to "旧固件偏移")
-                return true
-            }
-        }
-        return setHvac(HvacIds.FUNC_360_VIEW, HvacIds.ZONE_GLOBAL, view)
     }
 
     /**
@@ -1030,7 +975,7 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
     private fun registerConnectWatcher(instance: Any) {
         try {
             val watcherClass = Class.forName(CLS_CONNECT_WATCHER)
-            val handler = java.lang.reflect.InvocationHandler { _, method, _ ->
+            val handler = java.lang.reflect.InvocationHandler { proxyObj, method, args ->
                 when (method.name) {
                     "onConnected" -> {
                         carServiceConnected = true
@@ -1040,13 +985,18 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
                             Logx.w(LogTags.VEHICLE, "车机服务已连接但拿不到句柄", "channel" to id, "reason" to lastError)
                         }
                         Logx.i(LogTags.VEHICLE, "车机服务已连接", "channel" to id)
+                        null
                     }
                     "onDisConnected" -> {
                         carServiceConnected = false
                         Logx.w(LogTags.VEHICLE, "车机服务断开", "channel" to id)
+                        null
                     }
+                    "hashCode" -> System.identityHashCode(proxyObj)
+                    "equals" -> (args?.firstOrNull() === proxyObj)
+                    "toString" -> "CarDeskConnectWatcher"
+                    else -> null
                 }
-                null
             }
             val watcher = Proxy.newProxyInstance(watcherClass.classLoader, arrayOf(watcherClass), handler)
             instance.javaClass.getMethod("registerConnectWatcher", watcherClass).invoke(instance, watcher)
@@ -1073,41 +1023,24 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
         if (watcherRegistered) return
         try {
             val watcherClass = Class.forName(CLS_WATCHER)
-            val handler = java.lang.reflect.InvocationHandler { _, method, args ->
+            val handler = java.lang.reflect.InvocationHandler { proxyObj, method, args ->
                 when (method.name) {
                     "onFunctionValueChanged" -> {
                         val func = args?.getOrNull(0) as? Int ?: -1
                         val zone = args?.getOrNull(1) as? Int ?: 0
                         val value = args?.getOrNull(2) as? Int ?: 0
-                        if (func == HvacIds.FUNC_360) {
-                            // PAC 回调：只在 360 开关状态变化时记一条，
-                            // 排障场景是「360 到底有没有被车机接受/打开」。
-                            val on = value != 0
-                            if (last360State != on) {
-                                Logx.i(LogTags.CAM360, "360 状态回调", "on" to on, "value" to value)
-                                last360State = on
-                            }
-                            on360State?.invoke(on)
-                        } else {
-                            // **落盘按功能号节流**（Logcat 仍然全量）。
-                            //
-                            // 实车诊断包实测 21 行/秒 —— 全是氛围灯颜色写回去之后
-                            // 车端回显的同一个功能号（0x200A0900）。
-                            // 每一行的 value 都在变，所以 [Logx] 的「同内容去重」抓不住，
-                            // 只能按功能号限流：每个功能号落盘 1 行/秒，
-                            // 4MB 的日志预算才够用（以前 6.5 分钟就写满）。
-                            Logx.dThrottled(
-                                LogTags.VEHICLE,
-                                "vehicle-cb-$func",
-                                VEHICLE_CB_LOG_FILE_INTERVAL_MS,
-                                "属性变化回调",
-                                "func" to VehicleLog.hex(func),
-                                "name" to VehicleLog.funcName(func),
-                                "zone" to zone,
-                                "value" to value,
-                            )
-                            listeners.forEach { it(func, zone, value) }
-                        }
+                        // **落盘按功能号节流**（Logcat 仍然全量）。
+                        Logx.dThrottled(
+                            LogTags.VEHICLE,
+                            "vehicle-cb-$func",
+                            VEHICLE_CB_LOG_FILE_INTERVAL_MS,
+                            "属性变化回调",
+                            "func" to VehicleLog.hex(func),
+                            "name" to VehicleLog.funcName(func),
+                            "zone" to zone,
+                            "value" to value,
+                        )
+                        listeners.forEach { it(func, zone, value) }
                         null
                     }
                     "onCustomizeFunctionValueChanged" -> {
@@ -1127,6 +1060,9 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
                         }
                         null
                     }
+                    "hashCode" -> System.identityHashCode(proxyObj)
+                    "equals" -> (args?.firstOrNull() === proxyObj)
+                    "toString" -> "CarDeskFunctionValueWatcher"
                     else -> null
                 }
             }

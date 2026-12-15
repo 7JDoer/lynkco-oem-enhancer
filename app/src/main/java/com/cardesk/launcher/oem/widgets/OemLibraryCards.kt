@@ -51,7 +51,6 @@ class OemQuickControlCard(
     context: Context,
     initialNight: Boolean,
     private val compact: Boolean = false,
-    private val onTrigger360: () -> Unit,
 ) : LinearLayout(context) {
 
     private var night: Boolean = initialNight
@@ -67,7 +66,7 @@ class OemQuickControlCard(
     private var seatHeatP: SeatTile? = null
     private var seatVentP: SeatTile? = null
     private var btnMaxFan: IconRowBtn? = null
-    private var btn360Wide: IconRowBtn? = null
+    private var btnPowerWide: IconRowBtn? = null
     private var chipDefrostF: MiniIconChip? = null
     private var chipDefrostR: MiniIconChip? = null
     private var chipAc: MiniIconChip? = null
@@ -76,7 +75,7 @@ class OemQuickControlCard(
     // 1x1 compact 3x2 tiles
     private var cHeatD: CompactIconTile? = null
     private var cVentD: CompactIconTile? = null
-    private var c360: CompactIconTile? = null
+    private var cAc: CompactIconTile? = null
     private var cHeatP: CompactIconTile? = null
     private var cVentP: CompactIconTile? = null
     private var cDefrostF: CompactIconTile? = null
@@ -116,10 +115,10 @@ class OemQuickControlCard(
             val r1 = LinearLayout(context).apply { orientation = HORIZONTAL }
             cHeatD = CompactIconTile(context, OemIcon.SEAT_HEAT, "主驾热") { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, true) }
             cVentD = CompactIconTile(context, OemIcon.SEAT_VENT, "主驾风") { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, false) }
-            c360 = CompactIconTile(context, OemIcon.CAMERA_360, "360 环影") { onTrigger360() }
+            cAc = CompactIconTile(context, OemIcon.SNOWFLAKE, "A/C 制冷") { VehicleController.toggleAc() }
             r1.addView(cHeatD, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
             r1.addView(cVentD, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
-            r1.addView(c360, LayoutParams(0, -1, 1f))
+            r1.addView(cAc, LayoutParams(0, -1, 1f))
 
             val r2 = LinearLayout(context).apply { orientation = HORIZONTAL }
             cHeatP = CompactIconTile(context, OemIcon.SEAT_HEAT, "副驾热") { VehicleController.cycleSeat(HvacIds.ZONE_PASSENGER, true) }
@@ -132,7 +131,7 @@ class OemQuickControlCard(
             addView(r1, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(context, 12) })
             addView(r2, LayoutParams(-1, 0, 1f).apply { topMargin = gap })
         } else {
-            // 1×2：完整车控台（2×2 座椅 + 最大风挡/360 + 底部 4 图标芯片）
+            // 1×2：完整车控台（2×2 座椅 + 最大风挡/空调开关 + 底部 4 图标芯片）
             val gap = oemDpInt(context, 12)
             val r1 = LinearLayout(context).apply { orientation = HORIZONTAL }
             seatHeatD = SeatTile(context, OemIcon.SEAT_HEAT, "主驾加热", isHeat = true) { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, true) }
@@ -150,9 +149,9 @@ class OemQuickControlCard(
 
             val r3 = LinearLayout(context).apply { orientation = HORIZONTAL }
             btnMaxFan = IconRowBtn(context, OemIcon.WIND, "最大风挡") { VehicleController.toggleMaxFan() }
-            btn360Wide = IconRowBtn(context, OemIcon.CAMERA_360, "360 环影") { onTrigger360() }
+            btnPowerWide = IconRowBtn(context, OemIcon.BOLT, "空调电源") { VehicleController.togglePower() }
             r3.addView(btnMaxFan, LayoutParams(0, oemDpInt(context, 72), 1f).apply { rightMargin = gap })
-            r3.addView(btn360Wide, LayoutParams(0, oemDpInt(context, 72), 1f))
+            r3.addView(btnPowerWide, LayoutParams(0, oemDpInt(context, 72), 1f))
             addView(r3, LayoutParams(-1, -2).apply { topMargin = gap })
 
             val r4 = LinearLayout(context).apply { orientation = HORIZONTAL }
@@ -233,7 +232,7 @@ class OemQuickControlCard(
         if (compact) {
             cHeatD?.bind(if (s.seatHeatDriver > 0) "主驾热·${s.seatHeatDriver}" else "主驾热", s.seatHeatDriver > 0, isWarm = true, isCool = false, p = p)
             cVentD?.bind(if (s.seatVentDriver > 0) "主驾风·${s.seatVentDriver}" else "主驾风", s.seatVentDriver > 0, isWarm = false, isCool = true, p = p)
-            c360?.bind("360 环影", active = true, isWarm = false, isCool = false, p = p)
+            cAc?.bind("A/C 制冷", active = s.ac, isWarm = false, isCool = true, p = p)
             cHeatP?.bind(if (s.seatHeatPassenger > 0) "副驾热·${s.seatHeatPassenger}" else "副驾热", s.seatHeatPassenger > 0, isWarm = true, isCool = false, p = p)
             cVentP?.bind(if (s.seatVentPassenger > 0) "副驾风·${s.seatVentPassenger}" else "副驾风", s.seatVentPassenger > 0, isWarm = false, isCool = true, p = p)
             cDefrostF?.bind("前除霜", s.defrostFront, isWarm = true, isCool = false, p = p)
@@ -243,7 +242,7 @@ class OemQuickControlCard(
             seatHeatP?.bind(s.seatHeatPassenger, p)
             seatVentP?.bind(s.seatVentPassenger, p)
             btnMaxFan?.bind("最大风挡", s.fanLevel >= 7, isTeal = false, isCool = true, p = p)
-            btn360Wide?.bind("360 环影", active = true, isTeal = true, isCool = false, p = p)
+            btnPowerWide?.bind(if (s.power) "空调已开" else "空调已关", active = s.power, isTeal = true, isCool = false, p = p)
             chipDefrostF?.bind("前除霜", s.defrostFront, isWarm = true, p = p)
             chipDefrostR?.bind("后除霜", s.defrostRear, isWarm = true, p = p)
             chipAc?.bind("A/C", s.ac, isWarm = false, p = p)
@@ -653,9 +652,17 @@ class OemClockWeatherCard(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var weatherDesk: WeatherDesk? = null
 
+    private var lastTimeStr: String = ""
+    private var lastDateStr: String = ""
+    private var lastAmbientStr: String = ""
+    private var lastGraphicSky: String = ""
+    private var lastGraphicNight: Boolean? = null
+
     private val clockTicker = object : Runnable {
         override fun run() {
-            updateClockAndAmbient()
+            if (com.cardesk.launcher.core.HomeForeground.isForeground) {
+                updateClockAndAmbient()
+            }
             mainHandler.postDelayed(this, 5000L)
         }
     }
@@ -950,19 +957,34 @@ class OemClockWeatherCard(
 
     private fun updateClockAndAmbient() {
         val now = Date()
-        timeText.text = timeFmt.format(now)
-        dateText.text = if (compact) dateFmtShort.format(now) else dateFmtFull.format(now)
-        dialView?.invalidate()
+        val tStr = timeFmt.format(now)
+        if (tStr != lastTimeStr) {
+            lastTimeStr = tStr
+            timeText.text = tStr
+            dialView?.invalidate()
+        }
+        val dStr = if (compact) dateFmtShort.format(now) else dateFmtFull.format(now)
+        if (dStr != lastDateStr) {
+            lastDateStr = dStr
+            dateText.text = dStr
+        }
         val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        weatherGraphic.setWeather(latestSky, h < 6 || h >= 19)
+        val nightIcon = h < 6 || h >= 19
+        if (latestSky != lastGraphicSky || nightIcon != lastGraphicNight) {
+            lastGraphicSky = latestSky
+            lastGraphicNight = nightIcon
+            weatherGraphic.setWeather(latestSky, nightIcon)
+        }
 
-        val ambient = runCatching {
-            (VehicleSignalSampler.snapshot() ?: VehicleSignalSampler.ensureSnapshot()).ambientTemp
-        }.getOrNull()
-        ambientValText.text = if (ambient != null && !ambient.isNaN()) {
+        val ambient = runCatching { VehicleSignalSampler.snapshot()?.ambientTemp }.getOrNull()
+        val aStr = if (ambient != null && !ambient.isNaN()) {
             String.format(Locale.US, "%.1f°C", ambient)
         } else {
             "--°C"
+        }
+        if (aStr != lastAmbientStr) {
+            lastAmbientStr = aStr
+            ambientValText.text = aStr
         }
     }
 }

@@ -30,6 +30,12 @@ val oemDockHeightDp = (project.findProperty("oemDockHeightDp") as String?)?.toIn
 val oemDockRroAsset = (project.findProperty("oemDockRroAsset") as String?)?.trim() ?: "oem-dock-glass-overlay.apk"
 val oemDockRroPkg = (project.findProperty("oemDockRroPkg") as String?)?.trim() ?: "com.cardesk.oemdock.glass.overlay"
 val oemDockRroVersion = (project.findProperty("oemDockRroVersion") as String?)?.toIntOrNull() ?: 3
+val oemSystemUiPluginAsset = (project.findProperty("oemSystemUiPluginAsset") as String?)?.trim().orEmpty()
+val oemSystemUiPluginPkg = (project.findProperty("oemSystemUiPluginPkg") as String?)?.trim().orEmpty()
+val oemSystemUiPluginVersion = (project.findProperty("oemSystemUiPluginVersion") as String?)?.toIntOrNull() ?: 0
+val oemMediaCenterAsset = (project.findProperty("oemMediaCenterAsset") as String?)?.trim().orEmpty()
+val oemMediaCenterPkg = (project.findProperty("oemMediaCenterPkg") as String?)?.trim().orEmpty()
+val oemMediaCenterVersion = (project.findProperty("oemMediaCenterVersion") as String?)?.toIntOrNull() ?: 0
 
 android {
     namespace = "com.cardesk.launcher"
@@ -49,6 +55,12 @@ android {
         buildConfigField("String", "OEM_DOCK_RRO_ASSET", "\"$oemDockRroAsset\"")
         buildConfigField("String", "OEM_DOCK_RRO_PKG", "\"$oemDockRroPkg\"")
         buildConfigField("int", "OEM_DOCK_RRO_VERSION", "$oemDockRroVersion")
+        buildConfigField("String", "OEM_SYSTEMUI_PLUGIN_ASSET", "\"$oemSystemUiPluginAsset\"")
+        buildConfigField("String", "OEM_SYSTEMUI_PLUGIN_PKG", "\"$oemSystemUiPluginPkg\"")
+        buildConfigField("int", "OEM_SYSTEMUI_PLUGIN_VERSION", "$oemSystemUiPluginVersion")
+        buildConfigField("String", "OEM_MEDIACENTER_ASSET", "\"$oemMediaCenterAsset\"")
+        buildConfigField("String", "OEM_MEDIACENTER_PKG", "\"$oemMediaCenterPkg\"")
+        buildConfigField("int", "OEM_MEDIACENTER_VERSION", "$oemMediaCenterVersion")
     }
 
     buildFeatures {

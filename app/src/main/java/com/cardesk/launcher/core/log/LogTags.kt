@@ -16,7 +16,6 @@ package com.cardesk.launcher.core.log
  * | `CarDesk/App` | 启动 / 生命周期 / 全局 |
  * | `CarDesk/Vehicle` | 车控通道（AdaptAPI / AOSP / 模拟）连接与读写 |
  * | `CarDesk/Hvac` | 空调：写入、回读、失败回滚 |
- * | `CarDesk/Cam360` | 360 环影 |
  * | `CarDesk/Window` | 车窗 |
  * | `CarDesk/Signal` | 车辆信号：胎压 / 续航 / 车门 / 油量 / 驾驶模式 |
  * | `CarDesk/Media` | 媒体会话、切歌、歌词、封面、来源 |
@@ -43,7 +42,6 @@ object LogTags {
     const val APP = "CarDesk/App"
     const val VEHICLE = "CarDesk/Vehicle"
     const val HVAC = "CarDesk/Hvac"
-    const val CAM360 = "CarDesk/Cam360"
     const val WINDOW = "CarDesk/Window"
     const val SIGNAL = "CarDesk/Signal"
     const val MEDIA = "CarDesk/Media"
@@ -71,7 +69,7 @@ object LogTags {
 
     /** 全部 tag（导出诊断包时列出，方便排查「哪个域没日志」）。 */
     val ALL: List<String> = listOf(
-        APP, VEHICLE, HVAC, CAM360, WINDOW, SIGNAL, MEDIA, AMBIENT, MUSIC_UI, NAV_UI,
+        APP, VEHICLE, HVAC, WINDOW, SIGNAL, MEDIA, AMBIENT, MUSIC_UI, NAV_UI,
         SCENE, DOCK, DRAWER, SETTING, TASK, LAN, APK_STORE, WEATHER, KEYS, SYS, THEME, FLOAT,
         CLUSTER, CAR3D, ALT, HOME, LOG,
     )

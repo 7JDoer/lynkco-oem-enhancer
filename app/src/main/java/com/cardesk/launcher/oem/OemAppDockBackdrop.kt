@@ -71,15 +71,21 @@ internal class OemAppDockBackdrop {
     @Volatile
     private var restartAttempts: Int = 0
     @Volatile
+    private var restartGaveUp: Boolean = false
+    @Volatile
     private var lastVerifyMs: Long = 0L
     @Volatile
     private var verifying: Boolean = false
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "cardesk-dock-zorder").apply { isDaemon = true }
+    }
 
     /** 应用前台期间持续复检：SystemUI 若自行重启，底栏会排到底板之上，必须重新校验。 */
     private val recheck = object : Runnable {
         override fun run() {
             if (!wantShown) return
+            if (restartGaveUp) return
             verifyOrApply()
             val nextInterval = if (zOrderSafe == true && !navHidden) RECHECK_STABLE_INTERVAL_MS else RECHECK_INTERVAL_MS
             main.postDelayed(this, nextInterval)
@@ -93,6 +99,7 @@ internal class OemAppDockBackdrop {
         wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         zOrderSafe = null
         restartAttempts = 0
+        restartGaveUp = false
         attach(ctx)
     }
 
@@ -108,7 +115,9 @@ internal class OemAppDockBackdrop {
         }.onFailure { Log.w(TAG, "update app dock backdrop failed", it) }
         verifyOrApply()
         main.removeCallbacks(recheck)
-        main.postDelayed(recheck, RECHECK_INTERVAL_MS)
+        if (!restartGaveUp) {
+            main.postDelayed(recheck, RECHECK_INTERVAL_MS)
+        }
     }
 
     fun hide() {
@@ -152,17 +161,15 @@ internal class OemAppDockBackdrop {
 
     /** 窗口一旦加入就留在栈里：重排失败只隐藏不摘除（摘除再加入会回到最顶层）。 */
     private fun verifyOrApply() {
-        if (verifying) {
+        if (verifying || restartGaveUp) {
             applyVisibility()
             return
         }
         val now = android.os.SystemClock.uptimeMillis()
-        val cooldown = if (restartAttempts >= MAX_RESTART_ATTEMPTS) GIVE_UP_COOLDOWN_MS else VERIFY_COOLDOWN_MS
-        if (now - lastVerifyMs < cooldown) {
+        if (now - lastVerifyMs < VERIFY_COOLDOWN_MS) {
             applyVisibility()
             return
         }
-        if (restartAttempts >= MAX_RESTART_ATTEMPTS) restartAttempts = 0
         verifyZOrder()
     }
 
@@ -174,40 +181,46 @@ internal class OemAppDockBackdrop {
         if (verifying) return
         verifying = true
         lastVerifyMs = android.os.SystemClock.uptimeMillis()
-        Thread {
+        worker.execute {
             var navVisible = true
             var homeAboveNav = true
             val safe = runCatching {
                 val p = Runtime.getRuntime().exec(arrayOf("/system/bin/dumpsys", "window", "windows"))
-                val lines = p.inputStream.bufferedReader().readLines()
-                p.waitFor()
-                var mine = -1
-                var nav = -1
-                var homeBtn = -1
-                var curIsNav = false
-                lines.forEach { line ->
-                    val t = line.trim()
-                    if (t.startsWith("Window #")) {
-                        val idx = t.substringAfter("Window #").substringBefore(' ').toIntOrNull() ?: return@forEach
-                        curIsNav = t.contains("CarNavigationBar")
-                        if (mine < 0 && t.contains(WINDOW_TITLE)) mine = idx
-                        if (nav < 0 && curIsNav) nav = idx
-                        if (homeBtn < 0 && t.contains(OemDockHomeButton.WINDOW_TITLE)) homeBtn = idx
-                        return@forEach
+                try {
+                    runCatching { p.outputStream.close() }
+                    val lines = p.inputStream.bufferedReader().use { it.readLines() }
+                    runCatching { p.errorStream.close() }
+                    p.waitFor()
+                    var mine = -1
+                    var nav = -1
+                    var homeBtn = -1
+                    var curIsNav = false
+                    lines.forEach { line ->
+                        val t = line.trim()
+                        if (t.startsWith("Window #")) {
+                            val idx = t.substringAfter("Window #").substringBefore(' ').toIntOrNull() ?: return@forEach
+                            curIsNav = t.contains("CarNavigationBar")
+                            if (mine < 0 && t.contains(WINDOW_TITLE)) mine = idx
+                            if (nav < 0 && curIsNav) nav = idx
+                            if (homeBtn < 0 && t.contains(OemDockHomeButton.WINDOW_TITLE)) homeBtn = idx
+                            return@forEach
+                        }
+                        // 底栏窗口自己的可见态：0 = VISIBLE，其余（GONE/INVISIBLE）都算「底栏不在屏上」。
+                        // 应用进沉浸式把底栏收起来时，我们的底板必须跟着收，
+                        // 否则那块模糊壁纸就盖在应用内容的底部（用户反馈「打开应用后被 Dock 遮挡」）。
+                        if (curIsNav && t.startsWith("mViewVisibility=")) {
+                            // 这一行后面还跟着 mHaveFrame / mObscured，只能取第一个字段。
+                            navVisible = t.substringAfter("=").substringBefore(' ').trim()
+                                .let { it == "0" || it == "0x0" }
+                        }
                     }
-                    // 底栏窗口自己的可见态：0 = VISIBLE，其余（GONE/INVISIBLE）都算「底栏不在屏上」。
-                    // 应用进沉浸式把底栏收起来时，我们的底板必须跟着收，
-                    // 否则那块模糊壁纸就盖在应用内容的底部（用户反馈「打开应用后被 Dock 遮挡」）。
-                    if (curIsNav && t.startsWith("mViewVisibility=")) {
-                        // 这一行后面还跟着 mHaveFrame / mObscured，只能取第一个字段。
-                        navVisible = t.substringAfter("=").substringBefore(' ').trim()
-                            .let { it == "0" || it == "0x0" }
-                    }
+                    Log.i(TAG, "zorder check mine=$mine nav=$nav homeBtn=$homeBtn navVisible=$navVisible lines=${lines.size}")
+                    if (nav < 0) navVisible = false
+                    homeAboveNav = homeBtn >= 0 && (nav < 0 || homeBtn < nav)
+                    mine >= 0 && nav >= 0 && mine > nav
+                } finally {
+                    runCatching { p.destroy() }
                 }
-                Log.i(TAG, "zorder check mine=$mine nav=$nav homeBtn=$homeBtn navVisible=$navVisible lines=${lines.size}")
-                if (nav < 0) navVisible = false
-                homeAboveNav = homeBtn >= 0 && (nav < 0 || homeBtn < nav)
-                mine >= 0 && nav >= 0 && mine > nav
             }.onFailure {
                 Log.w(TAG, "zorder check failed", it)
             }.getOrDefault(false)
@@ -225,6 +238,7 @@ internal class OemAppDockBackdrop {
                 }
                 if (safe) {
                     restartAttempts = 0
+                    restartGaveUp = false
                     zOrderSafe = true
                     applyVisibility()
                     return@post
@@ -236,9 +250,13 @@ internal class OemAppDockBackdrop {
                     Log.i(TAG, "above navbar, restarting SystemUI attempt=$restartAttempts")
                     restartSystemUi()
                     main.postDelayed({ verifyZOrder() }, RESTART_WAIT_MS)
+                } else {
+                    restartGaveUp = true
+                    main.removeCallbacks(recheck)
+                    Log.w(TAG, "zorder check gave up after $restartAttempts attempts; keeping backdrop hidden to avoid SystemUI crash loop")
                 }
             }
-        }.start()
+        }
     }
 
     /** 让底栏重排：仅在非 820A 目标使用；820A 上 `am crash` 会触发 SystemUI PluginManagerImpl 崩溃保护导致 XCSystemUIPlugin/360 图标消失，严禁调用。 */
@@ -247,11 +265,19 @@ internal class OemAppDockBackdrop {
             Log.i(TAG, "skip am crash SystemUI on 820a to protect XCSystemUIPlugin / 360 icon")
             return
         }
-        Thread {
+        worker.execute {
             runCatching {
-                Runtime.getRuntime().exec(arrayOf("/system/bin/am", "crash", "com.android.systemui")).waitFor()
+                val p = Runtime.getRuntime().exec(arrayOf("/system/bin/am", "crash", "com.android.systemui"))
+                try {
+                    runCatching { p.outputStream.close() }
+                    runCatching { p.inputStream.close() }
+                    runCatching { p.errorStream.close() }
+                    p.waitFor()
+                } finally {
+                    runCatching { p.destroy() }
+                }
             }.onFailure { Log.w(TAG, "restart SystemUI failed", it) }
-        }.start()
+        }
     }
 
     private fun applyVisibility() {
@@ -334,11 +360,10 @@ internal class OemAppDockBackdrop {
     private companion object {
         const val TAG = "OemAppDockBackdrop"
         const val WINDOW_TITLE = "CardeskAppDockBackdrop"
-        const val MAX_RESTART_ATTEMPTS = 3
+        const val MAX_RESTART_ATTEMPTS = 2
         const val RESTART_WAIT_MS = 9000L
-        const val VERIFY_COOLDOWN_MS = 2500L
-        const val GIVE_UP_COOLDOWN_MS = 60_000L
-        const val RECHECK_INTERVAL_MS = 5_000L
-        const val RECHECK_STABLE_INTERVAL_MS = 20_000L
+        const val VERIFY_COOLDOWN_MS = 5000L
+        const val RECHECK_INTERVAL_MS = 15_000L
+        const val RECHECK_STABLE_INTERVAL_MS = 60_000L
     }
 }

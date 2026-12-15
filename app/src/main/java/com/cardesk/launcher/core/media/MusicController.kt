@@ -793,6 +793,9 @@ class MusicController private constructor() {
      * 否则新的一句要等到行号跳了才显示出来。
      */
     private var lyricLiveText: String = ""
+    private var lastFallbackLiveLine: String = ""
+    private var lastFallbackState: String = ""
+    private var tickerFastMode: Boolean = false
 
     /** 会话消失后的清空计时器代数。 */
     private var nullClearGeneration = 0
@@ -812,7 +815,10 @@ class MusicController private constructor() {
             recomputeLyric()
             // 开门重试（只在「默认源是 QQ 且门还没开」时才真的发广播）
             maybeOpenQqDoor()
-            main.postDelayed(this, LYRIC_TICK_MS)
+            val activeTimeline = track?.playing == true && lyric?.isEmpty == false
+            tickerFastMode = activeTimeline
+            val nextDelay = if (activeTimeline) LYRIC_TICK_MS else LYRIC_IDLE_TICK_MS
+            main.postDelayed(this, nextDelay)
         }
     }
 
@@ -1395,6 +1401,8 @@ class MusicController private constructor() {
             lyricIndex = -1
             lyricWipe = 0f
             lyricLiveText = ""
+            lastFallbackLiveLine = ""
+            lastFallbackState = ""
             playerCurrentLine = ""
             lyricState = LYRIC_IDLE
             lyricNotFound = false
@@ -1755,6 +1763,8 @@ class MusicController private constructor() {
      * 超时后落到「暂无歌词」，界面至少是确定的；真歌词来了照样会盖上去。
      */
     private fun enterLyricLoading() {
+        lastFallbackLiveLine = ""
+        lastFallbackState = ""
         lyricState = LYRIC_LOADING
         listeners.forEach { it.onLyricChanged(null, -1, 0f) }
         val gen = ++lyricLoadingGeneration
@@ -1847,15 +1857,30 @@ class MusicController private constructor() {
         if (timeline == null || timeline.isEmpty) {
             val liveOnly = playerCurrentLine
             if (liveOnly.isNotEmpty()) {
-                val single = LyricTimeline(listOf(LyricLine(0L, liveOnly)))
-                lyricLiveText = liveOnly
-                listeners.forEach { it.onLyricChanged(single, 0, 0f) }
+                if (liveOnly != lastFallbackLiveLine || lyricLiveText != liveOnly) {
+                    lastFallbackLiveLine = liveOnly
+                    lastFallbackState = ""
+                    val single = LyricTimeline(listOf(LyricLine(0L, liveOnly)))
+                    lyricLiveText = liveOnly
+                    listeners.forEach { it.onLyricChanged(single, 0, 0f) }
+                }
                 return
             }
             if (lyricState.isNotEmpty()) {
-                listeners.forEach { it.onLyricChanged(null, -1, 0f) }
+                if (lyricState != lastFallbackState || lastFallbackLiveLine.isNotEmpty()) {
+                    lastFallbackLiveLine = ""
+                    lastFallbackState = lyricState
+                    listeners.forEach { it.onLyricChanged(null, -1, 0f) }
+                }
             }
             return
+        }
+        lastFallbackLiveLine = ""
+        lastFallbackState = ""
+        if (tickerRunning && !tickerFastMode && t.playing) {
+            tickerFastMode = true
+            main.removeCallbacks(ticker)
+            main.postDelayed(ticker, LYRIC_TICK_MS)
         }
         val effectivePosMs = (t.positionMs + lyricTimeOffsetMs).coerceAtLeast(0L)
         val index = timeline.indexAt(effectivePosMs)
@@ -2587,8 +2612,11 @@ class MusicController private constructor() {
         /** 歌词失败冷却 20s。 */
         const val LYRIC_FAIL_COOLDOWN_MS = 20_000L
 
-        /** 歌词擦除刷新周期。 */
+        /** 歌词擦除刷新周期（有时间轴且播放中）。 */
         const val LYRIC_TICK_MS = 16L
+
+        /** 空闲/暂停/无时间轴歌词时的低频巡检周期（避免主线程 62.5Hz 空转）。 */
+        const val LYRIC_IDLE_TICK_MS = 500L
 
         /** 进度往 UI 推送的最小间隔（UI 自身 1s 刷新）。 */
         const val POSITION_PUSH_MS = 1_000L

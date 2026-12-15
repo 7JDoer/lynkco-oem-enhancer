@@ -44,8 +44,18 @@ import java.lang.reflect.Proxy
 object AdaptapiDayNight {
 
     private const val CLS_DEVICE = "com.ecarx.xui.adaptapi.device.Device"
+    private const val CLS_IDAYNIGHT = "com.ecarx.xui.adaptapi.device.daynigntmode.IDayNightMode"
     private const val CLS_CALLBACK =
         "com.ecarx.xui.adaptapi.device.daynigntmode.IDayNightMode\$IDayNightChangeCallBack"
+    /**
+     * E03 原厂 `DayNightMode` 实现类（包名带 `daynigntmode` 拼写错；820A 是 `daynightmode`）。
+     *
+     * E03 原厂 `registerDayNightModeCallBack` 有逻辑 Bug：
+     * `mModeCallBackList.isEmpty()` 时注册底层监听后直接 `return true`，漏掉把第一个回调加进列表。
+     * 检测到该实现类时连续调用两次即可让回调真正入列。
+     */
+    private const val CLS_E03_DAYNIGHT_IMPL =
+        "com.ecarx.xui.adaptapi.device.daynigntmode.DayNightMode"
 
     /** 挂载失败后的重试间隔（毫秒）。 */
     private const val RETRY_INTERVAL_MS = 5_000L
@@ -84,7 +94,16 @@ object AdaptapiDayNight {
     private var mode: Any? = null
     private var getDayNightMethod: Method? = null
     private var registered = false
+    private var sensorHooked = false
     private var lastAttemptAt = 0L
+
+    /** 反射自车机 `IDayNightMode` 的模式常量（820A=1/2/3，E03=0/1/2）。 */
+    @Volatile
+    private var modeDayConst = DayNightSource.DISPLAY_DAY
+    @Volatile
+    private var modeNightConst = DayNightSource.DISPLAY_NIGHT
+    @Volatile
+    private var modeAutoConst = DayNightSource.MODE_AUTO
 
     /** 挂载用的 application context（读不到时按节流重试要用）。 */
     private var appContext: Context? = null
@@ -115,6 +134,7 @@ object AdaptapiDayNight {
      * @return true = 昼夜通道可用
      */
     fun attach(context: Context, force: Boolean = false): Boolean {
+        ensureSensorHook()
         if (registered) return true
         appContext = context.applicationContext
         val now = SystemClock.elapsedRealtime()
@@ -143,10 +163,24 @@ object AdaptapiDayNight {
                 LogTags.THEME,
                 "接上车机昼夜通道",
                 "device" to device?.javaClass?.name,
+                "modeImpl" to mode?.javaClass?.name,
                 "night" to nightUi(),
             )
         }
         return ok
+    }
+
+    /** 挂载双端统一的硬件光感传感器回调（`ISensor.SENSOR_TYPE_DAY_NIGHT` = 2101248）。 */
+    private fun ensureSensorHook() {
+        if (sensorHooked) return
+        sensorHooked = true
+        AdaptapiSensors.onDayNightSensorChanged = { sensorNight ->
+            main.post {
+                cachedNightUi = sensorNight
+                lastUnsupportedAt = 0L
+                post(sensorNight)
+            }
+        }
     }
 
     /**
@@ -239,6 +273,60 @@ object AdaptapiDayNight {
      */
     fun deviceForReuse(): Any? = device
 
+    /**
+     * 通过车机 AdaptAPI 全局接口写入全车日夜模式（工作线程调用）：
+     * 1) `ICarFunction.setFunctionValue(FUNCTION_DAYMODE_SETTING, DAY/NIGHT/AUTO)`
+     * 2) `Device.setDayNightMode(1=白天 / 2=夜间 / 3=自动光感)`
+     *
+     * @param carMode `1`=白天 / `2`=夜间 / `3`=自动光感
+     */
+    fun writeVehicleDayNightMode(context: Context, carMode: Int): Boolean {
+        val funcVal = when (carMode) {
+            DayNightSource.DISPLAY_DAY -> DayNightSource.VALUE_DAYMODE_DAY
+            DayNightSource.DISPLAY_NIGHT -> DayNightSource.VALUE_DAYMODE_NIGHT
+            DayNightSource.MODE_AUTO -> DayNightSource.VALUE_DAYMODE_AUTO
+            else -> return false
+        }
+        var anyOk = false
+        val funcOk = runCatching {
+            VehicleController.gateway.setHvac(
+                DayNightSource.FUNCTION_DAYMODE_SETTING,
+                HvacIds.ZONE_GLOBAL,
+                funcVal,
+            )
+        }.getOrDefault(false)
+        if (funcOk) anyOk = true
+
+        val dev = device ?: run {
+            createDevice(context)
+            device
+        }
+        // 820A DeviceImpl.setDayNightMode() 要求内部 mMode != null（必须先调过 getDayNightMode()），
+        // 否则直接 return false；这里提前确保 mode 已初始化。
+        if (dev != null && mode == null) {
+            createMode()
+        }
+        val devOk = if (dev != null) {
+            runCatching {
+                val m = dev.javaClass.getMethod("setDayNightMode", Int::class.javaPrimitiveType)
+                (m.invoke(dev, carMode) as? Boolean) ?: true
+            }.onFailure { t ->
+                Logx.d(LogTags.THEME, "Device.setDayNightMode 不可用", "mode" to carMode, "reason" to t.message)
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (devOk) anyOk = true
+        Logx.i(
+            LogTags.THEME,
+            "车机全局昼夜接口写入",
+            "carMode" to carMode,
+            "funcOk" to funcOk,
+            "devOk" to devOk,
+        )
+        return anyOk
+    }
+
     /** 最近一次有效读取或回调推送的夜间态快照（供主线程无锁读取，不触发 Binder IPC）。 */
     @Volatile
     private var cachedNightUi: Boolean? = null
@@ -255,7 +343,7 @@ object AdaptapiDayNight {
      * 2. 车机主动回调 `onDayNightChanged` / `onDayNightModeChange`；
      * 3. 后台线程 [VehicleSignalSampler] 定期调用 [pollNightUiIfNeeded]。
      */
-    fun cachedNightUi(): Boolean? = cachedNightUi
+    fun cachedNightUi(): Boolean? = AdaptapiSensors.dayNightSensorNight() ?: cachedNightUi
 
     /**
      * 供后台线程（[VehicleSignalSampler]）轮询光感并更新 [cachedNightUi]。
@@ -282,7 +370,16 @@ object AdaptapiDayNight {
      * @return true=夜间 / false=白天；null = 读不到（调用方回落到下一个来源）
      */
     fun nightUi(): Boolean? {
-        // 还没挂上时顺手再试一次（内部有节流 + **失败退避**，）：
+        ensureSensorHook()
+        // 优先读双端常量完全一致的硬件光感传感器 `ISensor.SENSOR_TYPE_DAY_NIGHT` (2101248)：
+        // 820A(Twlibrists) 与 E03(TwliBriSts) 均直接返回 2101249=白天 / 2101250=夜间，
+        // 且不受车机当前是否设为 AUTO 模式影响。
+        AdaptapiSensors.dayNightSensorNight(syncRead = true)?.let { sensorNight ->
+            cachedNightUi = sensorNight
+            lastUnsupportedAt = 0L
+            return sensorNight
+        }
+        // 还没挂上时顺手再试一次（内部有节流 + **失败退避**）：
         // 车机服务连上后自然就接上了；一直连不上也不会每 5 秒就试一次。
         if (!registered) appContext?.let { attach(it) }
         val dn = mode ?: return null
@@ -321,31 +418,61 @@ object AdaptapiDayNight {
         mode = null
         getDayNightMethod = null
         registered = false
+        sensorHooked = false
         lastAttemptAt = 0L
         appContext = null
         cachedNightUi = null
         lastUnsupportedAt = 0L
         failCount = 0
         retryIntervalMs = RETRY_INTERVAL_MS
+        modeDayConst = DayNightSource.DISPLAY_DAY
+        modeNightConst = DayNightSource.DISPLAY_NIGHT
+        modeAutoConst = DayNightSource.MODE_AUTO
     }
 
     // ------------------------------------------------------------------ 回调注册
 
+    /** 反射读取车机 `IDayNightMode` 的模式常量，兼容 820A（1/2/3）与 E03（0/1/2）。 */
+    private fun resolveModeConstants() {
+        runCatching {
+            val cls = Class.forName(CLS_IDAYNIGHT)
+            (cls.getField("DISPLAY_MODE_DAY").get(null) as? Int)?.let { modeDayConst = it }
+            (cls.getField("DISPLAY_MODE_NIGHT").get(null) as? Int)?.let { modeNightConst = it }
+            (cls.getField("DISPLAY_MODE_AUTO").get(null) as? Int)?.let { modeAutoConst = it }
+        }
+    }
+
     private fun registerCallback(dn: Any): Boolean = runCatching {
+        resolveModeConstants()
         val cbCls = Class.forName(CLS_CALLBACK)
-        val handler = InvocationHandler { _, method, args ->
-            val value = args?.getOrNull(0) as? Int ?: -1
+        val handler = InvocationHandler { proxyObj, method, args ->
             when (method.name) {
-                // 车机推的**实际明暗**（1 白天 / 2 夜间）
-                "onDayNightChanged" -> main.post { handleDisplay(value) }
-                // 车机推的**模式**（1 白天 / 2 夜间 / 3 跟随）
-                "onDayNightModeChange" -> main.post { handleMode(value) }
+                // 车机推的**实际明暗**（820A 与 E03 IECarXCarPower 均推 1=白天 / 2=夜间）
+                "onDayNightChanged" -> {
+                    val value = args?.getOrNull(0) as? Int ?: -1
+                    main.post { handleDisplay(value) }
+                    null
+                }
+                // 车机推的**模式**（820A/E03 回调均为 1=白天 / 2=夜间 / 3=跟随）
+                "onDayNightModeChange" -> {
+                    val value = args?.getOrNull(0) as? Int ?: -1
+                    main.post { handleMode(value) }
+                    null
+                }
+                "hashCode" -> System.identityHashCode(proxyObj)
+                "equals" -> (args?.firstOrNull() === proxyObj)
+                "toString" -> "CarDeskDayNightCallback"
+                else -> null
             }
-            null
         }
         val proxy = Proxy.newProxyInstance(cbCls.classLoader, arrayOf(cbCls), handler)
-        val ok = dn.javaClass.getMethod("registerDayNightModeCallBack", cbCls)
-            .invoke(dn, proxy) as? Boolean ?: false
+        val regMethod = dn.javaClass.getMethod("registerDayNightModeCallBack", cbCls)
+        val ok = regMethod.invoke(dn, proxy) as? Boolean ?: false
+        // 规避 E03 原厂 DayNightMode.registerDayNightModeCallBack 首次注册早退漏加回调的 Bug：
+        // 首次调用仅注册底层 IPowerStatusListener 后即 return true，第二次调用才会把 proxy 加进列表。
+        if (ok && dn.javaClass.name == CLS_E03_DAYNIGHT_IMPL) {
+            runCatching { regMethod.invoke(dn, proxy) }
+        }
         registered = ok
         ok
     }.getOrElse { t ->
@@ -367,8 +494,12 @@ object AdaptapiDayNight {
     }
 
     private fun handleMode(modeValue: Int) {
-        // 「跟随」(3) 时模式本身不定明暗 → 读一次实际明暗
-        val night = DayNightSource.nightFromMode(modeValue) ?: nightUi() ?: return
+        // 兼容 820A(1/2/3) 与 E03(IECarXCarPower 回调 1/2/3 或接口常量 0/1/2)：
+        // 「跟随」时模式本身不定明暗 → 读一次实际明暗
+        val night = when {
+            modeValue == DayNightSource.MODE_AUTO || (modeValue == modeAutoConst && modeAutoConst != DayNightSource.DISPLAY_NIGHT) -> nightUi()
+            else -> DayNightSource.nightFromMode(modeValue) ?: nightUi()
+        } ?: return
         cachedNightUi = night
         lastUnsupportedAt = 0L
         Logx.i(LogTags.THEME, "车机昼夜回调·模式", "mode" to modeValue, "night" to night)

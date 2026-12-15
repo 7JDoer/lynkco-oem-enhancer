@@ -12,9 +12,6 @@ interface VehicleGateway {
 
     val displayName: String
 
-    /** 360 状态变化（可选回调，模拟通道也会回调，方便 UI 联动） */
-    var on360State: ((Boolean) -> Unit)?
-
     fun connect(onResult: (Boolean) -> Unit)
 
     fun disconnect()
@@ -205,17 +202,6 @@ interface VehicleGateway {
      * 但要等服务真正连上才接受属性写入。
      */
     fun isServiceConnected(): Boolean = isConnected()
-
-    /**
-     * 打开/关闭 360 全景。
-     *
-     * 用的是**两参**重载
-     * `setFunctionValue(FUNCTION_360, value)`——360 属性不带 zone。
-     */
-    fun set360(on: Boolean): Boolean = setHvac(HvacIds.FUNC_360, HvacIds.ZONE_GLOBAL, if (on) 1 else 0)
-
-    /** 切换 360 视角。 */
-    fun select360View(view: Int): Boolean = setHvac(HvacIds.FUNC_360_VIEW, HvacIds.ZONE_GLOBAL, view)
 
     companion object {
         const val CHANNEL_ADAPTAPI = "adaptapi"

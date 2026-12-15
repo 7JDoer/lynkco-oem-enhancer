@@ -24,13 +24,12 @@ import com.cardesk.launcher.vehicle.VehicleInfo
 import java.util.Calendar
 
 /**
- * 首页：一屏看完车辆概况，并能一键进入空调 / 360。
+ * 首页：一屏看完车辆概况，并能一键进入空调。
  */
 @SuppressLint("ViewConstructor")
 class HomePage(context: Context, private val pal: Palette) : FrameLayout(context) {
 
     var onOpenHvac: (() -> Unit)? = null
-    var onOpen360: (() -> Unit)? = null
     var onOpenVehicle: (() -> Unit)? = null
 
     private val greeting: TextView
@@ -211,27 +210,6 @@ class HomePage(context: Context, private val pal: Palette) : FrameLayout(context
         }
         hvac.addView(openHvac, Ui.linear(-1, 72))
         cardsRow.addView(hvac, Ui.linear(562, 748))
-        cardsRow.addView(View(context), LinearLayout.LayoutParams(28, 1))
-
-        // 卡 3：360
-        val avm = Cards.card(context, pal)
-        avm.addView(Cards.caption(context, pal, "360 全景影像", 26f))
-        avm.addView(Cards.gap(context, 20))
-        val preview = MiniAvmView(context, pal)
-        avm.addView(preview, Ui.linear(-1, 300))
-        avm.addView(Cards.gap(context, 20))
-        avm.addView(Cards.kv(context, pal, "当前视角", "全景"))
-        avm.addView(Cards.gap(context, 12))
-        avm.addView(Cards.kv(context, pal, "激活状态", "待机"))
-        avm.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-        val open360 = ChipButton.make(context, pal, "打开 360").apply {
-            setOnClickListener {
-                Logx.event(LogTags.SCENE, "首页打开 360 点击")
-                onOpen360?.invoke()
-            }
-        }
-        avm.addView(open360, Ui.linear(-1, 72))
-        cardsRow.addView(avm, Ui.linear(562, 748))
     }
 
     fun bind(info: VehicleInfo, s: HvacState, source: String) {
@@ -319,57 +297,4 @@ class HomePage(context: Context, private val pal: Palette) : FrameLayout(context
 
     private fun fmtTemp(t: Float): String =
         if (t.isNaN()) "-- °C" else String.format("%.1f °C", t)
-
-    /** 首页那张小尺寸环视预览，纯装饰性绘制。 */
-    private class MiniAvmView(context: Context, private val pal: Palette) : View(context) {
-
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 20f
-            textAlign = Paint.Align.CENTER
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val w = width.toFloat()
-            val h = height.toFloat()
-            val r = RectF(0f, 0f, w, h)
-
-            paint.color = pal.surfaceSoft
-            canvas.drawRoundRect(r, 22f, 22f, paint)
-
-            val pad = 8f
-            val pw = (w - pad * 3) / 2f
-            val ph = (h - pad * 3) / 2f
-            val labels = arrayOf("前", "右", "左", "后")
-            for (i in 0 until 4) {
-                val left = pad + (i % 2) * (pw + pad)
-                val top = pad + (i / 2) * (ph + pad)
-                paint.color = if (i == 0) pal.withAlpha(pal.accent, 0x33) else pal.withAlpha(pal.textFaint, 0x22)
-                canvas.drawRoundRect(RectF(left, top, left + pw, top + ph), 14f, 14f, paint)
-                text.color = pal.textDim
-                canvas.drawText(labels[i], left + pw / 2f, top + ph / 2f + 7f, text)
-            }
-
-            // 中央车模
-            val cx = w / 2f
-            val cy = h / 2f
-            paint.color = pal.surfaceStrong
-            val body = RectF(cx - 46f, cy - 26f, cx + 46f, cy + 26f)
-            canvas.drawRoundRect(body, 14f, 14f, paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 2f
-            paint.color = pal.accent
-            canvas.drawRoundRect(body, 14f, 14f, paint)
-            paint.style = Paint.Style.FILL
-            paint.color = pal.accentSoft
-            val windshield = Path().apply {
-                moveTo(cx - 30f, cy - 16f)
-                lineTo(cx + 30f, cy - 16f)
-                lineTo(cx + 22f, cy - 4f)
-                lineTo(cx - 22f, cy - 4f)
-                close()
-            }
-            canvas.drawPath(windshield, paint)
-        }
-    }
 }

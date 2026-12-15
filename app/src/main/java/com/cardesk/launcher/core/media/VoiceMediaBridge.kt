@@ -170,10 +170,23 @@ object VoiceMediaBridge {
     @Volatile private var binder: IBinder? = null
     private var appContext: Context? = null
     private var sink: Sink? = null
-    private var declared = false
+    @Volatile private var declared = false
 
     @Volatile private var collectToken: IBinder? = null
-    private var collectDeclared = false
+    @Volatile private var collectDeclared = false
+
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "cardesk-voice-bridge").apply { isDaemon = true }
+    }
+
+    private val reconnectRunnable = Runnable {
+        if (running && binder == null) bind()
+    }
+
+    private fun scheduleReconnect() {
+        main.removeCallbacks(reconnectRunnable)
+        if (running) main.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS)
+    }
 
     private val deathRecipient = IBinder.DeathRecipient {
         Logx.w(LogTags.MEDIA, "语音媒体桥：mediacenter 进程退出，准备重连")
@@ -181,16 +194,20 @@ object VoiceMediaBridge {
         declared = false
         collectToken = null
         collectDeclared = false
-        if (running) main.postDelayed({ bind() }, RECONNECT_DELAY_MS)
+        scheduleReconnect()
     }
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             if (!running || service == null) return
+            main.removeCallbacks(reconnectRunnable)
             binder = service
-            runCatching { service.linkToDeath(deathRecipient, 0) }
-            declare(service)
-            registerCollect(service)
+            worker.execute {
+                if (!running || binder !== service) return@execute
+                runCatching { service.linkToDeath(deathRecipient, 0) }
+                declare(service)
+                registerCollect(service)
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -198,7 +215,7 @@ object VoiceMediaBridge {
             declared = false
             collectToken = null
             collectDeclared = false
-            if (running) main.postDelayed({ bind() }, RECONNECT_DELAY_MS)
+            scheduleReconnect()
         }
     }
 

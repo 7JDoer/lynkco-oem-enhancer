@@ -1083,23 +1083,34 @@ object ActivityEmbed {
 
         val candidates = ArrayList<VirtualDisplayIdResolver.Candidate>(4)
 
-        // 1) 公开方法（API 30+）
-        val publicId = runCatching {
-            view.javaClass.getMethod("getVirtualDisplayId").invoke(view) as Int
-        }.getOrNull()
-        candidates += VirtualDisplayIdResolver.Candidate(
-            VirtualDisplayIdResolver.Source.PUBLIC_API,
-            publicId,
-            confirmedVirtual = true,
-        )
+        val ownDisplayId = runCatching { view.display?.displayId }.getOrNull()
+
+        // 1) 公开方法（仅 API 30+ 存在，避免 API 28/29 每次抛 NoSuchMethodException）
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val publicId = runCatching {
+                view.javaClass.getMethod("getVirtualDisplayId").invoke(view) as Int
+            }.getOrNull()
+            if (publicId != null && publicId > 0 && publicId != ownDisplayId) {
+                return publicId
+            }
+            candidates += VirtualDisplayIdResolver.Candidate(
+                VirtualDisplayIdResolver.Source.PUBLIC_API,
+                publicId,
+                confirmedVirtual = true,
+            )
+        }
 
         // 2) ActivityView 自己持有的 mVirtualDisplay
-        //    AOSP 9 起它是 android.hardware.display.VirtualDisplay（**不是** Display），
-        //    所以交给解析器剥一层取 id。
+        //    AOSP 9/10 起它是 android.hardware.display.VirtualDisplay（**不是** Display），
+        //    命中有效虚拟屏即短路返回，不再遍历 mHost 抛 4 次 NoSuchFieldException。
         val own = findField(view, "mVirtualDisplay")?.let { readField(it, view) }
+        val ownVirtualId = VirtualDisplayIdResolver.displayIdOfVirtualDisplayLike(own)
+        if (ownVirtualId != null && ownVirtualId > 0 && ownVirtualId != ownDisplayId) {
+            return ownVirtualId
+        }
         candidates += VirtualDisplayIdResolver.Candidate(
             VirtualDisplayIdResolver.Source.OWN_VIRTUAL_DISPLAY,
-            VirtualDisplayIdResolver.displayIdOfVirtualDisplayLike(own),
+            ownVirtualId,
             confirmedVirtual = true,
         )
 
@@ -1122,8 +1133,6 @@ object ActivityEmbed {
             )
         }
 
-        // 我们自己的窗口所在那块屏（车机是多屏的）—— 拿来排除「误把自己当成虚拟屏」
-        val ownDisplayId = runCatching { view.display?.displayId }.getOrNull()
         return VirtualDisplayIdResolver.pick(candidates, ownDisplayId)
     }
 
@@ -1410,14 +1419,27 @@ object ActivityEmbed {
         runCatching {
             val field = findField(view, "mTaskStackListener") ?: return@runCatching
             val listener = readField(field, view) ?: return@runCatching
-            val svc = ActivityManager::class.java.getMethod("getService").invoke(null)
-            // 按「名字 + 参数个数」找，不按参数类型 —— 固件上 `unregisterTaskStackListener`
-            // 的形参声明可能是 `ITaskStackListener`，`getMethod(TaskStackListener)` 找不到。
-            val m = svc.javaClass.methods.firstOrNull {
-                it.name == "unregisterTaskStackListener" && it.parameterCount == 1
-            } ?: return@runCatching
-            m.invoke(svc, listener)
-            field.set(view, null)
+            // API 29+ (E03) TaskStackListener 迁移至 IActivityTaskManager；优先查 ATM 再回退 AM
+            val services = buildList {
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    runCatching {
+                        Class.forName("android.app.ActivityTaskManager")
+                            .getMethod("getService")
+                            .invoke(null)
+                    }.getOrNull()?.let { add(it) }
+                }
+                runCatching {
+                    ActivityManager::class.java.getMethod("getService").invoke(null)
+                }.getOrNull()?.let { add(it) }
+            }
+            for (svc in services) {
+                val m = svc.javaClass.methods.firstOrNull {
+                    it.name == "unregisterTaskStackListener" && it.parameterCount == 1
+                } ?: continue
+                m.invoke(svc, listener)
+                field.set(view, null)
+                break
+            }
         }.onFailure {
             Logx.w(LogTags.NAV_UI, "兜底注销 TaskStackListener 失败", "reason" to (it.cause?.message ?: it.message))
         }

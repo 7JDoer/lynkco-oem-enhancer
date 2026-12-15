@@ -107,7 +107,7 @@ object AdaptapiSensors {
 
     // ------------------------------------------------------------常量
 
-    /** 车速（`ISensor.SENSOR_TYPE_CAR_SPEED`）；SDK 里有实现（km/h）。 */
+    /** 车速（`ISensor.SENSOR_TYPE_CAR_SPEED`）；820A/E03 SDK 均返回 **m/s**，需乘 3.6 转 km/h。 */
     const val SENSOR_CAR_SPEED = 1048832
 
     /** 车内 PM2.5（`ISensor.SENSOR_TYPE_PM25_INDOOR`）；SDK 里有实现（0~1023）。 */
@@ -156,7 +156,27 @@ object AdaptapiSensors {
     /** 低油量告警（`ISensor.SENSOR_TYPE_WARN_FUEL_RED` = 3145984，事件型）；SDK 里有实现。 */
     const val SENSOR_FUEL_LOW_WARN = 3145984
 
-    // ---- 820A SensorPaUtil 事件枚举值常量 ----
+    /**
+     * 车辆硬件光感明暗（`ISensor.SENSOR_TYPE_DAY_NIGHT` = 2101248，事件型）。
+     *
+     * 820A（`Twlibrists`）与 E03（`TwliBriSts`）双端均有完整实现且返回值常量完全一致，
+     * 且直接反映前挡风玻璃光雨量传感器明暗状态，不受车机日夜设置是否为 AUTO 影响。
+     */
+    const val SENSOR_DAY_NIGHT = 2101248
+
+    /** 挡位事件（`ISensor.SENSOR_TYPE_GEAR` = 2097664，事件型；E03 有完整实现，820A 不支持会安全跳过）。 */
+    const val SENSOR_GEAR = 2097664
+
+    // ---- 820A / E03 共用 ISensorEvent 事件枚举值常量 ----
+    const val DAY_NIGHT_MODE_DAY = 2101249
+    const val DAY_NIGHT_MODE_NIGHT = 2101250
+
+    const val GEAR_FIRST = 2097665
+    const val GEAR_TENTH = 2097674
+    const val GEAR_NEUTRAL = 2097680
+    const val GEAR_DRIVE = 2097696
+    const val GEAR_PARK = 2097712
+    const val GEAR_REVERSE = 2097728
     const val IGNITION_UNKNOWN = 2097409
     const val IGNITION_ABANDON = 2097410
     const val IGNITION_INACTIVE = 2097411
@@ -290,6 +310,8 @@ object AdaptapiSensors {
         SENSOR_BRAKE_FLUID,
         SENSOR_COOLANT_WARN,
         SENSOR_FUEL_LOW_WARN,
+        SENSOR_DAY_NIGHT,
+        SENSOR_GEAR,
     )
 
     val LISTENED_SENSORS: IntArray = intArrayOf(
@@ -361,6 +383,20 @@ object AdaptapiSensors {
 
     /** 低油量告警事件值；-1 = 不可读。 */
     private val fuelLowWarnEvent = AtomicInteger(-1)
+
+    /** 车辆硬件光感明暗事件值（`DAY_NIGHT_MODE_DAY` / `DAY_NIGHT_MODE_NIGHT`）；-1 = 不可读。 */
+    private val dayNightEvent = AtomicInteger(-1)
+
+    /** 车辆硬件光感明暗变化回调（true=夜间 / false=白天）。 */
+    @Volatile
+    var onDayNightSensorChanged: ((Boolean) -> Unit)? = null
+
+    /** 挡位传感器事件值（`ISensorEvent.GEAR_*`）；-1 = 不可读。 */
+    private val gearEvent = AtomicInteger(-1)
+
+    /** 挡位传感器变化回调（`D` / `R` / `N` / `P`）。 */
+    @Volatile
+    var onGearSensorChanged: ((Char) -> Unit)? = null
 
     /**
      * 环温（℃）；[Int.MIN_VALUE] = 不可读。
@@ -464,6 +500,8 @@ object AdaptapiSensors {
         brakeFluidEvent.set(-1)
         coolantWarnEvent.set(-1)
         fuelLowWarnEvent.set(-1)
+        dayNightEvent.set(-1)
+        gearEvent.set(-1)
         ambientC.set(Int.MIN_VALUE)
         lastFuelRaw = Float.NaN
         fuelCapacityCache = 0f
@@ -495,12 +533,13 @@ object AdaptapiSensors {
             Logx.w(LogTags.SIGNAL, "ISensor 监听不是接口", "reason" to lastError)
             return
         }
-        val proxy = Proxy.newProxyInstance(listenerIface.classLoader, arrayOf(listenerIface)) { _, method, args ->
+        val proxy = Proxy.newProxyInstance(listenerIface.classLoader, arrayOf(listenerIface)) { proxyObj, method, args ->
             when (method.name) {
                 "onSensorValueChanged" -> {
                     val id = args?.getOrNull(0) as? Int ?: 0
                     val v = args?.getOrNull(1) as? Float ?: Float.NaN
                     dispatch(id, v)
+                    null
                 }
                 "onSensorEventChanged" -> {
                     val id = args?.getOrNull(0) as? Int ?: return@newProxyInstance null
@@ -510,14 +549,19 @@ object AdaptapiSensors {
                     } else {
                         probeOne(id)
                     }
+                    null
                 }
                 "onSensorSupportChanged" -> {
                     // 支持状态变了 → 重新拉一次最新值/事件
                     val id = args?.getOrNull(0) as? Int ?: return@newProxyInstance null
                     probeOne(id)
+                    null
                 }
+                "hashCode" -> System.identityHashCode(proxyObj)
+                "equals" -> (args?.firstOrNull() === proxyObj)
+                "toString" -> "CarDeskSensorListener"
+                else -> null
             }
-            null
         }
         listener = proxy
         // 油量 + 总里程 + 续航。
@@ -709,6 +753,35 @@ object AdaptapiSensors {
             SENSOR_BRAKE_FLUID -> brakeFluidEvent.set(event)
             SENSOR_COOLANT_WARN -> coolantWarnEvent.set(event)
             SENSOR_FUEL_LOW_WARN -> fuelLowWarnEvent.set(event)
+            SENSOR_DAY_NIGHT -> {
+                val night = when (event) {
+                    DAY_NIGHT_MODE_DAY -> false
+                    DAY_NIGHT_MODE_NIGHT -> true
+                    else -> null
+                }
+                if (night != null) {
+                    val prev = dayNightEvent.getAndSet(event)
+                    if (prev != event) {
+                        Logx.i(
+                            LogTags.THEME,
+                            "硬件光感传感器变化(ISensor)",
+                            "event" to event,
+                            "night" to night,
+                        )
+                        runCatching { onDayNightSensorChanged?.invoke(night) }
+                    }
+                }
+            }
+            SENSOR_GEAR -> {
+                val g = gearCharFromEvent(event)
+                if (g != null) {
+                    val prev = gearEvent.getAndSet(event)
+                    if (prev != event) {
+                        Logx.i(LogTags.SIGNAL, "挡位传感器变化(ISensor)", "event" to event, "gear" to g)
+                        runCatching { onGearSensorChanged?.invoke(g) }
+                    }
+                }
+            }
         }
     }
 
@@ -732,7 +805,7 @@ object AdaptapiSensors {
             // 留着分支只会把「没实现」当成「环温变了」发出去 —— 见 [SENSOR_TEMP_AMBIENT]。
             SENSOR_ENDURANCE_KM -> publishRangeKm("sensor.$id", raw)
             SENSOR_ODOMETER_KM -> publishOdometerKm("sensor.$id", raw)
-            SENSOR_CAR_SPEED -> if (raw >= 0f) speedKmh.set(Math.round(raw))
+            SENSOR_CAR_SPEED -> CarSignalMath.speedKmhFromSensorMs(raw)?.let { speedKmh.set(it) }
             SENSOR_PM25_INDOOR -> if (raw >= 0f) pm25Indoor.set(Math.round(raw))
             SENSOR_AQI_INDOOR -> if (raw >= 0f) aqiIndoor.set(Math.round(raw))
             SENSOR_MAINTENANCE_KM -> if (raw > 0f && raw <= 32000f) maintenanceKm.set(Math.round(raw))
@@ -1012,6 +1085,35 @@ object AdaptapiSensors {
     /** 低油量告警事件值；-1 = 不可读。 */
     fun fuelLowWarnEvent(): Int = fuelLowWarnEvent.get()
 
+    /**
+     * 读取 `ISensor.SENSOR_TYPE_DAY_NIGHT`（2101248）硬件光感明暗（缓存优先，可选同步读取）。
+     *
+     * @return true=夜间 / false=白天 / null=读不到
+     */
+    fun dayNightSensorNight(syncRead: Boolean = false): Boolean? {
+        if (syncRead) {
+            sensor?.let { s ->
+                readEvent(s, SENSOR_DAY_NIGHT)?.let { dispatchEvent(SENSOR_DAY_NIGHT, it) }
+            }
+        }
+        return when (dayNightEvent.get()) {
+            DAY_NIGHT_MODE_DAY -> false
+            DAY_NIGHT_MODE_NIGHT -> true
+            else -> null
+        }
+    }
+
+    /** 读取 `ISensor.SENSOR_TYPE_GEAR`（2097664）归一后的挡位（`D`/`R`/`N`/`P`）；读不到返回 null。 */
+    fun gearChar(): Char? = gearCharFromEvent(gearEvent.get())
+
+    fun gearCharFromEvent(event: Int): Char? = when (event) {
+        GEAR_PARK -> 'P'
+        GEAR_REVERSE -> 'R'
+        GEAR_NEUTRAL -> 'N'
+        GEAR_DRIVE, in GEAR_FIRST..GEAR_TENTH -> 'D'
+        else -> null
+    }
+
     fun ignitionLabel(event: Int?): String = when (event) {
         IGNITION_DRIVING -> "行驶中"
         IGNITION_ACTIVE -> "已通电"
@@ -1098,6 +1200,8 @@ object AdaptapiSensors {
         SENSOR_BRAKE_FLUID -> "制动液位"
         SENSOR_COOLANT_WARN -> "冷却液告警"
         SENSOR_FUEL_LOW_WARN -> "低油量告警"
+        SENSOR_DAY_NIGHT -> "光感明暗"
+        SENSOR_GEAR -> "挡位"
         SENSOR_POTENTIAL_ENDURANCE -> "潜在续航"
         SENSOR_DISCHARGE_ENDURANCE -> "放电续航"
         SENSOR_CHARGE_ENDURANCE -> "充电续航"

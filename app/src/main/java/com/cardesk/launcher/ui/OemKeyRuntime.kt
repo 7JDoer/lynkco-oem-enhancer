@@ -6,7 +6,6 @@ import com.cardesk.launcher.core.OemKeyProtocol
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
-import com.cardesk.launcher.vehicle.VehicleController
 
 /**
  * **方控按键的总机**。
@@ -18,10 +17,8 @@ import com.cardesk.launcher.vehicle.VehicleController
  * 进程里只有全局服务。所以广播不能直接找 [KeyActionExecutor] 的实例，
  * 得先问这个总机：
  *
- * - Activity 活着 ⇒ 用它自己的执行端（`onToggle360` 走 `LauncherView.toggleCam360()`，
- *   会带上「取景视图」那套完整行为）；
- * - Activity 不在 ⇒ 现造一个**无界面执行端**顶上（360 只做开关，不配取景；
- *   语音/驾驶模式/投屏照常）。
+ * - Activity 活着 ⇒ 用它自己的执行端；
+ * - Activity 不在 ⇒ 现造一个**无界面执行端**顶上（语音/驾驶模式/投屏照常）。
  *
  * ## 为什么不留全局静态单例的 Prefs
  *
@@ -173,12 +170,7 @@ object OemKeyRuntime {
         }
     }
 
-    /**
-     * 造 / 复用无界面执行端。
-     *
-     * 360 只能做「开↔关」：没有界面就没有取景视图那套联动，
-     * 开环影时不会自动切到某个视角（挡位联动由 `Camera360Link` 单独负责）。
-     */
+    /** 造 / 复用无界面执行端。 */
     private fun headless(context: Context, prefs: Prefs): KeyActionExecutor {
         headless?.let { return it }
         synchronized(this) {
@@ -186,11 +178,6 @@ object OemKeyRuntime {
             val created = KeyActionExecutor(
                 context = context,
                 prefs = prefs,
-                onToggle360 = {
-                    val target = !VehicleController.is360On
-                    Logx.i(LogTags.KEYS, "按键增强：无界面切换 360", "target" to target)
-                    VehicleController.set360(target)
-                },
             )
             headless = created
             appContext = context

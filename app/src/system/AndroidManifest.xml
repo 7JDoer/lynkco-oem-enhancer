@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!--
+      system 变体仅作为原厂桌面增强引擎（classes2.dex）注入 ecarx.launcher3：
+      原厂融合清单不包含独立版 MainActivity 与 GlobalDockService，此处移除声明
+      以便 R8 自动裁剪整棵未使用的独立版桌面视图树（LauncherView / DrawerPage / car3d 等），
+      同时不影响 debug 变体与单测。
+    -->
+    <application>
+        <activity
+            android:name=".MainActivity"
+            tools:node="remove" />
+        <service
+            android:name=".core.dock.GlobalDockService"
+            tools:node="remove" />
+    </application>
+</manifest>

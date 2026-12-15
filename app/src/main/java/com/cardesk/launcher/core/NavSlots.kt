@@ -228,7 +228,7 @@ object NavSlots {
         slots.any { it.type == NavSlot.TYPE_LYRIC }
 
     /**
-     * 22 项系统动作，顺序 = 槽位管理列表的展示顺序
+     * 21 项系统动作，顺序 = 槽位管理列表的展示顺序
      *
      */
     val CATALOG: List<Pair<String, String>> = listOf(
@@ -237,7 +237,6 @@ object NavSlots {
         NavSlot.ACTION_SETTINGS to "设置",
         NavSlot.ACTION_TASKS to "应用列表",
         NavSlot.ACTION_SPLIT to "分屏",
-        NavSlot.ACTION_CAMERA_360 to "360环影",
         NavSlot.ACTION_MEDIA to "媒体",
         NavSlot.ACTION_LYRIC to "歌词",
         NavSlot.ACTION_DATE to "日期",
@@ -273,6 +272,7 @@ object NavSlots {
         NavSlot.ACTION_POWER,
         NavSlot.ACTION_CAR,
         NavSlot.ACTION_DISPLAY_OFF,
+        NavSlot.ACTION_CAMERA_360,
     )
 
     fun actionLabel(actionId: String): String = when (actionId) {
@@ -304,13 +304,12 @@ object NavSlots {
         )
     }
 
-    /** 默认 15 个槽位。 */
+    /** 默认 14 个槽位。 */
     fun defaults(): MutableList<NavSlot> = mutableListOf(
         NavSlot.createAction(NavSlot.ACTION_BACK, "返回"),
         NavSlot.createAction(NavSlot.ACTION_HOME, "主页"),
         NavSlot.createAction(NavSlot.ACTION_TASKS, "应用列表"),
         NavSlot.createAction(NavSlot.ACTION_SPLIT, "分屏"),
-        NavSlot.createAction(NavSlot.ACTION_CAMERA_360, "360环影"),
         NavSlot.createMedia(),
         NavSlot.createAction(NavSlot.ACTION_HVAC_POWER, "空调电源"),
         NavSlot.createAction(NavSlot.ACTION_HVAC_TEMP_DRIVER, "主驾温度"),

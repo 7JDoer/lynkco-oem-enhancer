@@ -50,20 +50,6 @@ object VehicleController {
     val state: HvacState
         get() = logic.state
 
-    /** 360 状态（真车 PAC 回调或模拟开关） */
-    var on360State: ((Boolean) -> Unit)? = null
-
-    /**
-     * **当前 360 是否开着**（按键增强要「切换」360，得知道当前值）。
-     *
-     * 两条来源：
-     * - 车端 PAC 回调（[on360State] 收到 true/false）；
-     * - 本进程自己写出去的 [set360] 结果。
-     */
-    @Volatile
-    var is360On: Boolean = false
-        private set
-
     /**
      * 车身状态（车门 / 引擎盖 / 后备箱）变化的回调。
      *
@@ -75,9 +61,6 @@ object VehicleController {
      * 这里把车端的变化回调接出来，桌面**立刻**刷新车况卡。
      */
     var onBodyStateChanged: (() -> Unit)? = null
-
-    /** 还没执行的下一次 360 视角请求（单飞）。 */
-    private var pending360View: Runnable? = null
 
     /** 当前平台画像（屏幕密度/长边/签名/uid/通知权），设置页与兼容逻辑共用。 */
     var platformProfile: com.cardesk.launcher.core.PlatformProfile? = null
@@ -826,107 +809,6 @@ object VehicleController {
         main.post { resync() }
     }
 
-    // ------------------------------------------------------------ 360
-
-    fun set360(on: Boolean): Boolean {
-        if (!initialized) {
-            Logx.w(LogTags.CAM360, "360 操作被忽略（车控未初始化）", "on" to on)
-            return false
-        }
-        val ok = gateway.set360(on)
-        if (!ok) {
-            val reason = gateway.lastError() ?: "通道 ${runCatching { gateway.id }.getOrDefault("?")} 未接受 360 请求"
-            lastWriteError = reason
-            lastWriteOk = false
-            // 排障场景：360 打不开/关不掉，要能看出是写入被拒还是通道不支持。
-            Logx.w(
-                LogTags.CAM360,
-                "360 写入失败",
-                "on" to on,
-                "channel" to runCatching { gateway.id }.getOrDefault("?"),
-                "reason" to reason,
-            )
-        } else {
-            // 写成功了就把状态记住 —— 按键增强要「切换」360，得知道当前值。
-            is360On = on
-            Logx.event(
-                LogTags.CAM360,
-                if (on) "打开 360" else "关闭 360",
-                "channel" to runCatching { gateway.id }.getOrDefault("?"),
-                "ok" to true,
-            )
-        }
-        return ok
-    }
-
-    fun select360View(view: Int): Boolean {
-        if (!initialized) {
-            Logx.w(LogTags.CAM360, "360 视角切换被忽略（车控未初始化）", "view" to view)
-            return false
-        }
-        val ok = gateway.select360View(view)
-        if (!ok) {
-            val reason = gateway.lastError() ?: "通道 ${runCatching { gateway.id }.getOrDefault("?")} 未接受视角切换"
-            lastWriteError = reason
-            lastWriteOk = false
-            Logx.w(
-                LogTags.CAM360,
-                "360 视角切换失败",
-                "view" to view,
-                "channel" to runCatching { gateway.id }.getOrDefault("?"),
-                "reason" to reason,
-            )
-        } else {
-            Logx.event(
-                LogTags.CAM360,
-                "切换 360 视角",
-                "view" to view,
-                "channel" to runCatching { gateway.id }.getOrDefault("?"),
-                "ok" to true,
-            )
-        }
-        return ok
-    }
-
-    /**
-     * 按时序切 360 视角
-     * 延时（设置里的「视角延迟」，是 100/300/800ms）→ 下发 → 800ms 后回读校验
-     * 不一致就补发一次。
-     *
-     *  是**单飞**的：新一次调度会撤掉上一次还没执行的视角请求
-     * （`MAIN.removeCallbacks(APPLY_VIEW)`），这里用同一个 pending 句柄保持一致。
-     *
-     * @param view 车端视角编号（0..9，-1 = 不设置）
-     */
-    fun schedule360View(view: Int, delayMs: Int) {
-        if (!initialized) {
-            Logx.w(LogTags.CAM360, "360 视角调度被忽略（车控未初始化）", "view" to view)
-            return
-        }
-        pending360View?.let { main.removeCallbacks(it) }
-        Logx.d(LogTags.CAM360, "调度 360 视角", "view" to view, "delayMs" to delayMs)
-        val runnable = Runnable {
-            pending360View = null
-            select360View(view)
-            // 是写完 700ms 回读校验
-            // 这里取 800ms，回读不一致就补发一次。
-            main.postDelayed({
-                val readBack = runCatching {
-                    gateway.readValue(HvacIds.FUNC_360_VIEW, HvacIds.ZONE_GLOBAL)
-                }.getOrNull()
-                if (readBack != null && readBack != view) {
-                    Logx.w(
-                        LogTags.CAM360, "360 视角回读不一致，补发一次",
-                        "want" to view, "actual" to readBack,
-                    )
-                    select360View(view)
-                }
-            }, VIEW_VERIFY_MS)
-        }
-        pending360View = runnable
-        main.postDelayed(runnable, delayMs.toLong())
-    }
-
     /**
      * 车控通道自检：写一次 A/C 并读回，用来在真机上确认「写」这条路是通的。
      *
@@ -1210,17 +1092,12 @@ object VehicleController {
                     .onFailure { Logx.w(LogTags.VEHICLE, "摘除旧通道监听失败", it, "from" to previous) }
                 Logx.d(LogTags.VEHICLE, "摘除旧通道监听者", "from" to previous, "to" to gw.id)
             }
-            old.on360State = null
         }
         gateway = gw
         resetSupportedDriveModesCache()
         // 排障场景：通道实现切换（AdaptAPI / AOSP Car / 模拟车）必须留痕——
         // 「车控点了没反应」时，第一件事就是确认当前到底跑在哪条通道上。
         Logx.i(LogTags.VEHICLE, "切换车控通道实现", "from" to previous, "to" to gw.id, "impl" to gw.displayName)
-        gw.on360State = { on ->
-            Logx.i(LogTags.CAM360, "360 状态通知", "on" to on, "channel" to gw.id)
-            main.post { is360On = on; on360State?.invoke(on) }
-        }
         logic = HvacLogic(
             clock = { SystemClock.elapsedRealtime() },
             write = { func, zone, value -> gw.setHvac(func, zone, value) },
@@ -1312,9 +1189,6 @@ object VehicleController {
         append(" seatH=").append(s.seatHeatDriver).append('/').append(s.seatHeatPassenger)
         append(" seatV=").append(s.seatVentDriver).append('/').append(s.seatVentPassenger)
     }
-
-    /** 视角下发后的回读校验间隔（是 700ms）。 */
-    private const val VIEW_VERIFY_MS = 800L
 
     /** 已获取到动态驾驶模式列表后的刷新间隔（毫秒）。 */
     private const val SUPPORTED_MODES_REFRESH_MS = 15_000L

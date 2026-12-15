@@ -7,9 +7,13 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
+import com.cardesk.launcher.oem.widgets.OemLyricBottomCardsRow
+import com.cardesk.launcher.oem.widgets.oemDpInt
+import com.cardesk.launcher.oem.widgets.oemIsNight
 import com.cardesk.launcher.core.CardLayout
 import com.cardesk.launcher.core.CardStyle
 import com.cardesk.launcher.core.Design
@@ -57,9 +61,12 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
 
     private val prefs = Prefs(context.applicationContext)
     private val scenePage = ScenePage(context).apply {
-        // -1 页移除全部卡片，仅保留纯净壁纸 + 中央沉浸歌词 + 极简壁纸切换圆点
+        // -1 页隐藏旧版全套画布卡片，仅保留左上角紧凑导航引导卡 + 中央沉浸歌词 + 壁纸切换圆点，
+        // 底部 4 张紧凑磨砂小卡片由独立原生视图 [bottomCardsRow] 承载，与 60fps 歌词画布解耦。
         hideAllCards = true
+        showTopLeftGuideWhenHidden = true
     }
+    private lateinit var bottomCardsRow: OemLyricBottomCardsRow
     private val mainHandler = Handler(Looper.getMainLooper())
     private var attached = false
     private var pageVisible = false
@@ -82,6 +89,9 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
                 if (hasNav || scenePage.mediaPlaying) {
                     scenePage.invalidate()
                 }
+                if (scenePage.mediaPlaying) {
+                    bottomCardsRow.bindTrack(MusicController.get().track)
+                }
             }
             mainHandler.postDelayed(this, 1000L)
         }
@@ -103,6 +113,9 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
                 val vState = runCatching { VehicleController.state }.getOrNull()
                     ?: com.cardesk.launcher.vehicle.HvacState()
                 scenePage.bind(latestVehicleInfo, vState, prefs.wallpaper)
+                bottomCardsRow.bindVehicleInfo(latestVehicleInfo)
+                bottomCardsRow.bindHvac(vState)
+                bottomCardsRow.bindTrack(MusicController.get().track)
                 scenePage.invalidate()
             }
         }
@@ -114,6 +127,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         } else {
             post {
                 scenePage.bind(latestVehicleInfo, state, prefs.wallpaper)
+                bottomCardsRow.bindHvac(state)
                 scenePage.invalidate()
             }
         }
@@ -129,6 +143,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         }
         post {
             scenePage.bind(info, VehicleController.state, prefs.wallpaper)
+            bottomCardsRow.bindVehicleInfo(info)
             scenePage.invalidate()
         }
     }
@@ -169,6 +184,27 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             scenePage,
             LayoutParams(Design.W.toInt(), Design.H.toInt()),
         )
+        bottomCardsRow = OemLyricBottomCardsRow(
+            context = context,
+            initialNight = oemIsNight(context),
+            onPlayPause = { MusicController.get().playPause("歌词页底部媒体卡") },
+            onPrev = { MusicController.get().previous() },
+            onNext = { MusicController.get().next() },
+            onFavoriteToggle = { MusicController.get().toggleFavorite() },
+            onOpenMusic = { openMusicApp() },
+            onOpenVehicleDetail = { OemCardEnhancer.openVehicleDetail(context) },
+            onLaunchApp = { pkg -> launchApp(pkg) },
+            onEditQuickApps = {
+                OemCardEnhancer.openEnhancedSettings(context, OemSettingsActivity.DIALOG_QUICK_APPS)
+            },
+            onEditQuickControls = {
+                OemCardEnhancer.openEnhancedSettings(context, OemSettingsActivity.DIALOG_QUICK_CONTROLS)
+            },
+        )
+        addView(
+            bottomCardsRow,
+            LayoutParams(LayoutParams.MATCH_PARENT, oemDpInt(context, 188), Gravity.BOTTOM),
+        )
         addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             fitScale()
         }
@@ -192,6 +228,13 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         mainHandler.removeCallbacks(tickRunnable)
         if (pageVisible) {
             mainHandler.postDelayed(tickRunnable, 1000L)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        if (::bottomCardsRow.isInitialized) {
+            bottomCardsRow.applyTheme(oemIsNight(context))
         }
     }
 
@@ -365,6 +408,10 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         val vState = runCatching { VehicleController.state }.getOrNull()
             ?: com.cardesk.launcher.vehicle.HvacState()
         scenePage.bind(latestVehicleInfo, vState, prefs.wallpaper)
+        bottomCardsRow.applyTheme(night)
+        bottomCardsRow.refreshApps()
+        bottomCardsRow.bindVehicleInfo(latestVehicleInfo)
+        bottomCardsRow.bindHvac(vState)
         syncTrack(MusicController.get().track)
         scenePage.invalidate()
     }
@@ -399,6 +446,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         val shiftX = hostWindowX()
         scenePage.translationX = -scenePage.left.toFloat() - shiftX
         scenePage.translationY = -scenePage.top.toFloat()
+        bottomCardsRow.updateHostMargins(width, height, resources.displayMetrics.widthPixels)
         val key = "$width x $height @ $shiftX"
         if (key != lastFitKey) {
             lastFitKey = key
@@ -465,17 +513,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             }
             if (hit != null) launchApp(hit)
         }
-        scenePage.onOpenMusic = {
-            val fallbackPkg = listOfNotNull(
-                MediaSources.PRIMARY_PACKAGES[prefs.musicSource],
-                MediaSources.PRIMARY_PACKAGES[prefs.defaultMusicSource],
-                "com.tencent.qqmusiccar",
-            ).firstOrNull { p ->
-                runCatching { context.packageManager.getLaunchIntentForPackage(p) != null }.getOrDefault(false)
-            } ?: "com.tencent.qqmusiccar"
-            val pkg = MusicController.get().track?.pkg?.takeIf { it.isNotBlank() } ?: fallbackPkg
-            launchApp(pkg)
-        }
+        scenePage.onOpenMusic = { openMusicApp() }
         scenePage.onPlayPause = { MusicController.get().playPause("壁纸卡片页") }
         scenePage.onMediaNext = { MusicController.get().next() }
         scenePage.onMediaPrev = { MusicController.get().previous() }
@@ -483,7 +521,6 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         scenePage.onSeatHeat = { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, true) }
         scenePage.onSeatVent = { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, false) }
         scenePage.onMaxFan = { VehicleController.toggleMaxFan() }
-        scenePage.onOpen360 = { trigger360() }
         scenePage.onOpenVehicle = { OemCardEnhancer.openVehicleDetail(context) }
         scenePage.onOpenVehicleStatus = { OemCardEnhancer.openVehicleDetail(context) }
         scenePage.onOpenHvac = { OemCardEnhancer.openEnhancedSettings(context) }
@@ -556,11 +593,13 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
     ) {
         post {
             scenePage.favoriteState = favorite
+            bottomCardsRow.bindFavorite(favorite)
             scenePage.invalidate()
         }
     }
 
     private fun syncTrack(track: TrackInfo?) {
+        bottomCardsRow.bindTrack(track)
         if (track == null || track.title.isBlank()) {
             scenePage.mediaTitle = "暂无播放"
             scenePage.mediaArtist = ""
@@ -585,7 +624,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         scenePage.invalidate()
     }
 
-    /** 执行桌面「快捷车控」卡片里的任意一键车控动作（共 19 项）。 */
+    /** 执行桌面「快捷车控」卡片里的任意一键车控动作（共 18 项）。 */
     private fun executeQuickControl(id: String) {
         when (id) {
             SceneQuickControls.SEAT_HEAT_DRIVER -> VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, true)
@@ -600,10 +639,6 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             SceneQuickControls.DEFROST_FRONT -> VehicleController.toggleDefrostFront()
             SceneQuickControls.DEFROST_REAR -> VehicleController.toggleDefrostRear()
             SceneQuickControls.HVAC_SYNC -> VehicleController.toggleSync()
-            SceneQuickControls.CAM_360 -> {
-                trigger360()
-                scenePage.quickCam360On = VehicleController.is360On
-            }
             SceneQuickControls.WINDOWS_CLOSE -> {
                 val handled = runCatching { VehicleController.gateway.setWindowsOpen(false) }.getOrDefault(false)
                 if (handled) {
@@ -664,29 +699,23 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
     }
 
+    private fun openMusicApp() {
+        val fallbackPkg = listOfNotNull(
+            MediaSources.PRIMARY_PACKAGES[prefs.musicSource],
+            MediaSources.PRIMARY_PACKAGES[prefs.defaultMusicSource],
+            "com.tencent.qqmusiccar",
+        ).firstOrNull { p ->
+            runCatching { context.packageManager.getLaunchIntentForPackage(p) != null }.getOrDefault(false)
+        } ?: "com.tencent.qqmusiccar"
+        val pkg = MusicController.get().track?.pkg?.takeIf { it.isNotBlank() } ?: fallbackPkg
+        launchApp(pkg)
+    }
+
     private fun launchApp(pkg: String) {
         runCatching {
             val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-        }
-    }
-
-    private fun trigger360() {
-        val candidates = listOf(
-            ComponentName("com.ecarx.avm", "com.ecarx.avm.MainActivity"),
-            ComponentName("com.geely.avm", "com.geely.avm.MainActivity"),
-        )
-        for (cn in candidates) {
-            val ok = runCatching {
-                context.startActivity(Intent().setComponent(cn).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                true
-            }.getOrDefault(false)
-            if (ok) return
-        }
-        runCatching {
-            context.sendBroadcast(Intent("ecarx.intent.action.OPEN_AVM"))
-            Toast.makeText(context, "已发送 360 环影请求", Toast.LENGTH_SHORT).show()
         }
     }
 

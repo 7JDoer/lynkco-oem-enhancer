@@ -116,7 +116,6 @@ class ScenePage(context: Context) : View(context) {
     var onSeatHeat: (() -> Unit)? = null
     var onSeatVent: (() -> Unit)? = null
     var onMaxFan: (() -> Unit)? = null
-    var onOpen360: (() -> Unit)? = null
     var onOpenHvac: (() -> Unit)? = null
     var onWallpaperDot: ((Int) -> Unit)? = null
     /** 点音乐卡上的「来源行」：打开媒体来源切换菜单（sceneSource 的点击）。 */
@@ -1172,14 +1171,7 @@ class ScenePage(context: Context) : View(context) {
     /** 点击快捷车控卡中任意一键车控项回调（参数为 [com.cardesk.launcher.core.SceneQuickControls] 中的 ID）。 */
     var onQuickControl: ((id: String) -> Unit)? = null
 
-    /** 快捷车控卡的实时附加状态（非 HvacState 覆盖的 360 / 氛围灯 / 热点 / 启停）。 */
-    var quickCam360On: Boolean = false
-        set(value) {
-            if (field == value) return
-            field = value
-            sceneDirty = true
-            invalidate()
-        }
+    /** 快捷车控卡的实时附加状态（非 HvacState 覆盖的氛围灯 / 热点 / 启停）。 */
     var quickAmbientOn: Boolean = false
         set(value) {
             if (field == value) return
@@ -1587,14 +1579,63 @@ class ScenePage(context: Context) : View(context) {
         syncSpectrumSubscription()
     }
 
+    private val blurFilterCache = HashMap<Int, android.graphics.BlurMaskFilter>(32)
+    private var cachedSweepShader: android.graphics.LinearGradient? = null
+    private var cachedSweepActive: Int = 0
+    private var cachedSweepSoftness: Float = -1f
+    private val sweepShaderMatrix = android.graphics.Matrix()
+
+    private fun cachedBlurFilter(rawRadius: Float): android.graphics.BlurMaskFilter {
+        val q = com.cardesk.launcher.core.media.FoliaLyricTiming.quantizeBlur(rawRadius).coerceAtLeast(1f)
+        val key = (q * 2f + 0.5f).toInt()
+        blurFilterCache[key]?.let { return it }
+        if (blurFilterCache.size >= 64) blurFilterCache.clear()
+        return android.graphics.BlurMaskFilter(q, android.graphics.BlurMaskFilter.Blur.NORMAL).also {
+            blurFilterCache[key] = it
+        }
+    }
+
+    private fun obtainSweepShader(front: Float, softness: Float, active: Int): android.graphics.LinearGradient {
+        val existing = cachedSweepShader
+        val shader = if (existing != null && cachedSweepActive == active && cachedSweepSoftness == softness) {
+            existing
+        } else {
+            val activeMid = (active and 0x00FFFFFF) or
+                ((((active ushr 24) and 0xFF) * FOLIA_SWEEP_MID_ALPHA).toInt() shl 24)
+            android.graphics.LinearGradient(
+                0f,
+                0f,
+                softness.coerceAtLeast(1f),
+                0f,
+                intArrayOf(active, activeMid, active and 0x00FFFFFF),
+                floatArrayOf(0f, 0.55f, 1f),
+                android.graphics.Shader.TileMode.CLAMP,
+            ).also {
+                cachedSweepShader = it
+                cachedSweepActive = active
+                cachedSweepSoftness = softness
+            }
+        }
+        sweepShaderMatrix.setTranslate(front - softness, 0f)
+        shader.setLocalMatrix(sweepShaderMatrix)
+        return shader
+    }
+
     override fun onDetachedFromWindow() {
         sceneAttached = false
         syncSpectrumSubscription()
+        main.removeCallbacks(hideHintRunnable)
+        main.removeCallbacks(longPressRunnable)
+        pressAnimator?.cancel()
+        dragLiftAnimator?.cancel()
         super.onDetachedFromWindow()
     }
 
-    /** 纯净歌词壁纸模式（原车桌面 -1 页）：隐藏全部卡片，仅保留中央大字歌词与壁纸切换圆点。 */
+    /** 纯净歌词壁纸模式（原车桌面 -1 页）：隐藏全部旧卡片，仅保留中央大字歌词与壁纸切换圆点。 */
     var hideAllCards: Boolean = false
+
+    /** 在 [hideAllCards] 模式下仍于左上角展示紧凑型高德导航/巡航引导卡（无导航时自动隐藏）。 */
+    var showTopLeftGuideWhenHidden: Boolean = false
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -1606,6 +1647,8 @@ class ScenePage(context: Context) : View(context) {
             // 天气下面那张「行程数据」卡挪到底部卡片行，这里不再画。
             // 右侧车况卡有自己的开关（`showCarStatusCard`），关掉时整张卡不画。
             drawCarStatusCard(canvas)
+        } else if (showTopLeftGuideWhenHidden) {
+            drawGuide(canvas)
         }
         drawCenterLyric(canvas)
         if (!hideAllCards) {
@@ -1746,11 +1789,7 @@ class ScenePage(context: Context) : View(context) {
             foliaGlowPaint.textSize = layout.fontPx
             foliaGlowPaint.textAlign = Paint.Align.LEFT
             foliaGlowPaint.color = ((BOARD_GLOW_ALPHA * 255f).toInt() shl 24) or (active and 0x00FFFFFF)
-            foliaGlowPaint.maskFilter = android.graphics.BlurMaskFilter(
-                com.cardesk.launcher.core.media.FoliaLyricTiming
-                    .quantizeBlur(layout.fontPx * FOLIA_GLOW_FAR).coerceAtLeast(1f),
-                android.graphics.BlurMaskFilter.Blur.NORMAL,
-            )
+            foliaGlowPaint.maskFilter = cachedBlurFilter(layout.fontPx * FOLIA_GLOW_FAR)
             canvas.drawText(rowText, left, baseline, foliaGlowPaint)
             foliaGlowPaint.maskFilter = null
             text.alpha = 255
@@ -1892,20 +1931,12 @@ class ScenePage(context: Context) : View(context) {
                     foliaGlowPaint.color = (
                         (FOLIA_GLOW_ALPHA * p.opacity * 255f).toInt().coerceIn(0, 255) shl 24
                         ) or (active and 0x00FFFFFF)
-                    foliaGlowPaint.maskFilter = android.graphics.BlurMaskFilter(
-                        com.cardesk.launcher.core.media.FoliaLyricTiming
-                            .quantizeBlur(glow * FOLIA_BLUR_SIGMA).coerceAtLeast(1f),
-                        android.graphics.BlurMaskFilter.Blur.NORMAL,
-                    )
+                    foliaGlowPaint.maskFilter = cachedBlurFilter(glow * FOLIA_BLUR_SIGMA)
                     canvas.drawText(item.text, 0f, baseline, foliaGlowPaint)
                     foliaGlowPaint.maskFilter = null
                 }
                 text.maskFilter = if (p.blur > 0.2f) {
-                    android.graphics.BlurMaskFilter(
-                        com.cardesk.launcher.core.media.FoliaLyricTiming
-                            .quantizeBlur(p.blur * FOLIA_BLUR_SIGMA).coerceAtLeast(1f),
-                        android.graphics.BlurMaskFilter.Blur.NORMAL,
-                    )
+                    cachedBlurFilter(p.blur * FOLIA_BLUR_SIGMA)
                 } else {
                     null
                 }
@@ -1917,7 +1948,7 @@ class ScenePage(context: Context) : View(context) {
             }
         }
         resetLyricPaint()
-        postInvalidateOnAnimation()
+        if (mediaPlaying || beat > 0f) postInvalidateOnAnimation()
     }
 
     // —— 云阶（folia: partita）——
@@ -2003,11 +2034,7 @@ class ScenePage(context: Context) : View(context) {
                         (glow * FOLIA_GLOW_ALPHA * (1f + FOLIA_BEAT_GLOW_GAIN * beat) * 255f)
                             .toInt().coerceIn(0, 255) shl 24
                         ) or (active and 0x00FFFFFF)
-                    foliaGlowPaint.maskFilter = android.graphics.BlurMaskFilter(
-                        com.cardesk.launcher.core.media.FoliaLyricTiming
-                            .quantizeBlur(size * FOLIA_GLOW_FAR).coerceAtLeast(1f),
-                        android.graphics.BlurMaskFilter.Blur.NORMAL,
-                    )
+                    foliaGlowPaint.maskFilter = cachedBlurFilter(size * FOLIA_GLOW_FAR)
                     canvas.drawText(glyph.text, gx, gy, foliaGlowPaint)
                     foliaGlowPaint.maskFilter = null
                 }
@@ -2649,12 +2676,7 @@ class ScenePage(context: Context) : View(context) {
         val lineAlpha = track.alpha.coerceIn(0f, 1f)
         text.alpha = (lineAlpha * 255f).toInt()
         text.maskFilter = if (track.blur > 0.05f) {
-            android.graphics.BlurMaskFilter(
-                // 量化到整像素：一帧里半径不变就能复用同一份离屏缓冲。
-                com.cardesk.launcher.core.media.FoliaLyricTiming
-                    .quantizeBlur(track.blur * FOLIA_BLUR_SIGMA).coerceAtLeast(1f),
-                android.graphics.BlurMaskFilter.Blur.NORMAL,
-            )
+            cachedBlurFilter(track.blur * FOLIA_BLUR_SIGMA)
         } else {
             null
         }
@@ -2732,11 +2754,7 @@ class ScenePage(context: Context) : View(context) {
                 .coerceIn(0, 255)
             if (ga <= 2) continue
             foliaGlowPaint.color = (ga shl 24) or (active and 0x00FFFFFF)
-            foliaGlowPaint.maskFilter = android.graphics.BlurMaskFilter(
-                com.cardesk.launcher.core.media.FoliaLyricTiming
-                    .quantizeBlur(fontPx * FOLIA_GLOW_FAR).coerceAtLeast(1f),
-                android.graphics.BlurMaskFilter.Blur.NORMAL,
-            )
+            foliaGlowPaint.maskFilter = cachedBlurFilter(fontPx * FOLIA_GLOW_FAR)
             val from = g * groupSize
             val to = min(timeline.size, from + groupSize)
             for (gi in from until to) {
@@ -2768,11 +2786,7 @@ class ScenePage(context: Context) : View(context) {
                 fontPx * FOLIA_GLOW_NEAR * sigmaScale.first,
                 fontPx * FOLIA_GLOW_FAR * sigmaScale.second,
             )) {
-                foliaGlowPaint.maskFilter = android.graphics.BlurMaskFilter(
-                    com.cardesk.launcher.core.media.FoliaLyricTiming.quantizeBlur(sigma)
-                        .coerceAtLeast(1f),
-                    android.graphics.BlurMaskFilter.Blur.NORMAL,
-                )
+                foliaGlowPaint.maskFilter = cachedBlurFilter(sigma)
                 canvas.drawText(timeline[gi].text, x0 + offsets[gi], baseline - hop[gi], foliaGlowPaint)
             }
         }
@@ -2798,17 +2812,7 @@ class ScenePage(context: Context) : View(context) {
             timeSec, 0f, endSec, offsets, timings,
         )
         val front = x0 + com.cardesk.launcher.core.media.FoliaLyricMotion.sweepEnd(filled, fullW, softness)
-        val activeMid = (active and 0x00FFFFFF) or
-            ((((active ushr 24) and 0xFF) * FOLIA_SWEEP_MID_ALPHA).toInt() shl 24)
-        text.shader = android.graphics.LinearGradient(
-            front - softness,
-            0f,
-            front,
-            0f,
-            intArrayOf(active, activeMid, active and 0x00FFFFFF),
-            floatArrayOf(0f, 0.55f, 1f),
-            android.graphics.Shader.TileMode.CLAMP,
-        )
+        text.shader = obtainSweepShader(front, softness, active)
         text.color = 0xFFFFFFFF.toInt()
         for (gi in timeline.indices) {
             if (spans[gi + 1] <= spans[gi]) continue
@@ -2903,6 +2907,12 @@ class ScenePage(context: Context) : View(context) {
         val h = bottomTop - y + 42f + pad
 
         val r = RectF(x, y, x + w, y + h)
+        val compactGuide = hideAllCards && showTopLeftGuideWhenHidden
+        val compactScale = if (compactGuide) 0.78f else 1f
+        if (compactGuide) {
+            canvas.save()
+            canvas.scale(compactScale, compactScale, x, y)
+        }
         // 整张引导卡按下时轻微缩小（场景页是自绘的，没有子 View 能挂按压反馈）。
         val navPressed = beginPress(canvas, "nav", r)
         canvas.drawRoundRect(r, GLASS_RADIUS, GLASS_RADIUS, Paint(fill).apply { color = Skin.GLASS_STRONG_FILL })
@@ -3019,8 +3029,9 @@ class ScenePage(context: Context) : View(context) {
             text.textAlign = Paint.Align.LEFT
         }
 
-        hits["nav"] = r
         if (navPressed) canvas.restore()
+        if (compactGuide) canvas.restore()
+        hits["nav"] = if (compactGuide) RectF(x, y, x + w * compactScale, y + h * compactScale) else r
     }
 
     /**
@@ -3054,6 +3065,12 @@ class ScenePage(context: Context) : View(context) {
         val h = bottom - y + pad
 
         val r = RectF(x, y, x + w, y + h)
+        val compactGuide = hideAllCards && showTopLeftGuideWhenHidden
+        val compactScale = if (compactGuide) 0.78f else 1f
+        if (compactGuide) {
+            canvas.save()
+            canvas.scale(compactScale, compactScale, x, y)
+        }
         // 巡航卡同样是整卡可点 —— 按下时轻微缩小。
         val navPressed = beginPress(canvas, "nav", r)
         canvas.drawRoundRect(r, GLASS_RADIUS, GLASS_RADIUS, Paint(fill).apply { color = Skin.GLASS_STRONG_FILL })
@@ -3129,8 +3146,9 @@ class ScenePage(context: Context) : View(context) {
             }
         }
         text.textAlign = Paint.Align.LEFT
-        hits["nav"] = r
         if (navPressed) canvas.restore()
+        if (compactGuide) canvas.restore()
+        hits["nav"] = if (compactGuide) RectF(x, y, x + w * compactScale, y + h * compactScale) else r
     }
 
     /** 巡航方向码 → 车道箭头图形（识别不出返回 null，不画方向箭头）。 */
@@ -4676,11 +4694,6 @@ class ScenePage(context: Context) : View(context) {
                 activeColor = Skin.ACCENT
                 label = "双区同步"
             }
-            com.cardesk.launcher.core.SceneQuickControls.CAM_360 -> {
-                active = quickCam360On
-                activeColor = Skin.ACCENT
-                label = "360 全景"
-            }
             com.cardesk.launcher.core.SceneQuickControls.WINDOWS_CLOSE -> {
                 active = false
                 activeColor = Skin.ACCENT
@@ -4827,14 +4840,6 @@ class ScenePage(context: Context) : View(context) {
                 canvas.drawArc(RectF(cx - r, cy - r, cx + r, cy + r), 145f, 150f, false, stroke)
                 canvas.drawLine(cx + r - 1f * s, cy - 5f * s, cx + r + 3f * s, cy - 1f * s, stroke)
                 canvas.drawLine(cx - r + 1f * s, cy + 5f * s, cx - r - 3f * s, cy + 1f * s, stroke)
-            }
-            com.cardesk.launcher.core.SceneQuickControls.CAM_360 -> {
-                canvas.drawRoundRect(RectF(cx - 17f * s, cy - 11f * s, cx + 17f * s, cy + 11f * s), 6f * s, 6f * s, stroke)
-                text.textAlign = Paint.Align.CENTER
-                text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                text.textSize = (13f * s).coerceAtLeast(10f)
-                text.color = color
-                canvas.drawText("360", cx, cy + 4.8f * s, text)
             }
             com.cardesk.launcher.core.SceneQuickControls.WINDOWS_CLOSE,
             com.cardesk.launcher.core.SceneQuickControls.WINDOWS_OPEN -> {

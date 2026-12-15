@@ -14,7 +14,6 @@ import android.content.SharedPreferences
  *
  * 键名对照（出处）
  * - 日夜：
- * - 360 环影：
  * - 桌面布局字号：
  * - 按键增强：
  */
@@ -932,57 +931,6 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("auto_launch_media_app", false)
         set(v) = sp.edit().putBoolean("auto_launch_media_app", v).apply()
 
-    var mock360Overlay: Boolean
-        get() = sp.getBoolean("mock_360_overlay", true)
-        set(v) = sp.edit().putBoolean("mock_360_overlay", v).apply()
-
-    // ------------------------------------------------------------------ 360 环影
-
-    /**
-     * 360 环影总开关（`camera360_enabled_v2`，**默认关闭**）。
-     */
-    var camera360Enabled: Boolean
-        get() = flag("camera360_enabled_v2", false)
-        set(v) = setFlag("camera360_enabled_v2", v)
-
-    /**
-     * 视角切换延迟（`camera360_view_delay_ms`）。
-     * 只接受 100 / 300 / 800 三个档位，其它值一律回落到 300。
-     */
-    var camera360DelayMs: Int
-        get() = normalizeCamera360Delay(intValue("camera360_view_delay_ms", 300))
-        set(value) = setIntValue("camera360_view_delay_ms", normalizeCamera360Delay(value))
-
-    /** 倒车影像视角（`camera360_reverse_view_v2`，默认 -1 = 无）。 */
-    var camera360ReverseView: Int
-        get() = normalizeCamera360View(intValue("camera360_reverse_view_v2", -1))
-        set(value) = setIntValue("camera360_reverse_view_v2", normalizeCamera360View(value))
-
-    /** 方向盘按键视角（`camera360_key_view_v2`）。 */
-    var camera360KeyView: Int
-        get() = normalizeCamera360View(intValue("camera360_key_view_v2", -1))
-        set(value) = setIntValue("camera360_key_view_v2", normalizeCamera360View(value))
-
-    /** 灯控视角（`camera360_lamp_view_v2`）。 */
-    var camera360LampView: Int
-        get() = normalizeCamera360View(intValue("camera360_lamp_view_v2", -1))
-        set(value) = setIntValue("camera360_lamp_view_v2", normalizeCamera360View(value))
-
-    /** D 档视角（`camera360_d_view_v2`）。 */
-    var camera360DView: Int
-        get() = normalizeCamera360View(intValue("camera360_d_view_v2", -1))
-        set(value) = setIntValue("camera360_d_view_v2", normalizeCamera360View(value))
-
-    /** RD 档视角（`camera360_rd_view_v2`）。 */
-    var camera360RdView: Int
-        get() = normalizeCamera360View(intValue("camera360_rd_view_v2", -1))
-        set(value) = setIntValue("camera360_rd_view_v2", normalizeCamera360View(value))
-
-    /** 「关闭导航提示」开关（`camera360_np_close_v2`）。 */
-    var camera360NpClose: Boolean
-        get() = flag("camera360_np_close_v2", false)
-        set(v) = setFlag("camera360_np_close_v2", v)
-
     // ------------------------------------------------------------------ 桌面布局字号
 
     /**
@@ -1815,9 +1763,6 @@ class Prefs(context: Context) {
         /** 切换驾驶模式（`ACTION_DRIVE_MODE` = 0）。 */
         const val ACTION_DRIVE_MODE = 0
 
-        /** 360 环影开关（`ACTION_360_TOGGLE` = 1）。 */
-        const val ACTION_360_TOGGLE = 1
-
         /** 唤起语音助手（`ACTION_VOICE_ASSIST` = 2）。 */
         const val ACTION_VOICE_ASSIST = 2
 
@@ -1826,28 +1771,6 @@ class Prefs(context: Context) {
 
         /** 导航投屏开关（`ACTION_DIM_NAVI_CAST_TOGGLE` = 4）。 */
         const val ACTION_DIM_NAVI_CAST_TOGGLE = 4
-
-        /** 360 环影的延迟档位。 */
-        val CAMERA360_DELAYS = intArrayOf(100, 300, 800)
-
-        /** 360 环影的延迟档位文案。 */
-        val CAMERA360_DELAY_LABELS = arrayOf("100 ms", "300 ms", "800 ms")
-
-        /** 360 环影视角文案。 */
-        val CAMERA360_VIEW_LABELS = arrayOf(
-            "无", "关闭", "前视", "广角前视", "前视+顶部", "顶视",
-            "后视", "广角后视", "后视放大", "后视+顶部", "两侧",
-        )
-
-        /** 360 环影视角编号。 */
-        val CAMERA360_VIEW_IDS = intArrayOf(-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
-
-        private fun normalizeCamera360Delay(ms: Int): Int = when (ms) {
-            100, 800 -> ms
-            else -> 300
-        }
-
-        private fun normalizeCamera360View(view: Int): Int = if (view in -1..9) view else -1
 
         @Volatile
         private var cachedAppContext: Context? = null

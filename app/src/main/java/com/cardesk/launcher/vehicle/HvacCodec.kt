@@ -169,7 +169,6 @@ object HvacCodec {
         HvacIds.TEMP -> tempFromRaw(value)
         HvacIds.SEAT_HEAT, HvacIds.SEAT_VENT -> seatLevel(func, value)
         HvacIds.BLOWING -> normalizeBlowing(value)
-        HvacIds.FUNC_360 -> value != 0
         else -> value
     }
 
@@ -206,7 +205,6 @@ object HvacCodec {
         }
         HvacIds.SEAT_HEAT, HvacIds.SEAT_VENT -> seatRaw(func, seatLevel(func, asInt(value)))
         HvacIds.BLOWING -> blowingRaw(normalizeBlowing(asInt(value)))
-        HvacIds.FUNC_360 -> asOnOff(value)
         else -> asInt(value)
     }
 

@@ -1167,16 +1167,15 @@ class MainActivity : Activity() {
     /**
      * 装好按键增强的执行端。
      *
-     * 要等 `launcher` 建好 —— 360 环影、导航投屏都要靠它。
+     * 要等 `launcher` 建好。
      */
     private fun setupKeyActionExecutor() {
         if (keyActionExecutor != null) return
-        val view = launcher ?: return
+        if (launcher == null) return
         val appPrefs = com.cardesk.launcher.core.Prefs(applicationContext)
         val executor = com.cardesk.launcher.ui.KeyActionExecutor(
             context = this,
             prefs = appPrefs,
-            onToggle360 = { view.toggleCam360() },
         )
         keyActionExecutor = executor
         // 把执行端挂到全局总机上 —— 方控广播（OemKeyReceiver）
@@ -1475,8 +1474,8 @@ class MainActivity : Activity() {
         /**
          * 全局 Dock 的「回桌面后要做什么」。
          *
-         * 全局窗口没有 `LauncherView` 的页面上下文：抽屉、分屏、空调浮层、
-         * 360 环影这些都得回到桌面再执行。于是用 Intent extra 把动作带过来，
+         * 全局窗口没有 `LauncherView` 的页面上下文：抽屉、分屏、空调浮层
+         * 这些都得回到桌面再执行。于是用 Intent extra 把动作带过来，
          * 由 [handleGlobalDockIntent] 转发给 [LauncherView.handleGlobalDockAction]。
          */
         const val EXTRA_ACTION = "com.cardesk.launcher.extra.GLOBAL_DOCK_ACTION"
@@ -1500,9 +1499,6 @@ class MainActivity : Activity() {
 
         /** 回桌面并切单/双画中画（`onSplitLongPress`）。 */
         const val ACTION_SPLIT_LONG = "split_long"
-
-        /** 回桌面并打开 360 环影（`on360`）。 */
-        const val ACTION_CAMERA360 = "camera360"
 
         /** 回桌面并打开媒体页（Dock 媒体卡**长按** `onMediaLongPress`）。 */
         const val ACTION_MEDIA = "media"

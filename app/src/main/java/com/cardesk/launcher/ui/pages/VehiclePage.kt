@@ -85,9 +85,9 @@ private val PAGE_FILL_NIGHT = 0xFF171E26.toInt()
  * 功能与回调保持兼容：`bind(info)`、四门明细、胎压、续航、数据来源、
  * 颜色渐变与 `Motion.nudge` 全部保留。
  *
- * 右列按画板改成「快捷入口」**3 个真实入口**（空调 / 360 / 原厂设置），
- * 不再是 6 个只弹 Toast 的占位动作；入口通过 [onOpenClimate] / [onOpen360] /
- * [onOpenOem] 三个公开回调交给宿主接线。
+ * 右列按画板改成「快捷入口」**2 个真实入口**（空调 / 原厂设置），
+ * 不再是 6 个只弹 Toast 的占位动作；入口通过 [onOpenClimate] /
+ * [onOpenOem] 两个公开回调交给宿主接线。
  */
 @SuppressLint("ViewConstructor")
 class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(context) {
@@ -203,7 +203,6 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
         }
 
     var onOpenClimate: (() -> Unit)? = null
-    var onOpen360: (() -> Unit)? = null
     var onOpenOem: (() -> Unit)? = null
 
     init {
@@ -388,7 +387,6 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
         )
         val entries = listOf(
             Triple(0, "空调控制", "打开空调调整页"),
-            Triple(1, "360 环影", "厂商 AVM 画面"),
             Triple(2, "原厂设置", "原厂设置包存在时"),
         )
         for ((i, entry) in entries.withIndex()) {
@@ -400,9 +398,8 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
                     isClickable = true
                     Motion.press(this, MotionSpec.PRESS_SCALE_ROW)
                     setOnClickListener {
-                        when (i) {
+                        when (type) {
                             0 -> onOpenClimate?.invoke()
-                            1 -> onOpen360?.invoke()
                             else -> onOpenOem?.invoke()
                         }
                     }
@@ -425,7 +422,7 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
                 Ui.text(context, "›", 20f, Skin.TEXT_DIM).apply { gravity = Gravity.END },
                 Ui.frame(24, 24, Gravity.CENTER_VERTICAL or Gravity.END).apply { rightMargin = 16 },
             )
-            actions.addView(row, Ui.frame(392, 88, Gravity.TOP or Gravity.START, 22, 54 + i * 100))
+            actions.addView(row, Ui.frame(392, 118, Gravity.TOP or Gravity.START, 22, 66 + i * 140))
         }
 
         /* ---------- 右列下：传感器监测（1364,457 / 436×400） ---------- */
@@ -880,7 +877,7 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
      *
      * 画板里是青色线性图标；工程里没有这三个入口的图标资源，
      * 又不值得为一个 24px 的图标引入依赖/资源，所以用 Canvas 画几何图形：
-     * 0 = 雪花（空调控制）、1 = 同心圆（360 环影）、2 = 三条滑杆（原厂设置）。
+     * 0 = 雪花（空调控制）、2 = 三条滑杆（原厂设置）。
      * 线色用 [Skin.ACCENT]，日夜自动跟随主题。
      */
     private class QuickIcon(context: Context, private val type: Int) : View(context) {
@@ -915,10 +912,6 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
                             canvas.drawLine(bx, by, bx + vx * end, by + vy * end, stroke)
                         }
                     }
-                }
-                1 -> {
-                    canvas.drawCircle(cx, cy, r, stroke)
-                    canvas.drawCircle(cx, cy, r * 0.34f, stroke)
                 }
                 else -> {
                     for (k in 0 until 3) {

@@ -478,7 +478,6 @@ class NavSlotBarView(context: Context) : View(context) {
                         canvas.drawRoundRect(RectF(cx - 9 * u, cy - 8 * u, cx - 1 * u, cy + 8 * u), 2f, 2f, icon)
                         canvas.drawRoundRect(RectF(cx + 1 * u, cy - 8 * u, cx + 9 * u, cy + 8 * u), 2f, 2f, icon)
                     }
-                    "camera_360" -> label(canvas, "360", cx, cy, 15f * u, if (active) palette.accent else palette.text, true)
                     "settings" -> {
                         icon.color = palette.text
                         canvas.drawCircle(cx, cy, 5.5f * u, icon)

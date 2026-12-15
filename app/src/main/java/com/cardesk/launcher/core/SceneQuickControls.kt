@@ -31,8 +31,7 @@ object SceneQuickControls {
     const val DEFROST_REAR = "defrost_rear"
     const val HVAC_SYNC = "hvac_sync"
 
-    // —— 车身与视野（4 项）——
-    const val CAM_360 = "cam_360"
+    // —— 车身与视野（3 项）——
     const val WINDOWS_CLOSE = "windows_close"
     const val WINDOWS_OPEN = "windows_open"
     const val ISS_TOGGLE = "iss_toggle"
@@ -74,7 +73,6 @@ object SceneQuickControls {
         ControlDef(DEFROST_REAR, "后除霜", "后窗/后视镜除霜", Category.HVAC),
         ControlDef(HVAC_SYNC, "双区同步", "主副驾温度同步", Category.HVAC),
         // 车身与视野
-        ControlDef(CAM_360, "360 全景", "一键开/关环影", Category.BODY),
         ControlDef(WINDOWS_CLOSE, "一键关窗", "四扇车窗全关", Category.BODY),
         ControlDef(WINDOWS_OPEN, "一键透气", "四扇车窗半开", Category.BODY),
         ControlDef(ISS_TOGGLE, "自动启停", "切换发动机启停", Category.BODY),

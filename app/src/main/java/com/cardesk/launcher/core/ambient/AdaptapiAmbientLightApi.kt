@@ -3,6 +3,7 @@ package com.cardesk.launcher.core.ambient
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.vehicle.AdaptapiConstants
+import com.cardesk.launcher.vehicle.CarSignalMath
 import com.cardesk.launcher.vehicle.VehicleController
 import com.cardesk.launcher.vehicle.VehicleGateway
 
@@ -119,6 +120,14 @@ class AdaptapiAmbientLightApi(
      * 每帧再写一遍体验模式是白费车机 IO。
      */
     private var experienceCustomWritten = false
+
+    /**
+     * 车机是否仅支持离散预设氛围灯色表（如 E03 `CB_ML_ColorSetting` 的 7 个 ARGB 常量）。
+     * 820A 返回空数组（支持任意 24-bit RGB）；E03 返回 7 色 ARGB 数组。
+     */
+    private var presetColorsGateway: VehicleGateway? = null
+    private var presetColors: IntArray? = null
+    private var lastPresetWritten: Int? = null
 
     /**
      * 限速器介入次数（诊断用：看 ΔE00 限速到底拦了多少次）。
@@ -249,19 +258,47 @@ class AdaptapiAmbientLightApi(
         }
         // 体验模式 = CUSTOM —— **必须在写自定义色之前**
         ensureExperienceCustom(gw)
-        val rgb = (target.r.coerceIn(0, 255) shl 16) or
-            (target.g.coerceIn(0, 255) shl 8) or
-            target.b.coerceIn(0, 255)
-        val ok = gw.setHvac(func, ZONE, rgb)
+        val presets = resolvePresetColors(gw, func)
+        val payload = if (presets != null) {
+            val mapped = CarSignalMath.nearestPresetColor(target.r, target.g, target.b, presets)
+                ?: packRgb(target)
+            if (mapped == lastPresetWritten) {
+                lastColor = target
+                return true
+            }
+            mapped
+        } else {
+            packRgb(target)
+        }
+        val ok = gw.setHvac(func, ZONE, payload)
         if (ok) {
             lastWriteFailed = false
             lastColor = target
-            Logx.d(LogTags.AMBIENT, "氛围灯颜色已下发", "hex" to target.toHex(), "rgb" to rgb)
+            if (presets != null) lastPresetWritten = payload
+            Logx.d(LogTags.AMBIENT, "氛围灯颜色已下发", "hex" to target.toHex(), "rgb" to payload, "discrete" to (presets != null))
         } else {
             lastWriteFailed = true
-            Logx.d(LogTags.AMBIENT, "氛围灯颜色下发失败", "hex" to target.toHex(), "rgb" to rgb)
+            Logx.d(LogTags.AMBIENT, "氛围灯颜色下发失败", "hex" to target.toHex(), "rgb" to payload, "discrete" to (presets != null))
         }
         return ok
+    }
+
+    private fun packRgb(c: AmbientColor): Int =
+        (c.r.coerceIn(0, 255) shl 16) or
+            (c.g.coerceIn(0, 255) shl 8) or
+            c.b.coerceIn(0, 255)
+
+    private fun resolvePresetColors(gw: VehicleGateway, func: Int): IntArray? {
+        if (presetColorsGateway === gw) return presetColors
+        val raw = runCatching { gw.supportedFunctionValues(func) }.getOrNull()
+        val valid = raw?.takeIf { it.isNotEmpty() }
+        presetColorsGateway = gw
+        presetColors = valid
+        lastPresetWritten = null
+        if (valid != null) {
+            Logx.i(LogTags.AMBIENT, "检测到离散预设氛围灯色表（自动就近映射）", "count" to valid.size)
+        }
+        return valid
     }
 
     /**
@@ -396,6 +433,7 @@ class AdaptapiAmbientLightApi(
             lastEnabled = enabled
             // 开关变了，之前写进去的颜色不再作数
             lastColor = null
+            lastPresetWritten = null
             Logx.i(LogTags.AMBIENT, "氛围灯开关已下发", "enabled" to enabled)
         } else {
             Logx.w(LogTags.AMBIENT, "氛围灯开关下发失败", "enabled" to enabled)

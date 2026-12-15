@@ -4,8 +4,10 @@ import android.app.Activity
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.Toast
 import com.cardesk.launcher.cluster.ClusterLyricsService
@@ -33,7 +35,6 @@ import com.cardesk.launcher.ui.dialogs.SceneQuickControlsDialog
 import com.cardesk.launcher.ui.dialogs.TaskEditorDialog
 import com.cardesk.launcher.ui.dialogs.TaskListDialog
 import com.cardesk.launcher.ui.dialogs.UpdateDialog
-import com.cardesk.launcher.vehicle.Camera360Link
 import com.cardesk.launcher.vehicle.VehicleController
 
 /**
@@ -59,8 +60,9 @@ class OemSettingsActivity : Activity() {
         ensureBackendReady()
 
         currentNight = resolveInitialNight()
+        applyStatusBarTheme(currentNight)
         rootCanvas = FrameLayout(this).apply {
-            setBackgroundColor(if (currentNight) 0xFF0E131B.toInt() else 0xFFEAF0F6.toInt())
+            background = createBackdropDrawable(currentNight)
         }
         setContentView(rootCanvas)
         rootCanvas.post {
@@ -87,6 +89,36 @@ class OemSettingsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         OemCardEnhancer.restoreOemSystemBars(this)
+        applyStatusBarTheme(currentNight)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val newNight = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        if (newNight != currentNight) {
+            val prevKey = settingsOverlay?.currentPageKey()
+            currentNight = newNight
+            applyStatusBarTheme(currentNight)
+            mountSettingsOverlay(prevKey)
+        }
+    }
+
+    private fun applyStatusBarTheme(night: Boolean) {
+        runCatching {
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            @Suppress("DEPRECATION")
+            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+            window.statusBarColor = if (night) 0xFF0A1018.toInt() else 0xFFECF3FA.toInt()
+            @Suppress("DEPRECATION")
+            val vis = window.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (night) {
+                vis and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            } else {
+                vis or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+        }
     }
 
     override fun onBackPressed() {
@@ -140,12 +172,22 @@ class OemSettingsActivity : Activity() {
         runCatching {
             OemKeepAliveService.ensureStarted(applicationContext)
             VehicleController.init(applicationContext, prefs)
-            Camera360Link.start(applicationContext, prefs)
             MusicController.get().retain(applicationContext, "OemSettingsActivity")
             // 氛围灯开关就在这个设置页里：通道没接上的话，开关打开也写不到车机。
             OemCardEnhancer.ensureAmbientStarted(applicationContext)
+            OemDayNightController.start(applicationContext)
         }
     }
+
+    private fun createBackdropDrawable(night: Boolean): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.BL_TR,
+            if (night) {
+                intArrayOf(0xFF0A1018.toInt(), 0xFF0F1B24.toInt(), 0xFF0B272B.toInt())
+            } else {
+                intArrayOf(0xFFECF3FA.toInt(), 0xFFE4F2F6.toInt(), 0xFFCFECE7.toInt())
+            },
+        )
 
     private fun resolveInitialNight(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -157,7 +199,7 @@ class OemSettingsActivity : Activity() {
         return if (accent != 0) base.copy(accent = accent) else base
     }
 
-    private fun mountSettingsOverlay() {
+    private fun mountSettingsOverlay(initialPageKey: String? = null) {
         val pal = resolvePalette()
         val cardPal = CardStyle.apply(
             base = pal,
@@ -169,7 +211,8 @@ class OemSettingsActivity : Activity() {
         CardStyle.applyRadius(prefs.cardRadius)
         Skin.apply(cardPal, dialogPal = pal, dockOpacity = prefs.dockOpacity)
         rootCanvas.removeAllViews()
-        rootCanvas.setBackgroundColor(if (currentNight) 0xFF0E131B.toInt() else 0xFFEAF0F6.toInt())
+        rootCanvas.background = createBackdropDrawable(currentNight)
+        applyStatusBarTheme(currentNight)
 
         val canvasW = rootCanvas.width.toFloat().takeIf { it > 0f } ?: Design.W
         val canvasH = rootCanvas.height.toFloat().takeIf { it > 0f } ?: Design.H
@@ -190,11 +233,25 @@ class OemSettingsActivity : Activity() {
         overlay.onClose = { finish() }
         overlay.onApply = {
             applyLiveSettings()
+            OemDayNightController.onConfigChanged(applicationContext)
             OemCardEnhancer.refreshWallpaperAndCards()
         }
         overlay.onToggleDayNight = {
-            currentNight = !currentNight
-            mountSettingsOverlay()
+            val targetNight = OemDayNightController.toggleGlobalNow(applicationContext)
+            Toast.makeText(
+                this,
+                if (targetNight) "已切换全车夜间模式" else "已切换全车日间模式",
+                Toast.LENGTH_SHORT,
+            ).show()
+            // 若部分环境未立即回调 onConfigurationChanged，保底同步设置页自身配色
+            rootCanvas.postDelayed({
+                if (!isFinishing && currentNight != targetNight) {
+                    val prevKey = settingsOverlay?.currentPageKey()
+                    currentNight = targetNight
+                    applyStatusBarTheme(currentNight)
+                    mountSettingsOverlay(prevKey)
+                }
+            }, 350L)
         }
         overlay.onDefaultMediaSource = { id ->
             prefs.defaultMusicSource = id
@@ -292,6 +349,9 @@ class OemSettingsActivity : Activity() {
         // ---- 中央歌词回调 ----
         overlay.onSceneLyricChanged = { OemCardEnhancer.refreshWallpaperAndCards() }
 
+        if (!initialPageKey.isNullOrBlank()) {
+            overlay.showPageKey(initialPageKey)
+        }
         settingsOverlay = overlay
         rootCanvas.addView(
             overlay,
@@ -328,7 +388,6 @@ class OemSettingsActivity : Activity() {
 
     private fun applyLiveSettings() {
         runCatching {
-            Camera360Link.start(applicationContext, prefs)
             ClusterLyricsService.refresh(applicationContext)
         }
     }

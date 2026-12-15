@@ -101,7 +101,6 @@ import com.cardesk.launcher.ui.pages.VehiclePage
 import com.cardesk.launcher.ui.pip.PipDividerView
 import com.cardesk.launcher.ui.pip.PipRatioStore
 import com.cardesk.launcher.ui.pip.PipSurface
-import com.cardesk.launcher.vehicle.Camera360Link
 import com.cardesk.launcher.vehicle.HvacIds
 import com.cardesk.launcher.vehicle.HvacState
 import com.cardesk.launcher.vehicle.IssAutoStart
@@ -117,8 +116,8 @@ import java.util.concurrent.CopyOnWriteArraySet
  * 保留 100% 原厂领克桌面 UI、原厂底部空调栏与 `:appsvr` 系统服务：
  * 1. 第 1 屏左侧 2 列（`ecarx.naviservice` 槽位）：`1220×830` 真·高德画中画（复用 [PipSurface]）；
  * 2. 第 1 屏右下槽位（`ecarx.calendar` 槽位）：媒体播放卡（封面、歌名/歌手/来源、实时双行歌词、进度条、收藏/上曲/播停/下曲/模式，复用 [MusicController]）；
- * 3. 第 2 屏左侧整列（`ecarx.membercenter` 槽位）：快捷车控增强卡（主/副驾座椅加热通风、最大风挡、360、前后除霜、A/C、内外循环，复用 [VehicleController]）；
- * 4. 后台随原厂桌面同启 360 自动环影（[Camera360Link]）与启停自动控制（[IssAutoStart]）。
+ * 3. 第 2 屏左侧整列（`ecarx.membercenter` 槽位）：快捷车控增强卡（主/副驾座椅加热通风、最大风挡、空调电源、前后除霜、A/C、内外循环，复用 [VehicleController]）；
+ * 4. 后台随原厂桌面同启启停自动控制（[IssAutoStart]）。
  */
 object OemCardEnhancer {
 
@@ -168,12 +167,66 @@ object OemCardEnhancer {
     private var dockRroInstalled: Boolean = false
     @Volatile
     private var dockRroDesiredActive: Boolean = true
+    @Volatile
+    private var systemUiPluginActive: Boolean = false
     private var workspaceInEditMode: Boolean = false
 
-    fun isDockGlassOverlayEnabled(): Boolean = dockRroEnabled
+    fun isDockGlassOverlayEnabled(): Boolean =
+        if (OemTargetProfile.usesNativeSystemUiPlugin) systemUiPluginActive else dockRroEnabled
+
+    /** 一键插件安装完成后立即同步 Dock 插件/RRO 状态并刷新桌面毛玻璃与底栏透明态。 */
+    @JvmStatic
+    fun refreshDockOverlayState(appCtx: Context) {
+        if (OemTargetProfile.usesNativeSystemUiPlugin) {
+            val pkg = OemTargetProfile.systemUiPluginPkg
+            val targetVer = OemTargetProfile.systemUiPluginVersion
+            val ver = runCatching {
+                @Suppress("DEPRECATION")
+                appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
+            }.getOrDefault(0)
+            systemUiPluginActive = targetVer > 0 && ver >= targetVer
+            dockRroInstalled = false
+            dockRroEnabled = false
+            mainHandler.post {
+                activeWallpaperRef?.get()?.refresh()
+                notifyPluginDockBgState(appCtx, HomeForeground.isOnScreen)
+                mainHandler.postDelayed({ notifyPluginDockBgState(appCtx, HomeForeground.isOnScreen) }, 1800L)
+                mainHandler.postDelayed({ notifyPluginDockBgState(appCtx, HomeForeground.isOnScreen) }, 4000L)
+            }
+            return
+        }
+        val pkg = OemTargetProfile.dockRroPkg
+        val targetVer = OemTargetProfile.dockRroVersion
+        if (pkg.isBlank()) return
+        val ver = runCatching {
+            @Suppress("DEPRECATION")
+            appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
+        }.getOrDefault(0)
+        val enabled = runCatching {
+            val sm = Class.forName("android.os.ServiceManager")
+            val binder = sm.getMethod("getService", String::class.java).invoke(null, "overlay") ?: return@runCatching false
+            val stub = Class.forName("android.content.om.IOverlayManager\$Stub")
+            val om = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching false
+            val infoObj = om.javaClass.getMethod("getOverlayInfo", String::class.java, Int::class.javaPrimitiveType)
+                .invoke(om, pkg, 0) ?: return@runCatching false
+            (runCatching { infoObj.javaClass.getMethod("isEnabled").invoke(infoObj) as? Boolean }.getOrNull())
+                ?: infoObj.toString().contains("STATE_ENABLED")
+        }.getOrDefault(false)
+        dockRroInstalled = ver >= targetVer
+        dockRroEnabled = ver >= targetVer && enabled
+        mainHandler.post {
+            activeWallpaperRef?.get()?.refresh()
+            if (dockRroEnabled) appDockBackdrop.ensureBelowNavBar()
+        }
+    }
 
     private const val PREFS_OEM_DOCK = "cardesk_oem_dock"
     private const val KEY_DOCK_RRO_PENDING_SYSUI_PID = "rro_pending_sysui_pid"
+    private const val KEY_DOCK_HIDE_DRAWER_PENDING_TOKEN = "rro_hide_drawer_pending_token"
+    private const val ACTION_DOCK_BG_STATE = "com.cardesk.oemdock.DOCK_BG_STATE"
+    private const val EXTRA_HOME_FOREGROUND = "home_foreground"
+    private const val EXTRA_CARDESK_DOCK_HOME = "cardesk_dock_home"
+    private val LEGACY_820A_RRO_PKGS = listOf("com.cardesk.oemdock.glass.overlay")
     private const val VEHICLE_PAGE_SCREEN_ID = 9000L
     private const val SCENE_PAGE_SCREEN_ID = 9001L
     private const val SPLIT_HOME_SCREEN_ID = 9002L
@@ -293,6 +346,8 @@ object OemCardEnhancer {
      */
     private const val RECONFIG_RECREATE_WINDOW_MS = 3000L
 
+    private var hasPushedVehicleInfo: Boolean = false
+
     private val vehicleSignalTicker = object : Runnable {
         override fun run() {
             if (!HomeForeground.isForeground) return
@@ -302,13 +357,17 @@ object OemCardEnhancer {
                     // 仅读后台采样线程已就绪的快照，严禁在主线程同步触发 Binder 轮询导致首帧/切页卡顿
                     val info = VehicleSignalSampler.snapshot()
                     if (info != null) {
-                        latestVehicleInfo = info
-                        activeScenePageRef?.get()?.updateVehicleInfo(info)
-                        activeVehiclePageRef?.get()?.bind(info)
-                        for (listener in vehicleInfoListeners) {
-                            runCatching { listener(info) }
+                        val changed = !hasPushedVehicleInfo || !info.sameContentAs(latestVehicleInfo)
+                        if (changed) {
+                            hasPushedVehicleInfo = true
+                            latestVehicleInfo = info
+                            activeScenePageRef?.get()?.updateVehicleInfo(info)
+                            activeVehiclePageRef?.get()?.bind(info)
+                            for (listener in vehicleInfoListeners) {
+                                runCatching { listener(info) }
+                            }
+                            syncDoorAlert(activity, info)
                         }
-                        syncDoorAlert(activity, info)
                     }
                 }.onFailure {
                     Log.w(TAG, "vehicleSignalTicker failed", it)
@@ -519,8 +578,12 @@ object OemCardEnhancer {
         ensureWallpaperBackdrop(activity)
         scheduleMountWallpaperScenePage(activity)
         activeWallpaperRef?.get()?.onHostResume()
-        appDockBackdrop.hide()
-        dockHomeButton.refresh()
+        if (OemTargetProfile.usesNativeSystemUiPlugin) {
+            notifyPluginDockBgState(activity, homeForeground = true)
+        } else {
+            appDockBackdrop.hide()
+            dockHomeButton.refresh()
+        }
         startDockRowWatch()
         schedulePipResumeWake(activity)
         activeVehicleCardRef?.get()?.refreshNow()
@@ -607,6 +670,12 @@ object OemCardEnhancer {
         launcherActivityRef = WeakReference(activity)
         HomeForeground.isOnScreen = true
         HomeForeground.isForeground = true
+        notifyPluginDockBgState(activity, homeForeground = true)
+        if (intent?.getBooleanExtra(EXTRA_CARDESK_DOCK_HOME, false) == true) {
+            if (snapWorkspaceToFirstPage()) {
+                Logx.i(LogTags.HOME, "原生 Dock Home 键：已在桌面，滑回默认首页")
+            }
+        }
         restoreOemSystemBars(activity)
         schedulePipResumeWake(activity)
         startDockRowWatch()
@@ -1405,6 +1474,7 @@ object OemCardEnhancer {
         mainHandler.removeCallbacks(vehicleSignalTicker)
         mainHandler.removeCallbacks(wallpaperCarouselTicker)
         stopDockRowWatch()
+        runCatching { HostTaskMigration.cancelAll() }
         HomeForeground.isForeground = false
         // 注意：不要在 onPause 里置 HomeForeground.isOnScreen = false 或调 pip.onHostStopped()！
         // Android 9 单 resumed 限制下，用户点击高德画中画或补一次 setFocusedStack 都会让桌面走 onPause，
@@ -1417,6 +1487,7 @@ object OemCardEnhancer {
     fun onLauncherStop(activity: Activity) {
         HomeForeground.isOnScreen = false
         HomeForeground.isForeground = false
+        notifyPluginDockBgState(activity, homeForeground = false)
         activePipRef?.get()?.let { pip ->
             runCatching { pip.onHostStopped() }
                 .onFailure { Log.w(TAG, "stop PipSurface failed", it) }
@@ -1447,6 +1518,7 @@ object OemCardEnhancer {
         mainHandler.removeCallbacks(vehicleSignalTicker)
         mainHandler.removeCallbacks(wallpaperCarouselTicker)
         stopDockRowWatch()
+        runCatching { HostTaskMigration.cancelAll() }
         HomeForeground.isForeground = false
         HomeForeground.isOnScreen = false
         // 原车日夜切换会重建整个桌面 Activity（`recreate()`），这些「上一轮桌面」的静态状态必须复位，
@@ -1533,13 +1605,13 @@ object OemCardEnhancer {
             VehicleController.init(appCtx, prefs)
             VehicleSignalSampler.start(appCtx)
             MusicController.get().retain(appCtx, "OemCardEnhancer")
-            appDockBackdrop.onNavBarSnapshot = { visible, homeAboveNav ->
-                dockHomeButton.onNavBarSnapshot(visible, homeAboveNav)
+            if (!OemTargetProfile.usesNativeSystemUiPlugin) {
+                appDockBackdrop.onNavBarSnapshot = { visible, homeAboveNav ->
+                    dockHomeButton.onNavBarSnapshot(visible, homeAboveNav)
+                }
+                appDockBackdrop.bindHost(appCtx)
+                dockHomeButton.onAlreadyHome = { snapWorkspaceToFirstPage() }
             }
-            appDockBackdrop.bindHost(appCtx)
-            dockHomeButton.onAlreadyHome = { snapWorkspaceToFirstPage() }
-            // 不在此处无条件 bindHost(dockHomeButton)：必须等 ensureOemDockGlassOverlay 严格确认
-            // RRO v9 已处于 STATE_ENABLED 且 SystemUI 已加载透明 ic_panel_app 后才挂载，彻底杜绝抽屉图标重叠。
             scheduleWallpaperCarouselIfEnabled(appCtx)
             activeScenePageRef?.get()?.reloadStyleAndLayout(force = true)
             activeVehicleCardRef?.get()?.refreshNow()
@@ -1551,13 +1623,14 @@ object OemCardEnhancer {
                 val prefs = Prefs(appCtx)
                 OemKeepAliveService.ensureStarted(appCtx)
                 ensureAmbientStarted(appCtx)
+                runCatching { OemDayNightController.start(appCtx) }
+                    .onFailure { Logx.w(LogTags.THEME, "全局日夜联动控制器启动失败", it) }
                 CarModelAutoSync.onUpdated = { dirs ->
                     Logx.i(LogTags.HOME, "云端3D车模同步完成", "dirs" to dirs)
                     Car3dAssets.reset()
                     refreshWallpaperAndCards()
                 }
                 CarModelAutoSync.start(appCtx)
-                Camera360Link.start(appCtx, prefs)
                 IssAutoStart.apply(appCtx, "oem_launcher_start", quiet = true)
                 runCatching { OemKeyRegistry.start(appCtx) }
                     .onFailure { Logx.w(LogTags.KEYS, "方控按键通道启动失败", it) }
@@ -1788,21 +1861,237 @@ object OemCardEnhancer {
         runCatching { pm.getPackageInfo(pkg, 0); true }.getOrDefault(false)
 
     /**
-     * 自动静默安装并启用原厂底栏透明 RRO 覆盖包（`com.cardesk.oemdock.glass.overlay`），
-     * 仅将 `com.ecarx.systemui.plugin:color/navibar_bg` 覆写为全透明，
-     * 100% 保留原厂空调/导航图标，透出桌面底层 112px 高斯模糊毛玻璃条。
+     * 通知修改版 `XCSystemUIPlugin` 当前桌面是否在前台（仅 820A 原生插件模式生效）：
+     * - `homeForeground = true`：底栏全透明，透出桌面毛玻璃壁纸羽化；
+     * - `homeForeground = false`：底栏切换为日夜磨砂底色，保障第三方应用内底栏图标清晰。
+     */
+    private fun notifyPluginDockBgState(ctx: Context, homeForeground: Boolean) {
+        if (!OemTargetProfile.usesNativeSystemUiPlugin) return
+        runCatching {
+            val intent = Intent(ACTION_DOCK_BG_STATE).apply {
+                putExtra(EXTRA_HOME_FOREGROUND, homeForeground)
+                addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY or Intent.FLAG_RECEIVER_FOREGROUND)
+            }
+            val appCtx = ctx.applicationContext
+            val sentAsUser = runCatching {
+                val userHandleAll = android.os.UserHandle::class.java.getField("ALL").get(null) as android.os.UserHandle
+                appCtx.javaClass.getMethod("sendBroadcastAsUser", Intent::class.java, android.os.UserHandle::class.java)
+                    .invoke(appCtx, intent, userHandleAll)
+                true
+            }.getOrDefault(false)
+            if (!sentAsUser) {
+                appCtx.sendBroadcast(intent)
+            }
+        }
+    }
+
+    /**
+     * 仅在 `com.ecarx.systemui.plugin` 刚完成安装/升级时调用一次：
+     * 通过 AMS Binder `killApplicationProcess` 以内核信号干净重启 SystemUI 以立即加载新版插件。
+     * 与 `am crash` 不同，信号终止不会触发 SystemUI 内部 `PluginExceptionHandler`（绝不禁用插件/不丢 360）。
+     */
+    private fun reloadSystemUiProcessSafely(appCtx: Context): Boolean {
+        return runCatching {
+            val sysUiUid = appCtx.packageManager.getApplicationInfo("com.android.systemui", 0).uid
+            val amCls = Class.forName("android.app.ActivityManager")
+            val iam = amCls.getMethod("getService").invoke(null) ?: return@runCatching false
+            iam.javaClass.getMethod(
+                "killApplicationProcess",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+            ).invoke(iam, "com.android.systemui", sysUiUid)
+            Logx.i(LogTags.HOME, "已触发SystemUI安全重载以启用新版底栏插件", "sysUiUid" to sysUiUid)
+            true
+        }.onFailure {
+            Logx.w(LogTags.HOME, "触发SystemUI安全重载失败（重启车机后自动生效）", it)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 820A 原生插件模式：
+     * 1. 自动清理并卸载旧版 RRO（`com.cardesk.oemdock.glass.overlay`）与悬浮窗，彻底消除 RRO 兼容问题；
+     * 2. 自动静默安装/升级内置修改版 `com.ecarx.systemui.plugin`（内置 `[Home | 应用抽屉]`、透明/磨砂底栏、
+     *    第三方应用 Dock 解锁与空调中轴对齐），由 SystemUI `PluginInstanceManager` 热重载，无需重启或崩溃 SystemUI。
+     */
+    private fun ensureOemSystemUiPlugin(appCtx: Context) {
+        val pkg = OemTargetProfile.systemUiPluginPkg
+        val assetName = OemTargetProfile.systemUiPluginAsset
+        val targetVer = OemTargetProfile.systemUiPluginVersion
+        if (pkg.isBlank() || targetVer <= 0) return
+        Thread({
+            runCatching {
+                // 1) 退役旧版 820A RRO 与悬浮窗
+                mainHandler.post {
+                    runCatching { dockHomeButton.release() }
+                    runCatching { appDockBackdrop.hide() }
+                }
+                cleanupLegacy820aRro(appCtx)
+
+                // 2) 检查当前已安装的 XCSystemUIPlugin 版本；仅在安装包内置了资产时静默升级，否则由「设置 → 插件安装」按需从云端下载
+                val installedVer = runCatching {
+                    @Suppress("DEPRECATION")
+                    appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
+                }.getOrDefault(0)
+                val hasBundledAsset = assetName.isNotBlank() && runCatching {
+                    appCtx.assets.open(assetName).use { true }
+                }.getOrDefault(false)
+                Logx.i(
+                    LogTags.HOME,
+                    "检查原生SystemUI插件",
+                    "pkg" to pkg,
+                    "installedVer" to installedVer,
+                    "targetVer" to targetVer,
+                    "hasBundledAsset" to hasBundledAsset,
+                )
+                var upgraded = false
+                if (installedVer < targetVer && hasBundledAsset) {
+                    val installer = appCtx.packageManager.packageInstaller
+                    val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                    val sid = installer.createSession(params)
+                    installer.openSession(sid).use { session ->
+                        appCtx.assets.open(assetName).use { input ->
+                            session.openWrite("systemui_plugin.apk", 0, -1).use { out ->
+                                input.copyTo(out)
+                                session.fsync(out)
+                            }
+                        }
+                        val pi = android.app.PendingIntent.getBroadcast(
+                            appCtx,
+                            sid,
+                            Intent("com.cardesk.oemdock.systemui.plugin.INSTALLED"),
+                            android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+                        )
+                        session.commit(pi.intentSender)
+                    }
+                    // 等待 PackageInstaller 完成替换（最多 6 秒）
+                    val deadline = SystemClock.uptimeMillis() + 6000L
+                    var afterVer = installedVer
+                    while (SystemClock.uptimeMillis() < deadline) {
+                        Thread.sleep(300L)
+                        afterVer = runCatching {
+                            @Suppress("DEPRECATION")
+                            appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
+                        }.getOrDefault(0)
+                        if (afterVer >= targetVer) break
+                    }
+                    upgraded = afterVer >= targetVer
+                    Logx.i(
+                        LogTags.HOME,
+                        "原生SystemUI插件安装提交完成",
+                        "beforeVer" to installedVer,
+                        "afterVer" to afterVer,
+                        "upgraded" to upgraded,
+                    )
+                }
+
+                val finalVer = runCatching {
+                    @Suppress("DEPRECATION")
+                    appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
+                }.getOrDefault(0)
+                systemUiPluginActive = finalVer >= targetVer
+                dockRroInstalled = false
+                dockRroEnabled = false
+                var sysUiReloaded = false
+                if (upgraded) {
+                    sysUiReloaded = reloadSystemUiProcessSafely(appCtx)
+                }
+                mainHandler.post {
+                    activeWallpaperRef?.get()?.refresh()
+                    notifyPluginDockBgState(appCtx, HomeForeground.isOnScreen)
+                    if (upgraded) {
+                        // SystemUI 重载后约 1.5~4s 完成 NavigationBarView 挂载，补发同步桌面透明状态
+                        mainHandler.postDelayed({ notifyPluginDockBgState(appCtx, HomeForeground.isOnScreen) }, 1500L)
+                        mainHandler.postDelayed({ notifyPluginDockBgState(appCtx, HomeForeground.isOnScreen) }, 3500L)
+                        mainHandler.postDelayed({ notifyPluginDockBgState(appCtx, HomeForeground.isOnScreen) }, 6000L)
+                        if (!sysUiReloaded) {
+                            Toast.makeText(appCtx, "底栏插件已升级，重启车机后生效", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                Logx.i(
+                    LogTags.HOME,
+                    "原生SystemUI插件就绪状态",
+                    "finalVer" to finalVer,
+                    "active" to systemUiPluginActive,
+                    "upgraded" to upgraded,
+                    "sysUiReloaded" to sysUiReloaded,
+                )
+            }.onFailure {
+                Logx.w(LogTags.HOME, "原生SystemUI插件安装或校验失败", it)
+            }
+        }, "cardesk-sysui-plugin").start()
+    }
+
+    /** 清理并卸载旧版 820A RRO（`com.cardesk.oemdock.glass.overlay`）及遗留重启标记。 */
+    private fun cleanupLegacy820aRro(appCtx: Context) {
+        runCatching {
+            val sp = appCtx.getSharedPreferences(PREFS_OEM_DOCK, Context.MODE_PRIVATE)
+            if (sp.contains(KEY_DOCK_RRO_PENDING_SYSUI_PID) || sp.contains(KEY_DOCK_HIDE_DRAWER_PENDING_TOKEN)) {
+                sp.edit()
+                    .remove(KEY_DOCK_RRO_PENDING_SYSUI_PID)
+                    .remove(KEY_DOCK_HIDE_DRAWER_PENDING_TOKEN)
+                    .apply()
+            }
+        }
+        val om = runCatching {
+            val sm = Class.forName("android.os.ServiceManager")
+            val binder = sm.getMethod("getService", String::class.java).invoke(null, "overlay") ?: return@runCatching null
+            val stub = Class.forName("android.content.om.IOverlayManager\$Stub")
+            stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+        }.getOrNull()
+        for (rroPkg in LEGACY_820A_RRO_PKGS) {
+            if (!isPackageInstalled(appCtx.packageManager, rroPkg)) continue
+            runCatching {
+                om?.javaClass?.getMethod(
+                    "setEnabled",
+                    String::class.java,
+                    Boolean::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                )?.invoke(om, rroPkg, false, 0)
+            }
+            val uninstalled = runCatching { SystemOps.uninstallPackage(appCtx, rroPkg) }.getOrDefault(false)
+            Logx.i(LogTags.HOME, "清理旧版820A Dock RRO", "pkg" to rroPkg, "uninstalled" to uninstalled)
+        }
+    }
+
+    /**
+     * 自动静默安装并启用原厂底栏透明 RRO 覆盖包（E03 等非原生插件目标），
+     * 820A 则自动切换为 [ensureOemSystemUiPlugin]（直接修改 `XCSystemUIPlugin`）。
      */
     private fun ensureOemDockGlassOverlay(appCtx: Context) {
+        if (OemTargetProfile.usesNativeSystemUiPlugin) {
+            ensureOemSystemUiPlugin(appCtx)
+            return
+        }
         val pkg = OemTargetProfile.dockRroPkg
         val assetName = OemTargetProfile.dockRroAsset
         val targetVer = OemTargetProfile.dockRroVersion
         if (pkg.isBlank() || assetName.isBlank()) return
         Thread {
             runCatching {
-                val installedVer = runCatching {
-                    @Suppress("DEPRECATION")
-                    appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
-                }.getOrDefault(0)
+                val installedPkgInfo = runCatching {
+                    appCtx.packageManager.getPackageInfo(pkg, 0)
+                }.getOrNull()
+                @Suppress("DEPRECATION")
+                val installedVer = installedPkgInfo?.versionCode ?: 0
+                val sm = Class.forName("android.os.ServiceManager")
+                val binder = sm.getMethod("getService", String::class.java).invoke(null, "overlay") ?: run {
+                    Logx.w(LogTags.HOME, "OverlayManager 服务不可用")
+                    dockRroInstalled = false
+                    dockRroEnabled = false
+                    return@runCatching
+                }
+                val stub = Class.forName("android.content.om.IOverlayManager\$Stub")
+                val om = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching
+                val getInfoMethod = om.javaClass.getMethod("getOverlayInfo", String::class.java, Int::class.javaPrimitiveType)
+                fun readOverlayEnabled(): Boolean = runCatching {
+                    val infoObj = getInfoMethod.invoke(om, pkg, 0) ?: return@runCatching false
+                    val enabled = runCatching {
+                        infoObj.javaClass.getMethod("isEnabled").invoke(infoObj) as? Boolean
+                    }.getOrNull()
+                    enabled ?: infoObj.toString().contains("STATE_ENABLED")
+                }.getOrDefault(false)
+
                 Logx.i(LogTags.HOME, "检查Dock毛玻璃RRO", "pkg" to pkg, "installedVer" to installedVer, "targetVer" to targetVer)
                 if (installedVer < targetVer) {
                     val installer = appCtx.packageManager.packageInstaller
@@ -1830,104 +2119,33 @@ object OemCardEnhancer {
                     }.getOrDefault(0)
                     Logx.i(LogTags.HOME, "Dock毛玻璃RRO安装提交完成", "afterVer" to afterVer)
                 }
-                val sm = Class.forName("android.os.ServiceManager")
-                val binder = sm.getMethod("getService", String::class.java).invoke(null, "overlay") ?: run {
-                    Logx.w(LogTags.HOME, "OverlayManager 服务不可用")
-                    dockRroInstalled = false
-                    dockRroEnabled = false
-                    mainHandler.post { dockHomeButton.release() }
-                    return@runCatching
-                }
-                val stub = Class.forName("android.content.om.IOverlayManager\$Stub")
-                val om = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching
-                val getInfoMethod = om.javaClass.getMethod("getOverlayInfo", String::class.java, Int::class.javaPrimitiveType)
-                fun readOverlayEnabled(): Boolean = runCatching {
-                    val infoObj = getInfoMethod.invoke(om, pkg, 0) ?: return@runCatching false
-                    val enabled = runCatching {
-                        infoObj.javaClass.getMethod("isEnabled").invoke(infoObj) as? Boolean
-                    }.getOrNull()
-                    enabled ?: infoObj.toString().contains("STATE_ENABLED")
-                }.getOrDefault(false)
 
-                val wasEnabledBefore = installedVer >= targetVer && readOverlayEnabled()
-                // RRO 始终保持启用：XCSystemUIPlugin 只在 SystemUI 启动时读一次 navibar_bg / ic_panel_app，
-                // 运行时来回切换不生效且每次触发 OverlayManager 重算。
-                val wantActive = true
                 val ok = om.javaClass.getMethod(
                     "setEnabled",
                     String::class.java,
                     Boolean::class.javaPrimitiveType,
                     Int::class.javaPrimitiveType,
-                ).invoke(om, pkg, wantActive, 0) as? Boolean
+                ).invoke(om, pkg, true, 0) as? Boolean
                 val finalVer = runCatching {
                     @Suppress("DEPRECATION")
                     appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
                 }.getOrDefault(0)
                 val isNowEnabled = readOverlayEnabled()
-                val available = finalVer >= targetVer && isNowEnabled
                 dockRroInstalled = finalVer >= targetVer
-                dockRroEnabled = available
-
-                // 校验 SystemUI 是否已在 RRO v9 启用之后启动（避免首次安装/升级当次运行在缓存的旧 ic_panel_app 上叠绘）
-                val curSysUiPid = readProcessPid("com.android.systemui")
-                val sp = appCtx.getSharedPreferences(PREFS_OEM_DOCK, Context.MODE_PRIVATE)
-                val pendingSysUiPid = sp.getInt(KEY_DOCK_RRO_PENDING_SYSUI_PID, -1)
-                val rroLoadedBySystemUi = when {
-                    !available -> false
-                    !wasEnabledBefore -> {
-                        // 本次刚完成 RRO 安装或首次启用：记录当前 SystemUI PID，等待车机重启/SystemUI 重载后再挂 Home 键
-                        if (curSysUiPid > 0) sp.edit().putInt(KEY_DOCK_RRO_PENDING_SYSUI_PID, curSysUiPid).apply()
-                        false
-                    }
-                    pendingSysUiPid > 0 && curSysUiPid == pendingSysUiPid -> {
-                        // 仍处于首次安装同一次 SystemUI 生命周期（尚未重启车机），暂不叠加避免抽屉图标重叠
-                        false
-                    }
-                    else -> {
-                        if (pendingSysUiPid > 0) sp.edit().remove(KEY_DOCK_RRO_PENDING_SYSUI_PID).apply()
-                        true
-                    }
-                }
-
-                mainHandler.post {
-                    activeWallpaperRef?.get()?.refresh()
-                    if (rroLoadedBySystemUi) {
-                        dockHomeButton.bindHost(appCtx)
-                    } else {
-                        dockHomeButton.release()
-                    }
-                }
-                if (available && OemTargetProfile.targetId != "820a") {
+                dockRroEnabled = finalVer >= targetVer && isNowEnabled
+                mainHandler.post { activeWallpaperRef?.get()?.refresh() }
+                if (dockRroEnabled) {
                     mainHandler.post { appDockBackdrop.ensureBelowNavBar() }
                 }
-                Logx.i(
-                    LogTags.HOME,
-                    "Dock毛玻璃RRO启用结果",
-                    "ok" to ok,
-                    "finalVer" to finalVer,
-                    "isNowEnabled" to isNowEnabled,
-                    "wasEnabledBefore" to wasEnabledBefore,
-                    "rroLoadedBySystemUi" to rroLoadedBySystemUi,
-                    "curSysUiPid" to curSysUiPid,
-                )
+                Logx.i(LogTags.HOME, "Dock毛玻璃RRO启用结果", "ok" to ok, "finalVer" to finalVer, "isNowEnabled" to isNowEnabled)
             }.onFailure {
                 dockRroInstalled = false
                 dockRroEnabled = false
-                mainHandler.post {
-                    activeWallpaperRef?.get()?.refresh()
-                    dockHomeButton.release()
-                }
-                Logx.w(LogTags.HOME, "Dock毛玻璃RRO安装或启用失败（保持原厂底栏不叠加）", it)
+                mainHandler.post { activeWallpaperRef?.get()?.refresh() }
+                Logx.w(LogTags.HOME, "Dock毛玻璃RRO安装或启用失败", it)
             }
         }.start()
     }
-
-    private fun readProcessPid(processName: String): Int = runCatching {
-        val p = Runtime.getRuntime().exec(arrayOf("/system/bin/pidof", processName))
-        val out = p.inputStream.bufferedReader().readText().trim()
-        p.waitFor()
-        out.split(Regex("\\s+")).firstOrNull()?.toIntOrNull() ?: -1
-    }.getOrDefault(-1)
 
     private val appDockBackdrop = OemAppDockBackdrop()
     private val dockHomeButton = OemDockHomeButton()
@@ -2003,6 +2221,7 @@ object OemCardEnhancer {
      * 避免透出应用自己的黑色 navigationBarColor（多媒体里灰蒙蒙/发黑）。
      */
     private fun showAppDockBackdrop(ctx: Context) {
+        if (OemTargetProfile.usesNativeSystemUiPlugin) return
         if (!dockRroEnabled || OemTargetProfile.dockHeightDp <= 0f) {
             appDockBackdrop.hide()
             return
@@ -2316,10 +2535,6 @@ object OemCardEnhancer {
                     closeVehicleDetail()
                     openEnhancedSettings(activity)
                 }
-                onOpen360 = {
-                    closeVehicleDetail()
-                    triggerCamera360Direct(activity)
-                }
                 onOpenOem = {
                     closeVehicleDetail()
                     openEnhancedSettings(activity)
@@ -2513,24 +2728,6 @@ object OemCardEnhancer {
         val pal = if (accent != 0) base.copy(accent = accent) else base
         Skin.apply(pal, dialogPal = pal, dockOpacity = prefs.dockOpacity)
         return pal
-    }
-
-    private fun triggerCamera360Direct(ctx: Context) {
-        val candidates = listOf(
-            ComponentName("com.ecarx.avm", "com.ecarx.avm.MainActivity"),
-            ComponentName("com.geely.avm", "com.geely.avm.MainActivity"),
-        )
-        for (cn in candidates) {
-            val ok = runCatching {
-                ctx.startActivity(Intent().setComponent(cn).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                true
-            }.getOrDefault(false)
-            if (ok) return
-        }
-        runCatching {
-            ctx.sendBroadcast(Intent("ecarx.intent.action.OPEN_AVM"))
-            Toast.makeText(ctx, "已发送 360 环影请求", Toast.LENGTH_SHORT).show()
-        }
     }
 
     @JvmStatic
@@ -3086,7 +3283,6 @@ object OemCardEnhancer {
                     context = ctx,
                     initialNight = night,
                     compact = isCompact,
-                    onTrigger360 = { triggerCamera360Direct(ctx) },
                 ).also {
                     activeVehicleCardRef?.get()?.detachObserver()
                     activeVehicleCardRef = WeakReference(it)
@@ -3095,7 +3291,6 @@ object OemCardEnhancer {
                 OemWidgetKind.VEHICLE_STATUS -> OemVehicleStateWidgetCard(
                     context = ctx,
                     initialNight = night,
-                    onTrigger360 = { triggerCamera360Direct(ctx) },
                     onOpenVehicleDetail = { openVehicleDetail(activity ?: ctx) },
                 )
                 OemWidgetKind.CLIMATE -> OemCabinControlWidgetCard(ctx, night, compact = isCompact)
@@ -3228,7 +3423,6 @@ object OemCardEnhancer {
             context = ctx,
             initialNight = isNightMode(ctx),
             compact = false,
-            onTrigger360 = { triggerCamera360Direct(ctx) },
         ).apply {
             tag = TAG_VEHICLE_OVERLAY
         }
@@ -3287,7 +3481,7 @@ object OemCardEnhancer {
         private val btnHeatP: TextView
         private val btnVentP: TextView
         private val btnMaxFan: TextView
-        private val btn360: TextView
+        private val btnPower: TextView
         private val btnDefrostF: TextView
         private val btnDefrostR: TextView
         private val btnAc: TextView
@@ -3342,12 +3536,12 @@ object OemCardEnhancer {
             row2.addView(btnVentP, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
             addView(row2, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpInt(context, 12) })
 
-            // 行 3：最大风挡 / 360 环影
+            // 行 3：最大风挡 / 空调电源
             val row3 = LinearLayout(context).apply { orientation = HORIZONTAL }
             btnMaxFan = controlTile("最大风挡") { VehicleController.toggleMaxFan() }
-            btn360 = controlTile("360 环影") { triggerCamera360(context) }
+            btnPower = controlTile("空调电源") { VehicleController.togglePower() }
             row3.addView(btnMaxFan, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply { rightMargin = dpInt(context, 12) })
-            row3.addView(btn360, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            row3.addView(btnPower, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
             addView(row3, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpInt(context, 12) })
 
             // 底部 2x2 快捷芯片：前除霜 / 后除霜 / A/C / 内外循环
@@ -3386,14 +3580,14 @@ object OemCardEnhancer {
                 val temp = String.format("%.1f°", s.tempDriver)
                 "空调开 · ${s.fanLevel}档 · $temp"
             } else {
-                "空调关 · 360自动就绪"
+                "空调已关闭"
             }
             applyTileState(btnHeatD, if (s.seatHeatDriver > 0) "主驾加热 ${s.seatHeatDriver}档" else "主驾加热", s.seatHeatDriver > 0)
             applyTileState(btnVentD, if (s.seatVentDriver > 0) "主驾通风 ${s.seatVentDriver}档" else "主驾通风", s.seatVentDriver > 0)
             applyTileState(btnHeatP, if (s.seatHeatPassenger > 0) "副驾加热 ${s.seatHeatPassenger}档" else "副驾加热", s.seatHeatPassenger > 0)
             applyTileState(btnVentP, if (s.seatVentPassenger > 0) "副驾通风 ${s.seatVentPassenger}档" else "副驾通风", s.seatVentPassenger > 0)
             applyTileState(btnMaxFan, if (s.power && s.fanLevel >= 7) "最大风挡 · 开" else "最大风挡", s.power && s.fanLevel >= 7)
-            applyTileState(btn360, "360 环影", false)
+            applyTileState(btnPower, if (s.power) "空调已开" else "空调电源", s.power)
             applyChipState(btnDefrostF, "前除霜", s.defrostFront)
             applyChipState(btnDefrostR, "后除霜", s.defrostRear)
             applyChipState(btnAc, "A/C", s.ac)
@@ -3435,24 +3629,6 @@ object OemCardEnhancer {
             tv.text = label
             tv.setTextColor(if (active) Color.WHITE else textSub)
             tv.background = roundRect(if (active) bgActive else bgBtn, dp(context, 12))
-        }
-
-        private fun triggerCamera360(ctx: Context) {
-            val candidates = listOf(
-                ComponentName("com.ecarx.avm", "com.ecarx.avm.MainActivity"),
-                ComponentName("com.geely.avm", "com.geely.avm.MainActivity"),
-            )
-            for (cn in candidates) {
-                val ok = runCatching {
-                    ctx.startActivity(Intent().setComponent(cn).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    true
-                }.getOrDefault(false)
-                if (ok) return
-            }
-            runCatching {
-                ctx.sendBroadcast(Intent("ecarx.intent.action.OPEN_AVM"))
-                Toast.makeText(ctx, "已发送 360 环影请求", Toast.LENGTH_SHORT).show()
-            }
         }
     }
 

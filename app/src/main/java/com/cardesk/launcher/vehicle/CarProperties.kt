@@ -145,8 +145,8 @@ object CarProperties {
     /** B 路拿到的 `IPropertyManager` 代理。 */
     private var managerB: Any? = null
 
-    private var connected = false
-    private var connecting = false
+    @Volatile private var connected = false
+    @Volatile private var connecting = false
     private var lastError: String? = null
 
     /**
@@ -157,8 +157,8 @@ object CarProperties {
      * 不限流的话，真机上就是「每秒一次 binder 调用 + 每秒一个新线程」。
      * 所以：失败后按 [RETRY_INTERVAL_MS] 冷却一次。
      */
-    private var pathBNextTryAt = 0L
-    private var pathANextTryAt = 0L
+    @Volatile private var pathBNextTryAt = 0L
+    @Volatile private var pathANextTryAt = 0L
 
     /** 当前生效的路径名（仅用于日志）。 */
     private var activePath: String = ""
@@ -234,7 +234,9 @@ object CarProperties {
         // —— 路 A：公开 API 的 android.car.Car，放后台连 ——
         if (managerA == null && !connecting && now >= pathANextTryAt) {
             connecting = true
-            pathANextTryAt = now + RETRY_INTERVAL_MS
+            val backoffMs = (RETRY_INTERVAL_MS * (1L shl pathAFailCount.coerceAtMost(3)))
+                .coerceAtMost(300_000L)
+            pathANextTryAt = now + backoffMs
             Thread({
                 connectViaCarClass(app)
                 connecting = false
@@ -309,27 +311,37 @@ object CarProperties {
      *  在不同 Android 版本上可能是同步的、也可能是异步的（bindService），
      * 所以这里**轮询**到 `getCarManager` 返回非 null 为止。
      */
+    @Volatile private var pathAFailCount = 0
+
+    private fun disconnectCarQuietly(instance: Any?) {
+        if (instance == null) return
+        runCatching { instance.javaClass.getMethod("disconnect").invoke(instance) }
+    }
+
     private fun connectViaCarClass(context: Context) {
         val started = System.currentTimeMillis()
-        runCatching {
+        var instance: Any? = null
+        var succeeded = false
+        try {
             val carClass = Class.forName(CLS_CAR)
-            val instance = createCar(carClass, context)
-            if (instance == null) {
+            instance = createCar(carClass, context)
+            val created = instance
+            if (created == null) {
                 lastError = "Car.createCar 返回 null"
+                pathAFailCount++
                 Logx.w(LogTags.SIGNAL, "CarPropertyManager 通道不可用", "path" to "A", "reason" to lastError)
                 return
             }
-            car = instance
             // 关键一步：没 connect()，getCarManager 一定会抛 IllegalStateException。
-            runCatching { instance.javaClass.getMethod("connect").invoke(instance) }
+            runCatching { created.javaClass.getMethod("connect").invoke(created) }
                 .onFailure {
                     Logx.d(LogTags.SIGNAL, "Car.connect() 调用失败", "reason" to "${it.javaClass.simpleName}: ${it.message}")
                 }
-            val get = instance.javaClass.getMethod("getCarManager", String::class.java)
+            val get = created.javaClass.getMethod("getCarManager", String::class.java)
             var mgr: Any? = null
             var lastReason = "getCarManager 未就绪"
             for (i in 0 until CONNECT_POLL_MAX) {
-                val r = runCatching { get.invoke(instance, MANAGER_PROPERTY) }
+                val r = runCatching { get.invoke(created, MANAGER_PROPERTY) }
                 mgr = r.getOrNull()
                 if (mgr != null) break
                 lastReason = "${r.exceptionOrNull()?.javaClass?.simpleName}: ${r.exceptionOrNull()?.message}"
@@ -337,17 +349,28 @@ object CarProperties {
             }
             if (mgr == null) {
                 lastError = "CarPropertyManager 通道不可用"
+                pathAFailCount++
                 Logx.w(
                     LogTags.SIGNAL, "CarPropertyManager 通道不可用",
                     "path" to "A", "reason" to lastReason, "waitedMs" to (System.currentTimeMillis() - started),
                 )
                 return
             }
-            managerA = mgr
-            activePath = "A:android.car.Car"
-            resolveMethodsA(mgr)
-            connected = true
-            lastError = null
+            val prevCar = synchronized(this) {
+                val prev = car
+                car = created
+                managerA = mgr
+                activePath = "A:android.car.Car"
+                resolveMethodsA(mgr)
+                connected = true
+                lastError = null
+                pathAFailCount = 0
+                prev
+            }
+            if (prevCar != null && prevCar !== created) {
+                disconnectCarQuietly(prevCar)
+            }
+            succeeded = true
             Logx.i(
                 LogTags.SIGNAL,
                 "CarPropertyManager 通道就绪",
@@ -355,19 +378,27 @@ object CarProperties {
                 "class" to mgr.javaClass.name,
                 "waitedMs" to (System.currentTimeMillis() - started),
             )
-        }.onFailure {
-            lastError = "${it.javaClass.simpleName}: ${it.message}"
-            Logx.w(LogTags.SIGNAL, "CarPropertyManager 通道不可用", it, "path" to "A", "reason" to lastError)
+        } catch (t: Throwable) {
+            pathAFailCount++
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Logx.w(LogTags.SIGNAL, "CarPropertyManager 通道不可用", t, "path" to "A", "reason" to lastError)
+        } finally {
+            if (!succeeded && instance != null) {
+                // 失败或超时时必然断开 Car，避免每次重试泄漏一个 ServiceConnection / Binder 代理
+                disconnectCarQuietly(instance)
+            }
         }
     }
 
     /** 断开（进程退出或通道整体重建时）。 */
     @Synchronized
     fun detach() {
+        val oldCar = car
         connected = false
         managerA = null
         managerB = null
         car = null
+        disconnectCarQuietly(oldCar)
         activePath = ""
         mGetProperty1A = null
         mGetProperty2A = null

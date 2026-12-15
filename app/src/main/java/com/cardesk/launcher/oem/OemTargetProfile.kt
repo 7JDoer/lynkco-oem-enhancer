@@ -17,6 +17,23 @@ object OemTargetProfile {
     val dockRroAsset: String = BuildConfig.OEM_DOCK_RRO_ASSET
     val dockRroPkg: String = BuildConfig.OEM_DOCK_RRO_PKG
     val dockRroVersion: Int = BuildConfig.OEM_DOCK_RRO_VERSION
+    val systemUiPluginAsset: String = BuildConfig.OEM_SYSTEMUI_PLUGIN_ASSET
+    val systemUiPluginPkg: String = BuildConfig.OEM_SYSTEMUI_PLUGIN_PKG
+    val systemUiPluginVersion: Int = BuildConfig.OEM_SYSTEMUI_PLUGIN_VERSION
+    val mediaCenterAsset: String = BuildConfig.OEM_MEDIACENTER_ASSET
+    val mediaCenterPkg: String = BuildConfig.OEM_MEDIACENTER_PKG
+    val mediaCenterVersion: Int = BuildConfig.OEM_MEDIACENTER_VERSION
+
+    val displayName: String
+        get() = when (targetId) {
+            "e03" -> "领克 E03 (521)"
+            "820a" -> "领克 820A (753)"
+            else -> targetId
+        }
+
+    /** 是否通过修改版 SystemUI 插件（而非 RRO + 悬浮窗）原生接管底栏透明与左侧按键。 */
+    val usesNativeSystemUiPlugin: Boolean
+        get() = systemUiPluginPkg.isNotBlank() && systemUiPluginVersion > 0
 
     val launcherActivityClass: String
         get() = when (targetId) {

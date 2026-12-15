@@ -1682,11 +1682,11 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         if (needsResumeWake && surfaceWasDestroyed && autoWakeGateOpen()) {
             scheduleResumeWake("看门狗补唤醒", 0L)
         }
-        // 黑屏自愈：进程活着但画面没了的情形
-        checkBlackScreen()
+        val hostInfo = content?.let { ActivityEmbed.hostTaskInfo(it, pkg) }
+        // 黑屏自愈：进程活着但画面没了的情形（复用本次 hostInfo，避免同一 tick 重复调用 getRunningTasks IPC）
+        checkBlackScreen(hostInfo)
         // —— 虚拟屏无任何任务兜底：主界面崩溃但子进程（:push/:locationservice）仍存活时，
         // 虚拟屏上已无 Activity，连续 2 轮（6s）仍无任务则重新拉起主界面。
-        val hostInfo = content?.let { ActivityEmbed.hostTaskInfo(it, pkg) }
         if (hostInfo?.ourDisplayId != null && hostInfo.state == HostTaskDisplay.State.NOT_FOUND) {
             noTaskMisses++
             if (noTaskMisses >= WATCHDOG_MISS_LIMIT) {
@@ -1848,9 +1848,21 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
      *
      * 判据与动作在纯逻辑 [PipBlackHeal] 里，这里只负责执行。
      */
-    private fun checkBlackScreen() {
+    private var healthyProbeTickCount = 0
+
+    private fun checkBlackScreen(precomputedHostInfo: ActivityEmbed.HostTaskInfo? = null) {
         val probe = frameProbe ?: return
-        probe.request()
+        val onOurDisplay = isTaskOnOurDisplay(packageName, precomputedHostInfo)
+        val healthy = onOurDisplay == true && probe.sawContent && probe.consecutiveBlack == 0 && probe.consecutiveBlind == 0
+        if (healthy) {
+            healthyProbeTickCount++
+            if (healthyProbeTickCount % 3 == 0) {
+                probe.request()
+            }
+        } else {
+            healthyProbeTickCount = 0
+            probe.request()
+        }
         val since = if (lastBlackHealAt == 0L) Long.MAX_VALUE
         else System.currentTimeMillis() - lastBlackHealAt
         // 权威判据 ——
@@ -1861,7 +1873,6 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         //
         // 注意方向：返回 true = **在**我们的 display 上（= 正常），
         // 所以「不在上面」是 `== false`（null 不算）。
-        val onOurDisplay = isTaskOnOurDisplay(packageName)
         val taskOff = onOurDisplay == false
         // 关键：若高德任务还活着只是跑到了别的屏，优先直接静默迁回虚拟屏（HostTaskMigration.schedule），
         // 绝不要走 relaunch("black-heal") 发 startActivity —— 在 API 28 上重发 startActivity 会把高德
@@ -1974,7 +1985,10 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
      * @return true=在 / false=不在（黑屏）/ null=不知道
      */
     @Suppress("DEPRECATION")
-    private fun isTaskOnOurDisplay(pkg: String): Boolean? {
+    private fun isTaskOnOurDisplay(
+        pkg: String,
+        precomputed: ActivityEmbed.HostTaskInfo? = null,
+    ): Boolean? {
         if (pkg.isBlank()) return null
         val v = content ?: return null
         // 判据**下沉**到 ActivityEmbed，与 ReadyStarter 共用一份 ——
@@ -1991,7 +2005,7 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         // 而「找不到 task」更可能是权限/时序问题 —— 交给进程看门狗
         // （连续 [WATCHDOG_MISS_LIMIT] 次看不到进程才动手）更稳，
         // 不要凭一次 task 快照就把用户正在用的应用重启。
-        val info = ActivityEmbed.hostTaskInfo(v, pkg)
+        val info = precomputed ?: ActivityEmbed.hostTaskInfo(v, pkg)
         logOurDisplayId(info.ourDisplayId)
         val ourId = info.ourDisplayId ?: return null
         return when (info.state) {

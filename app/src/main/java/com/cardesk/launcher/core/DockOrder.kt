@@ -20,7 +20,6 @@ object DockOrder {
     const val ITEM_HOME = "home"
     const val ITEM_APPS = "apps"
     const val ITEM_SPLIT = "split"
-    const val ITEM_360 = "360"
     const val ITEM_MEDIA = "media"
     const val ITEM_POWER = "power"
     const val ITEM_TEMP_DRIVER = "temp_driver"
@@ -40,7 +39,6 @@ object DockOrder {
         ITEM_HOME,
         ITEM_APPS,
         ITEM_SPLIT,
-        ITEM_360,
         ITEM_MEDIA,
         ITEM_POWER,
         ITEM_TEMP_DRIVER,
@@ -61,7 +59,6 @@ object DockOrder {
         ITEM_HOME,
         ITEM_APPS,
         ITEM_SPLIT,
-        ITEM_360,
         ITEM_MEDIA,
         ITEM_POWER,
         ITEM_TEMP_DRIVER,
@@ -107,7 +104,6 @@ object DockOrder {
         ITEM_HOME -> "首页"
         ITEM_APPS -> "应用"
         ITEM_SPLIT -> "分屏"
-        ITEM_360 -> "360环影"
         ITEM_MEDIA -> "媒体卡片"
         ITEM_POWER -> "空调电源"
         ITEM_TEMP_DRIVER -> "主驾温度"

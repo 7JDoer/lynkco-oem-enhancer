@@ -278,7 +278,7 @@ object TripDataReader {
 
     /** 造一个 `ITripListener` 代理。 */
     private fun newListener(iface: Class<*>): Any =
-        Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { _, method, args ->
+        Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { proxyObj, method, args ->
             when (method.name) {
                 "onAvgEnergyInfoUpdate" -> {
                     val avg = args?.getOrNull(0)
@@ -294,6 +294,7 @@ object TripDataReader {
                             "avgEle" to e,
                         )
                     }
+                    null
                 }
                 "onDrivingInfoUpdate" -> {
                     val d = args?.getOrNull(0)
@@ -303,9 +304,13 @@ object TripDataReader {
                         callDouble(d, "getTripFuelConsumption")?.let { tripFuel.set(it) }
                         callDouble(d, "getTripEleConsumption")?.let { tripEle.set(it) }
                     }
+                    null
                 }
+                "hashCode" -> System.identityHashCode(proxyObj)
+                "equals" -> (args?.firstOrNull() === proxyObj)
+                "toString" -> "CarDeskTripListener"
+                else -> null
             }
-            null
         }
 
     /**

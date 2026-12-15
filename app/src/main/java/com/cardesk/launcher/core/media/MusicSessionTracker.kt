@@ -1890,7 +1890,8 @@ class MusicSessionTracker private constructor() {
             state.state == PlaybackState.STATE_STOPPED ||
             state.state == PlaybackState.STATE_NONE
 
-        val duration = c.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+        val duration = current?.durationMs?.takeIf { it > 0L }
+            ?: (c.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L)
         // 位置解析（抽成纯逻辑 `PlaybackPositionTracker`）：
         // 「会话上报的位置 + 从锚点经过的时间」，并处理**会话没给位置**（-1）的情况。
         val position = positionTracker.resolve(observed, now, observedPlaying, duration)

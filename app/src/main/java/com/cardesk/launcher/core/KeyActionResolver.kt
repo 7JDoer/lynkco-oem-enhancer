@@ -13,7 +13,7 @@ package com.cardesk.launcher.core
  * ## 为什么单独抽出来
  *
  * 这一层**不碰任何 Android API** ⇒ 可以直接 JVM 单测；
- * 而真正去写车控（切驾驶模式 / 开 360）在 `ui/KeyActionExecutor`，
+ * 而真正去写车控（切驾驶模式 / 唤起语音助手）在 `ui/KeyActionExecutor`，
  * 那边要车机通道，测不了。
  */
 object KeyActionResolver {

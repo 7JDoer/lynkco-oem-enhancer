@@ -118,7 +118,74 @@ data class VehicleInfo(
 
     /** 行程1 平均油耗（L/100km）；读不到为 null。 */
     val trip1AvgFuel: Double? = null,
-)
+) {
+    /**
+     * 内容等价判断：正确比较 `FloatArray`/`BooleanArray` 内容与 `NaN == NaN`，
+     * 避免默认 `data class equals` 按数组引用判不等导致每 2s 轮询全量重绘。
+     */
+    fun sameContentAs(other: VehicleInfo): Boolean {
+        if (this === other) return true
+        return floatSame(ambientTemp, other.ambientTemp) &&
+            rangeKm == other.rangeKm &&
+            odometerKm == other.odometerKm &&
+            speedKmh == other.speedKmh &&
+            gear == other.gear &&
+            driveModeLabel == other.driveModeLabel &&
+            driveModeRaw == other.driveModeRaw &&
+            floatArraySame(tires, other.tires) &&
+            fuelPercent == other.fuelPercent &&
+            nullableFloatSame(fuelLiters, other.fuelLiters) &&
+            source == other.source &&
+            doorsClosed == other.doorsClosed &&
+            doorsAllClosed == other.doorsAllClosed &&
+            hoodClosed == other.hoodClosed &&
+            trunkClosed == other.trunkClosed &&
+            boolArraySame(windowsOpen, other.windowsOpen) &&
+            windowsAllClosed == other.windowsAllClosed &&
+            avgFuelConsumption == other.avgFuelConsumption &&
+            nullableFloatSame(batteryVoltage, other.batteryVoltage) &&
+            batteryEnergyLevel == other.batteryEnergyLevel &&
+            aqiIndoor == other.aqiIndoor &&
+            pm25Indoor == other.pm25Indoor &&
+            maintenanceKm == other.maintenanceKm &&
+            ignitionState == other.ignitionState &&
+            oilLevelEvent == other.oilLevelEvent &&
+            brakeFluidEvent == other.brakeFluidEvent &&
+            coolantWarnEvent == other.coolantWarnEvent &&
+            fuelLowWarnEvent == other.fuelLowWarnEvent &&
+            tripFuelConsumption == other.tripFuelConsumption &&
+            tripKm == other.tripKm &&
+            tripDurationMs == other.tripDurationMs &&
+            trip1Km == other.trip1Km &&
+            trip1DurationMin == other.trip1DurationMin &&
+            trip1AvgFuel == other.trip1AvgFuel
+    }
+
+    private fun floatSame(a: Float, b: Float): Boolean =
+        (a.isNaN() && b.isNaN()) || a == b
+
+    private fun nullableFloatSame(a: Float?, b: Float?): Boolean =
+        when {
+            a == null && b == null -> true
+            a == null || b == null -> false
+            else -> floatSame(a, b)
+        }
+
+    private fun floatArraySame(a: FloatArray, b: FloatArray): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            if (!floatSame(a[i], b[i])) return false
+        }
+        return true
+    }
+
+    private fun boolArraySame(a: BooleanArray?, b: BooleanArray?): Boolean =
+        when {
+            a == null && b == null -> true
+            a == null || b == null -> false
+            else -> a.contentEquals(b)
+        }
+}
 
 /**
  * 车辆信号的上一次取值。

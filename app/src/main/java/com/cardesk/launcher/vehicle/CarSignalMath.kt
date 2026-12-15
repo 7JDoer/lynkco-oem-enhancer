@@ -382,6 +382,64 @@ object CarSignalMath {
     }
 
     /**
+     * 车端 `ISensor.SENSOR_TYPE_CAR_SPEED`（1048832）原始值（**m/s**）→ **km/h**。
+     *
+     * 双端反编译源码实证：
+     * - 820A `SensorPaUtil.getValue(PaNaviVehSpeed)`：`pa.data / 100.0f`（值域 `0..12500` → `0..125 m/s` = `0..450 km/h`）；
+     * - E03 `SensorPaUtil.getVehicleSpeedValuems(paSpeed, drvDes)`：`paSpeed * 0.00391`（单位 `m/s`，同文件 `getVehicleSpeedValue` 会再乘 `3.6` 才是 `km/h`）。
+     *
+     * 此前直接 `round(raw)` 把 m/s 当成了 km/h，导致车速显示偏小 3.6 倍、车速自动化条件阈值偏差。
+     *
+     * @return null 表示无效值（NaN / 负值 / 超过 125 m/s ≈ 450 km/h）
+     */
+    fun speedKmhFromSensorMs(raw: Float): Int? {
+        if (raw.isNaN() || raw.isInfinite() || raw == Float.MIN_VALUE) return null
+        if (raw < 0f || raw > 125.5f) return null
+        return Math.round(raw * 3.6f)
+    }
+
+    /**
+     * 在车机仅支持离散预设色表（如 E03 `CB_ML_ColorSetting` 的 7 个 ARGB 常量）时，
+     * 将目标 RGB 映射到 RGB 欧氏距离最近的预设 ARGB 值。
+     *
+     * @param presets `getSupportedFunctionValue(SETTING_FUNC_AMBIENCE_LIGHT_COLOR_SET)` 返回的预设色表
+     * @return 最近的预设值；色表为空时返回 null（调用方保持连续 RGB 写入）
+     */
+    fun nearestPresetColor(r: Int, g: Int, b: Int, presets: IntArray?): Int? {
+        if (presets == null || presets.isEmpty()) return null
+        val tr = r.coerceIn(0, 255)
+        val tg = g.coerceIn(0, 255)
+        val tb = b.coerceIn(0, 255)
+        var best = presets[0]
+        var bestDist = Long.MAX_VALUE
+        for (p in presets) {
+            val pr = (p ushr 16) and 0xFF
+            val pg = (p ushr 8) and 0xFF
+            val pb = p and 0xFF
+            // 加权红绿蓝人眼感知近似距离（redmean）
+            val rMean = (tr + pr) / 2L
+            val dr = (tr - pr).toLong()
+            val dg = (tg - pg).toLong()
+            val db = (tb - pb).toLong()
+            val dist = ((512L + rMean) * dr * dr shr 8) + 4L * dg * dg + ((767L - rMean) * db * db shr 8)
+            if (dist < bestDist) {
+                bestDist = dist
+                best = p
+            }
+        }
+        return best
+    }
+
+    /** `car_signal` 挡位信号（`29693`）映射：`1`=D、`2`=R、`3`=N、`0/4`=P。 */
+    fun gearFromSignal(raw: Int?): Char? = when (raw) {
+        1 -> 'D'
+        2 -> 'R'
+        3 -> 'N'
+        0, 4 -> 'P'
+        else -> null
+    }
+
+    /**
      * 由**本行程油耗**反解出平均油耗（L/100km）。
      *
      * ## 为什么要反解，而不是直接拿行程油耗顶

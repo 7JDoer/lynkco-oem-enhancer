@@ -231,14 +231,21 @@ object ArtworkStore {
      * 不处理的话这一路会静默失败（`runCatching` 吞掉 → 返回空串 → 仪表还是没图）。
      */
     private fun compressJpeg(bitmap: Bitmap): ByteArray? = runCatching {
-        val soft = if (bitmap.config == Bitmap.Config.HARDWARE) {
+        val isHw = bitmap.config == Bitmap.Config.HARDWARE
+        val soft = if (isHw) {
             bitmap.copy(Bitmap.Config.ARGB_8888, false)
         } else {
             bitmap
         } ?: return null
-        val out = ByteArrayOutputStream()
-        if (!soft.compress(Bitmap.CompressFormat.JPEG, 85, out)) return null
-        out.toByteArray()
+        try {
+            val out = ByteArrayOutputStream()
+            if (!soft.compress(Bitmap.CompressFormat.JPEG, 85, out)) return null
+            out.toByteArray()
+        } finally {
+            if (isHw && soft !== bitmap && !soft.isRecycled) {
+                soft.recycle()
+            }
+        }
     }.getOrNull()
 
     /**

@@ -244,15 +244,22 @@ object AdaptapiTpms {
     private fun registerConnectWatcher(instance: Any) {
         runCatching {
             val watcherIface = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
-            val proxy = Proxy.newProxyInstance(watcherIface.classLoader, arrayOf(watcherIface)) { _, method, _ ->
+            val proxy = Proxy.newProxyInstance(watcherIface.classLoader, arrayOf(watcherIface)) { proxyObj, method, args ->
                 when (method.name) {
                     "onConnected" -> {
                         Logx.i(LogTags.SIGNAL, "TPMS 车机服务已连接")
                         init()
+                        null
                     }
-                    "onDisConnected" -> Logx.w(LogTags.SIGNAL, "TPMS 车机服务断开")
+                    "onDisConnected" -> {
+                        Logx.w(LogTags.SIGNAL, "TPMS 车机服务断开")
+                        null
+                    }
+                    "hashCode" -> System.identityHashCode(proxyObj)
+                    "equals" -> (args?.firstOrNull() === proxyObj)
+                    "toString" -> "CarDeskTpmsConnectWatcher"
+                    else -> null
                 }
-                null
             }
             instance.javaClass.methods.firstOrNull {
                 it.name == "registerConnectWatcher" && it.parameterCount == 1
@@ -356,20 +363,26 @@ object AdaptapiTpms {
     private fun registerMonitor(t: Any) {
         runCatching {
             val monitorIface = Class.forName("com.ecarx.xui.adaptapi.tpms.TPMS\$ITireStateMonitor")
-            val proxy = Proxy.newProxyInstance(monitorIface.classLoader, arrayOf(monitorIface)) { _, method, args ->
-                if (method.name == "onTireStateChanged") {
-                    val pos = args?.getOrNull(0) as? Int ?: 0
-                    val state = args?.getOrNull(1)
-                    val index = POS_TO_INDEX[pos]
-                    if (index != null && state != null) {
-                        readPressure(state)?.let { p ->
-                            val cur = pressures?.copyOf() ?: FloatArray(4) { Float.NaN }
-                            cur[index] = p
-                            publish(cur)
+            val proxy = Proxy.newProxyInstance(monitorIface.classLoader, arrayOf(monitorIface)) { proxyObj, method, args ->
+                when (method.name) {
+                    "onTireStateChanged" -> {
+                        val pos = args?.getOrNull(0) as? Int ?: 0
+                        val state = args?.getOrNull(1)
+                        val index = POS_TO_INDEX[pos]
+                        if (index != null && state != null) {
+                            readPressure(state)?.let { p ->
+                                val cur = pressures?.copyOf() ?: FloatArray(4) { Float.NaN }
+                                cur[index] = p
+                                publish(cur)
+                            }
                         }
+                        null
                     }
+                    "hashCode" -> System.identityHashCode(proxyObj)
+                    "equals" -> (args?.firstOrNull() === proxyObj)
+                    "toString" -> "CarDeskTireStateMonitor"
+                    else -> null
                 }
-                null
             }
             t.javaClass.methods.firstOrNull {
                 it.name == "registerTireStateMonitor" && it.parameterCount == 1

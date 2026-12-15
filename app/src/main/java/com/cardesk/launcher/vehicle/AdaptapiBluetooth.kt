@@ -345,16 +345,16 @@ object AdaptapiBluetooth {
                         callbackConnected = connected
                         main.post { onConnectionChanged?.invoke(connected) }
                     }
+                    null
                 }
                 // `java.lang.reflect.Proxy` 会把 Object 的三个方法也转交给 handler。
                 // 厂商 SDK 很可能拿回调对象当 key 用（`hashCode()`），
                 // 返回 null 会被拆箱成 int ⇒ NPE，注册链路直接挂掉。
-                // 与 `SystemStatusSampler` 里热点回调踩的是同一个坑。
                 "hashCode" -> System.identityHashCode(proxyObj)
                 "equals" -> (args?.firstOrNull() === proxyObj)
                 "toString" -> "CarDeskBtWatcher"
+                else -> null
             }
-            null
         }
         val proxy = runCatching {
             Proxy.newProxyInstance(watcherCls.classLoader, arrayOf(watcherCls), handler)

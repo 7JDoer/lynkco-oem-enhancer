@@ -1025,30 +1025,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
             com.cardesk.launcher.core.AdbAutoStart.apply(context, com.cardesk.launcher.core.AdbAutoStart.TRIGGER_DESKTOP)
         }.onFailure { Logx.w(LogTags.SYS, "桌面启动自动 ADB 失败", it) }
         VehicleController.addObserver(vehicleObserver)
-        // 360 状态回调：只做三件事 ——
-        // 刷新导航栏 360 图标、标记「本桌面开启」、按设置切视角；
-        // **不隐藏桌面、不缩放、不打开任何自有浮窗**
-        // （画面由车机厂商的 AVM/PAC 窗口盖在 launcher 之上）。
-        VehicleController.on360State = { on ->
-            Logx.i(LogTags.CAM360, "360 状态变化（桌面不弹任何浮层）", "on" to on)
-            // —— BUG-20261202-02：360 **退出**这一下顺手给画中画补一次唤醒 ——
-            //
-            // 用户报：倒车 360 退出 / 偏航重算之后导航画中画白屏（夜间黑屏），
-            // 要点全屏再返回才恢复。360 的画面是厂商窗口盖在桌面之上，
-            // 桌面生命周期收不到任何回调 —— 但「360 退出」这个事件本身是免费的。
-            // 用它补一次轻量唤醒（重绑输出面 + 聚焦承载栈，不重启应用、不重发 Intent），
-            // 承载应用就不用等看门狗那 12 秒才发现自己该重画。
-            //
-            // 去重与冷却都在 [PipSurface.onExternalOverlayState] 里
-            // （车机通道每轮询都会回调一次，`on=false` 是常态，不能每次都动）。
-            if (::navPage.isInitialized) {
-                runCatching { navPage.pip.onExternalOverlayState(on) }
-                    .onFailure { Logx.w(LogTags.NAV_UI, "360 状态变化后唤醒画中画失败", it) }
-                runCatching { navPage.pipSecondary.onExternalOverlayState(on) }
-                    .onFailure { Logx.w(LogTags.NAV_UI, "360 状态变化后唤醒副画中画失败", it) }
-            }
-            refresh()
-        }
         // 车身状态（车门 / 引擎盖 / 后备箱）变化：立刻刷新车况卡。
         //
         // 是事件驱动的（信号一变就 publishBodyState）
@@ -1155,15 +1131,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
             Logx.i(LogTags.ALT, "启动海拔采集")
         }.onFailure { Logx.w(LogTags.ALT, "启动海拔采集失败", it) }
         mark("svc:altitude")
-
-        // 360 环影联动：订阅挡位 / 雷达图形信号，按「设置 → 360 环影」里的配置
-        // 自动开环影并切视角（倒车 / R→D / D 挡 / 转向灯 / N·P 关闭 / 雷达触发）。
-        // 放在 startServices 而不是 init：它要往车机注册属性监听，属于「重活」。
-        runCatching {
-            com.cardesk.launcher.vehicle.Camera360Link.start(context.applicationContext, prefs)
-            Logx.i(LogTags.CAM360, "启动 360 联动")
-        }.onFailure { Logx.w(LogTags.CAM360, "启动 360 联动失败", it) }
-        mark("svc:camera360")
 
         // 车模资源包自动补齐：本地已齐 ⇒ 一个请求都不发；不齐（首次安装 / 数据被清）才去
         // 远端一次性把全部车型拉下来，失败每 5 分钟静默重试，装好后让解码缓存失效。
@@ -1741,7 +1708,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
             onSeatVent = { VehicleController.cycleSeat(HvacIds.ZONE_DRIVER, false) }
             onMaxFan = { VehicleController.toggleMaxFan() }
             onOpenHvac = { toggleClimate() }
-            onOpen360 = { showCam() }
             onWallpaperDot = wallpaper
             // 首页：弹层在媒体卡**上方**（用户第10条）。
             onOpenSourceMenu = {
@@ -1855,14 +1821,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
             carried.secondary?.let { carried ->
                 navPage.pipSecondary.adoptContent(carried.view, carried.pkg, carried.host)
             }
-            // BUG-20261202-02（验收阻断项 1）：换肤 / 切日夜会 new 出一整套新的 [PipSurface]，
-            // 它的「外部覆盖层状态」是空的。如果这一刻 **360 正开着**：
-            //   · 看门狗不会被拦住（覆盖层期间照常采样自愈 → 干扰倒车影像、提前耗尽自愈配额）；
-            //   · 360 退出时也认不出「真退出」（wasOn=null），不会补唤醒。
-            // 所以重建后把当前 360 状态同步过去（只补状态，不排唤醒 —— 重建本身不该抢焦点）。
-            val camera360On = runCatching { VehicleController.is360On }.getOrDefault(false)
-            navPage.pip.adoptExternalOverlayState(camera360On)
-            navPage.pipSecondary.adoptExternalOverlayState(camera360On)
         }
         // 抽屉是**浮层**，不是整页
         mark("build:navPage")
@@ -1944,7 +1902,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
             // 媒体卡左右滑动切歌
             onMediaNext = { MusicController.get().next(); refresh() }
             onMediaPrev = { MusicController.get().previous(); refresh() }
-            on360 = { showCam() }
             // 点媒体卡的封面 / 歌名区 → 拉起**当前正在使用的**音乐 App。
             //
             // 原来这里是 `onMediaTap = { showPage(PAGE_NAV) }`（跳我们自己的第二页音乐卡），
@@ -2331,7 +2288,7 @@ class LauncherView(context: Context) : FrameLayout(context) {
      *
      * 动作来自 `MainActivity.EXTRA_ACTION`（见 `MainActivity.onNewIntent`），
      * 取值与契约一致：`drawer` / `apps` / `climate` / `split` / `split_long` /
-     * `camera360` / `media`。
+     * `media`。
      */
     fun handleGlobalDockAction(action: String) {
         Logx.event(LogTags.DOCK, "全局 Dock 回桌面动作", "action" to action)
@@ -2349,7 +2306,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
                 if (vehiclePage != null) showPage(PAGE_NAV) else showPage(nextPage(page))
             }
             com.cardesk.launcher.MainActivity.ACTION_SPLIT_LONG -> toggleDualPip()
-            com.cardesk.launcher.MainActivity.ACTION_CAMERA360 -> showCam()
             com.cardesk.launcher.MainActivity.ACTION_RECENTS -> showRecents()
             com.cardesk.launcher.MainActivity.ACTION_SETTINGS -> showSettings()
             else -> when {
@@ -2855,7 +2811,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
                         toast(if (ok) "已请求分屏启动" else "分屏启动失败：应用不可用")
                     }
                 }
-                "camera_360" -> showCam()
                 "media" -> showPage(PAGE_NAV)
                 "lyric" -> showPage(PAGE_NAV)
                 "hvac_power" -> VehicleController.togglePower()
@@ -3595,56 +3550,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
     }
 
     /**
- * 打开 360 环影。
- *
- * **不打开任何自有浮层**：360 的画面是车机厂商的 AVM/PAC 窗口盖在 launcher 之上
- * （本应用是 HOME，没有 Activity 跳转 / WindowManager 操作 /
- * 画中画调用，全 APK 也 grep 不到 Camera2 / SurfaceTexture。
- * 所以桌面这边只做两件事：
- *
- * - 「启用 360 环影增强」开着 → 打开 PAC，并按设置里的「按键视角」切视角
- *   （→ `openOrSwitch(keyView, true)`）
- * - 增强关着 → 只打开 PAC，不切视角（feature off 分支）。
- *
- * 注意那个开关的语义是「**增强**（按键与档位联动环影视角）」，
- * 不是 360 的总开关 —— 关掉它 360 依然能开，只是不再联动切视角。
- */
-private fun showCam() {
-    Logx.event(LogTags.CAM360, "打开 360 环影")
-    val ok = VehicleController.set360(true)
-    if (!ok) {
-        // 写入失败时 VehicleController 内部已经 Toast + 记日志了，这里不重复提示
-        return
-    }
-    if (!prefs.camera360Enabled) {
-        Logx.i(LogTags.CAM360, "360 增强未启用：只打开环影，不切视角")
-        return
-    }
-    val view = prefs.camera360KeyView
-    // 只接受 0..9（-1 = 不设置）
-    if (view < 0 || view > 9) {
-        Logx.i(LogTags.CAM360, "按键视角未设置：不切视角", "view" to view)
-        return
-    }
-    VehicleController.schedule360View(view, prefs.camera360DelayMs)
-}
-
-/**
- * **切换** 360 环影（按键增强的「360环影(开关）」动作）。
- *
- * 与 [showCam] 的区别：那个是「打开」（顺带按设置切视角），
- * 这个是「开↔关」—— 关的时候直接写 `set360(false)`，不再切视角。
- */
-fun toggleCam360() {
-    if (VehicleController.is360On) {
-        Logx.event(LogTags.CAM360, "关闭 360 环影（按键增强）")
-        VehicleController.set360(false)
-        return
-    }
-    showCam()
-}
-
-    /**
      * 打开一个浮层弹窗（替换掉上一个）。
      *
      * 替换是**直接摘掉**上一个，不播退场动画 ——
@@ -3810,10 +3715,6 @@ fun toggleCam360() {
         page.onOpenClimate = {
             closeVehiclePage()
             showClimate()
-        }
-        page.onOpen360 = {
-            closeVehiclePage()
-            showCam()
         }
         page.onOpenOem = {
             closeVehiclePage()
@@ -4074,10 +3975,6 @@ fun toggleCam360() {
                 VehicleController.toggleDefrostRear()
             com.cardesk.launcher.core.SceneQuickControls.HVAC_SYNC ->
                 VehicleController.toggleSync()
-            com.cardesk.launcher.core.SceneQuickControls.CAM_360 -> {
-                toggleCam360()
-                if (::scenePage.isInitialized) scenePage.quickCam360On = VehicleController.is360On
-            }
             com.cardesk.launcher.core.SceneQuickControls.WINDOWS_CLOSE -> {
                 val handled = runCatching { VehicleController.gateway.setWindowsOpen(false) }.getOrDefault(false)
                 if (handled) {
@@ -6920,7 +6817,6 @@ fun toggleCam360() {
         scenePage.fuelPercent = info.fuelPercent
         statusBar.fuelPercent = info.fuelPercent ?: ShellStatusBar.FUEL_UNKNOWN_VALUE
         lastVehicleInfo = info
-        scenePage.quickCam360On = VehicleController.is360On
         scenePage.quickAmbientOn = prefs.ambientEnabled
         scenePage.quickHotspotOn = runCatching {
             com.cardesk.launcher.core.HotspotController.isEnablingOrEnabled(context)
@@ -7593,10 +7489,6 @@ fun toggleCam360() {
         if (servicesStarted) {
             runCatching { com.cardesk.launcher.core.AltitudeDesk.start(context.applicationContext) }
         }
-        // 360 联动同理（detach 时 stop 过；start 内部有幂等与在途去抖）。
-        if (servicesStarted) {
-            runCatching { com.cardesk.launcher.vehicle.Camera360Link.start(context.applicationContext, prefs) }
-        }
         // 车模自动补齐同理（detach 时 stop 过；start 幂等、失败重试会重新挂上）。
         if (servicesStarted) {
             runCatching { com.cardesk.launcher.core.car3d.CarModelAutoSync.start(context.applicationContext) }
@@ -7653,7 +7545,6 @@ fun toggleCam360() {
         navGuideSource?.stop()
         com.cardesk.launcher.core.AltitudeDesk.onChanged = null
         com.cardesk.launcher.core.AltitudeDesk.stop()
-        com.cardesk.launcher.vehicle.Camera360Link.stop()
         com.cardesk.launcher.core.car3d.CarModelAutoSync.onUpdated = null
         com.cardesk.launcher.core.car3d.CarModelAutoSync.stop()
         com.cardesk.launcher.ui.OemKeyRegistry.stop(context.applicationContext)
@@ -7671,7 +7562,6 @@ fun toggleCam360() {
         // 车机昼夜回调不再往已销毁的视图派发
         com.cardesk.launcher.vehicle.AdaptapiDayNight.detach()
         VehicleController.removeObserver(vehicleObserver)
-        VehicleController.on360State = null
         VehicleController.onBodyStateChanged = null
         navPage.pip.release("detached")
         navPage.pipSecondary.release("detached")

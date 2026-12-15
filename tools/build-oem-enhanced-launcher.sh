@@ -57,6 +57,12 @@ OEM_DOCK_HEIGHT_DP="${OEM_DOCK_HEIGHT_DP:-112}"
 OEM_DOCK_RRO_ASSET="${OEM_DOCK_RRO_ASSET:-}"
 OEM_DOCK_RRO_PKG="${OEM_DOCK_RRO_PKG:-}"
 OEM_DOCK_RRO_VERSION="${OEM_DOCK_RRO_VERSION:-0}"
+OEM_SYSTEMUI_PLUGIN_ASSET="${OEM_SYSTEMUI_PLUGIN_ASSET:-}"
+OEM_SYSTEMUI_PLUGIN_PKG="${OEM_SYSTEMUI_PLUGIN_PKG:-}"
+OEM_SYSTEMUI_PLUGIN_VERSION="${OEM_SYSTEMUI_PLUGIN_VERSION:-0}"
+OEM_MEDIACENTER_ASSET="${OEM_MEDIACENTER_ASSET:-}"
+OEM_MEDIACENTER_PKG="${OEM_MEDIACENTER_PKG:-}"
+OEM_MEDIACENTER_VERSION="${OEM_MEDIACENTER_VERSION:-0}"
 if [[ -z "$OUT_APK" ]]; then
   if [[ "$TARGET" == "820a" ]]; then
     OUT_APK="$CARDESK_DIR/dist/ecarx.launcher3-oem-enhanced.apk"
@@ -81,6 +87,12 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     -PoemDockRroAsset="$OEM_DOCK_RRO_ASSET" \
     -PoemDockRroPkg="$OEM_DOCK_RRO_PKG" \
     -PoemDockRroVersion="$OEM_DOCK_RRO_VERSION" \
+    -PoemSystemUiPluginAsset="$OEM_SYSTEMUI_PLUGIN_ASSET" \
+    -PoemSystemUiPluginPkg="$OEM_SYSTEMUI_PLUGIN_PKG" \
+    -PoemSystemUiPluginVersion="$OEM_SYSTEMUI_PLUGIN_VERSION" \
+    -PoemMediaCenterAsset="$OEM_MEDIACENTER_ASSET" \
+    -PoemMediaCenterPkg="$OEM_MEDIACENTER_PKG" \
+    -PoemMediaCenterVersion="$OEM_MEDIACENTER_VERSION" \
     --offline)
 fi
 
@@ -110,12 +122,32 @@ mkdir -p "$WORK/oem/assets" "$WORK/oem/res/drawable" "$WORK/oem/res/drawable-nod
 if [[ -d "$CARDESK_DIR/app/src/main/assets" ]]; then
   (cd "$CARDESK_DIR/app/src/main/assets" && tar --exclude='.gitignore' -cf - .) | (cd "$WORK/oem/assets" && tar -xf -)
 fi
+if [[ -z "$OEM_DOCK_RRO_ASSET" ]]; then
+  rm -f "$WORK/oem/assets/oem-dock-glass-overlay.apk" "$WORK/oem/assets/oem-dock-glass-overlay-820a.apk"
+elif [[ "$OEM_DOCK_RRO_ASSET" == "oem-dock-glass-overlay.apk" ]]; then
+  rm -f "$WORK/oem/assets/oem-dock-glass-overlay-820a.apk"
+fi
+if [[ -n "$OEM_SYSTEMUI_PLUGIN_ASSET" && "$TARGET" == "820a" ]]; then
+  echo "==> [3b/6] Building native 820A XCSystemUIPlugin (versionCode=$OEM_SYSTEMUI_PLUGIN_VERSION)..."
+  bash "$SCRIPT_DIR/build-820a-systemui-plugin.sh" \
+    --version-code "$OEM_SYSTEMUI_PLUGIN_VERSION" \
+    --out "$WORK/oem/assets/$OEM_SYSTEMUI_PLUGIN_ASSET"
+fi
+if [[ -n "$OEM_MEDIACENTER_ASSET" ]]; then
+  MC_SRC="$CARDESK_DIR/oem-base/$OEM_MEDIACENTER_ASSET"
+  if [[ -f "$MC_SRC" ]]; then
+    echo "==> [3c/6] Bundling target mediacenter plugin ($OEM_MEDIACENTER_ASSET, versionCode=$OEM_MEDIACENTER_VERSION)..."
+    cp -f "$MC_SRC" "$WORK/oem/assets/$OEM_MEDIACENTER_ASSET"
+  else
+    echo "WARN: mediacenter plugin asset not found: $MC_SRC" >&2
+  fi
+fi
 
 cp "$CARDESK_DIR/app/src/main/res/drawable/ic_cardesk.xml" "$WORK/oem/res/drawable/ic_cardesk.xml"
 cp "$CARDESK_DIR/app/src/main/res/drawable/launch_background.xml" "$WORK/oem/res/drawable/launch_background.xml"
 cp "$CARDESK_DIR/app/src/main/res/drawable-nodpi/qq_group_qr.webp" "$WORK/oem/res/drawable-nodpi/qq_group_qr.webp"
 cp "$CARDESK_DIR/app/src/main/res/mipmap-xxhdpi/ic_launcher.png" "$WORK/oem/res/drawable-nodpi/ic_cardesk_launcher.png"
-cp "$CARDESK_DIR/app/src/main/res/drawable-nodpi"/oem_widget_preview_*.png "$WORK/oem/res/drawable-nodpi/"
+cp "$CARDESK_DIR/app/src/main/res/drawable-nodpi"/oem_widget_preview_*.webp "$WORK/oem/res/drawable-nodpi/"
 
 cat > "$WORK/oem/res/layout/oem_card_widget_placeholder.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
@@ -308,6 +340,7 @@ extra_perms = [
     "android.permission.DELETE_PACKAGES",
     "android.permission.WRITE_SECURE_SETTINGS",
     "android.permission.WRITE_SETTINGS",
+    "android.permission.MODIFY_DAY_NIGHT_MODE",
     "android.permission.TETHER_PRIVILEGED",
     "android.permission.NETWORK_SETTINGS",
     "android.permission.CHANGE_NETWORK_STATE",
@@ -930,6 +963,46 @@ tree_v.write(manifest_path, encoding="utf-8", xml_declaration=True)
 print(f"    Hooked Launcher.smali + {r_name}, target={oem_target}, versionCode={ver_code} ({ver_name})")
 PY
 
+# 体积优化（梯度 1）：
+# 1) 剔除非 arm64-v8a 冗余架构库（820A/E03 实车及验证机均为纯 arm64-v8a，设 KEEP_ALL_ABIS=1 可跳过）
+if [[ -d "$WORK/oem/lib" && "${KEEP_ALL_ABIS:-0}" != "1" ]]; then
+  for abi_dir in "$WORK/oem/lib"/*; do
+    [[ -d "$abi_dir" ]] || continue
+    abi_name="$(basename "$abi_dir")"
+    if [[ "$abi_name" != "arm64-v8a" ]]; then
+      rm -rf "$abi_dir"
+    fi
+  done
+fi
+# 2) 移除 apktool.yml doNotCompress 里的 dex/so（targetSdk=28 默认 extractNativeLibs=true，DEFLATE 压缩可为 E03 省 ~2.27MB）
+if [[ -f "$WORK/oem/apktool.yml" ]]; then
+  python3 - "$WORK/oem/apktool.yml" <<'PY_YML'
+import sys, re
+p = sys.argv[1]
+lines = open(p, encoding="utf-8").read().splitlines(True)
+out = []
+in_dnc = False
+removed = 0
+for line in lines:
+    if line.startswith("doNotCompress:"):
+        in_dnc = True
+        out.append(line)
+        continue
+    if in_dnc:
+        if re.match(r"^\s*-\s+", line):
+            val = line.strip()[2:].strip().strip("'\"")
+            if val in ("dex", ".dex", "so", ".so") or val.endswith(".dex") or val.endswith(".so"):
+                removed += 1
+                continue
+        elif line.strip() and not line.startswith(" "):
+            in_dnc = False
+    out.append(line)
+open(p, "w", encoding="utf-8").writelines(out)
+if removed:
+    print(f"    Enabled DEFLATE for {removed} dex/so entries in apktool.yml")
+PY_YML
+fi
+
 echo "==> [4/6] Rebuilding patched OEM APK with apktool..."
 apktool b -o "$WORK/oem-patched.apk" "$WORK/oem" >/dev/null
 
@@ -941,7 +1014,7 @@ NEXT_IDX=2
 for f in $(ls "$WORK/dex"/classes*.dex | sort -V); do
   TARGET_NAME="classes${NEXT_IDX}.dex"
   cp "$f" "$WORK/$TARGET_NAME"
-  (cd "$WORK" && zip -q -u "$WORK/oem-patched.apk" "$TARGET_NAME")
+  (cd "$WORK" && zip -q -9 -u "$WORK/oem-patched.apk" "$TARGET_NAME")
   echo "    Added $TARGET_NAME ($(stat -f%z "$WORK/$TARGET_NAME") bytes)"
   NEXT_IDX=$((NEXT_IDX + 1))
 done

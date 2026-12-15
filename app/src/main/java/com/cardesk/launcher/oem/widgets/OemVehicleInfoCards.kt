@@ -39,7 +39,6 @@ import java.util.Locale
 class OemVehicleStateWidgetCard(
     context: Context,
     initialNight: Boolean,
-    private val onTrigger360: () -> Unit,
     private val onOpenVehicleDetail: () -> Unit,
 ) : LinearLayout(context) {
 
@@ -76,7 +75,6 @@ class OemVehicleStateWidgetCard(
     private val btnVentAll: ActionIconBtn
     private val btnCloseAll: ActionIconBtn
     private val btnDetail: ActionIconBtn
-    private val btn360: ActionIconBtn
 
     private val infoListener: (VehicleInfo) -> Unit = { info ->
         latestInfo = info
@@ -214,7 +212,7 @@ class OemVehicleStateWidgetCard(
         statusDivider = View(context)
         addView(statusDivider, LayoutParams(-1, oemDpInt(context, 1)).apply { bottomMargin = oemDpInt(context, 10) })
 
-        // 底部 4 个带图标快捷按钮
+        // 底部 3 个带图标快捷按钮
         val quickRow = LinearLayout(context).apply { orientation = HORIZONTAL }
         btnVentAll = ActionIconBtn(context, OemIcon.WINDOW_DOWN, "一键透气") {
             OemWindowController.setWindowsClosedAsync(context, closed = false) { ok ->
@@ -239,13 +237,11 @@ class OemVehicleStateWidgetCard(
             }
         }
         btnDetail = ActionIconBtn(context, OemIcon.GAUGE, "完整车况") { onOpenVehicleDetail() }
-        btn360 = ActionIconBtn(context, OemIcon.CAMERA_360, "360 环影") { onTrigger360() }
 
         val qGap = oemDpInt(context, 12)
         quickRow.addView(btnVentAll, LayoutParams(0, oemDpInt(context, 62), 1f).apply { rightMargin = qGap })
         quickRow.addView(btnCloseAll, LayoutParams(0, oemDpInt(context, 62), 1f).apply { rightMargin = qGap })
-        quickRow.addView(btnDetail, LayoutParams(0, oemDpInt(context, 62), 1f).apply { rightMargin = qGap })
-        quickRow.addView(btn360, LayoutParams(0, oemDpInt(context, 62), 1f))
+        quickRow.addView(btnDetail, LayoutParams(0, oemDpInt(context, 62), 1f))
         addView(quickRow, LayoutParams(-1, -2))
 
         applyTheme()
@@ -316,7 +312,6 @@ class OemVehicleStateWidgetCard(
         btnVentAll.applyStyle(p, active = false, iconColor = p.cool)
         btnCloseAll.applyStyle(p, active = false, iconColor = p.accent)
         btnDetail.applyStyle(p, active = false, iconColor = p.accent)
-        btn360.applyStyle(p, active = true, iconColor = p.accent)
     }
 
     private fun render(info: VehicleInfo) {
@@ -503,7 +498,12 @@ class OemVehicleStateWidgetCard(
             addView(pressureView, LayoutParams(-2, -2).apply { topMargin = oemDpInt(ctx, 4) })
         }
 
+        private var lastBgState: Int = -1
+        private var lastPalette: OemGlassPalette? = null
+
         fun applyTheme(p: OemGlassPalette) {
+            lastPalette = p
+            lastBgState = 0
             background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
             tireIcon.setColor(p.accent)
             nameView.setTextColor(p.textSub)
@@ -513,28 +513,42 @@ class OemVehicleStateWidgetCard(
 
         fun bind(kpa: Float, p: OemGlassPalette) {
             if (kpa.isNaN() || kpa <= 1f) {
-                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+                if (lastBgState != 0 || lastPalette !== p) {
+                    lastBgState = 0
+                    lastPalette = p
+                    background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+                }
                 tireIcon.setColor(p.accent)
-                pressureView.text = "-- kPa"
+                if (pressureView.text != "-- kPa") pressureView.text = "-- kPa"
                 pressureView.setTextColor(p.textMain)
-                stateView.text = "待读取"
+                if (stateView.text != "待读取") stateView.text = "待读取"
                 stateView.setTextColor(p.textSub)
                 return
             }
             val v = kpa.toInt()
-            pressureView.text = "$v kPa"
+            val pText = "$v kPa"
+            if (pressureView.text != pText) pressureView.text = pText
             val abnormal = v < 200 || v > 290
+            val nextBg = if (abnormal) 1 else 0
+            if (nextBg != lastBgState || lastPalette !== p) {
+                lastBgState = nextBg
+                lastPalette = p
+                background = if (abnormal) {
+                    oemCardBg(context, p.warmSoft, p.warmBorder, oemDp(context, 12))
+                } else {
+                    oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+                }
+            }
             if (abnormal) {
-                background = oemCardBg(context, p.warmSoft, p.warmBorder, oemDp(context, 12))
                 tireIcon.setColor(p.warm)
                 pressureView.setTextColor(p.warm)
-                stateView.text = if (v < 200) "偏低" else "偏高"
+                val sText = if (v < 200) "偏低" else "偏高"
+                if (stateView.text != sText) stateView.text = sText
                 stateView.setTextColor(p.warm)
             } else {
-                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
                 tireIcon.setColor(p.accent)
                 pressureView.setTextColor(p.textMain)
-                stateView.text = "正常"
+                if (stateView.text != "正常") stateView.text = "正常"
                 stateView.setTextColor(p.accent)
             }
         }
@@ -587,7 +601,13 @@ class OemVehicleStateWidgetCard(
             addView(valueView, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 3) })
         }
 
+        private var lastAlert: Boolean? = null
+        private var lastAlertColor: Int = 0
+        private var lastPalette: OemGlassPalette? = null
+
         fun applyTheme(p: OemGlassPalette) {
+            lastPalette = p
+            lastAlert = false
             background = oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
             iconView.setColor(p.accent)
             labelView.setTextColor(p.textSub)
@@ -595,13 +615,18 @@ class OemVehicleStateWidgetCard(
         }
 
         fun bind(value: String, color: Int, p: OemGlassPalette, alert: Boolean) {
-            valueView.text = value
+            if (valueView.text != value) valueView.text = value
             valueView.setTextColor(color)
             iconView.setColor(if (alert) color else p.accent)
-            background = if (alert) {
-                oemCardBg(context, p.warmSoft, color, oemDp(context, 10))
-            } else {
-                oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
+            if (lastAlert != alert || (alert && lastAlertColor != color) || lastPalette !== p) {
+                lastAlert = alert
+                lastAlertColor = color
+                lastPalette = p
+                background = if (alert) {
+                    oemCardBg(context, p.warmSoft, color, oemDp(context, 10))
+                } else {
+                    oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
+                }
             }
         }
     }
@@ -629,6 +654,10 @@ class OemVehicleStateWidgetCard(
         fun refreshModel() { syncCar3dPose(); invalidate() }
 
         fun updateBodyState(doors: List<Boolean?>?, windows: BooleanArray?, hood: Boolean?, trunk: Boolean?) {
+            val sameDoors = doorsClosed == doors
+            val sameWin = (windowsOpen == null && windows == null) ||
+                (windowsOpen != null && windows != null && windowsOpen.contentEquals(windows))
+            if (sameDoors && sameWin && hoodClosed == hood && trunkClosed == trunk) return
             doorsClosed = doors; windowsOpen = windows; hoodClosed = hood; trunkClosed = trunk
             syncCar3dPose(); invalidate()
         }

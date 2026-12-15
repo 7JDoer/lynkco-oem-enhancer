@@ -141,7 +141,6 @@ enum class OemIcon {
     SEAT_HEAT,
     SEAT_VENT,
     WIND,
-    CAMERA_360,
     DEFROST_FRONT,
     DEFROST_REAR,
     SNOWFLAKE,
@@ -175,6 +174,7 @@ enum class OemIcon {
     REPEAT,
     REPEAT_ONE,
     SHUFFLE,
+    SUN_MOON,
 }
 
 class OemIconView(
@@ -281,12 +281,6 @@ class OemIconView(
                 path.moveTo(px(3f), py(17.5f)); path.lineTo(px(14f), py(17.5f))
                 path.quadTo(px(16.2f), py(17.5f), px(16.2f), py(19.5f))
                 canvas.drawPath(path, strokePaint)
-            }
-            OemIcon.CAMERA_360 -> {
-                canvas.drawCircle(px(12f), py(12f), 3.2f * u, strokePaint)
-                rect.set(px(3.5f), py(4.5f), px(20.5f), py(19.5f))
-                canvas.drawArc(rect, -165f, 140f, false, strokePaint)
-                canvas.drawArc(rect, 15f, 140f, false, strokePaint)
             }
             OemIcon.DEFROST_FRONT -> {
                 path.reset()
@@ -567,6 +561,12 @@ class OemIconView(
                 path.moveTo(px(17.2f), py(14.5f)); path.lineTo(px(20f), py(17f)); path.lineTo(px(17.2f), py(19.5f))
                 canvas.drawPath(path, strokePaint)
             }
+            OemIcon.SUN_MOON -> {
+                // 简约日夜半圆对比图标（左半环 + 右半实心月弧）
+                canvas.drawCircle(px(12f), py(12f), 7.8f * u, strokePaint)
+                rect.set(px(4.2f), py(4.2f), px(19.8f), py(19.8f))
+                canvas.drawArc(rect, -90f, 180f, true, fillPaint)
+            }
         }
     }
 }
@@ -591,6 +591,10 @@ class OemHeaderBadge(
     fun applyPalette(p: OemGlassPalette) {
         background = oemPillBg(p.accentSoft, oemDp(context, 10))
         iconView.setColor(p.accent)
+    }
+
+    fun setIcon(icon: OemIcon) {
+        iconView.setIcon(icon)
     }
 }
 

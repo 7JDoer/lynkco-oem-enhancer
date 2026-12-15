@@ -12,7 +12,7 @@ import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.Palettes
 
 /**
- * 底部 Dock：空调 / 360 / 车辆 / 应用 / 设置 五个入口。
+ * 底部 Dock：空调 / 车辆 / 应用 / 设置 四个入口。
  * 高度按。
  */
 class DockView(context: Context) : View(context) {
@@ -32,8 +32,8 @@ class DockView(context: Context) : View(context) {
 
     var onItem: ((Int) -> Unit)? = null
 
-    private val labels = arrayOf("空调", "360", "车辆", "应用", "设置")
-    private val tiles = Array(5) { RectF() }
+    private val labels = arrayOf("空调", "车辆", "应用", "设置")
+    private val tiles = Array(4) { RectF() }
     private var pressed = -1
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -58,12 +58,12 @@ class DockView(context: Context) : View(context) {
 
         val tileW = 224f
         val gap = 26f
-        val total = tileW * 5 + gap * 4
+        val total = tileW * labels.size + gap * (labels.size - 1)
         val startX = (w - total) / 2f
         val top = 22f
         val bottom = h - 22f
 
-        for (i in 0 until 5) {
+        for (i in labels.indices) {
             val left = startX + i * (tileW + gap)
             tiles[i].set(left, top, left + tileW, bottom)
             val active = i == highlight
@@ -105,7 +105,7 @@ class DockView(context: Context) : View(context) {
     }
 
     private fun hit(x: Float, y: Float): Int {
-        for (i in 0 until 5) if (tiles[i].contains(x, y)) return i
+        for (i in tiles.indices) if (tiles[i].contains(x, y)) return i
         return -1
     }
 
@@ -124,12 +124,7 @@ class DockView(context: Context) : View(context) {
                 paint.style = Paint.Style.FILL
                 canvas.drawCircle(cx, cy, 3f, paint)
             }
-            1 -> { // 相机
-                canvas.drawRoundRect(RectF(cx - 18f, cy - 11f, cx + 18f, cy + 13f), 5f, 5f, paint)
-                paint.style = Paint.Style.FILL
-                canvas.drawCircle(cx, cy + 1f, 6f, paint)
-            }
-            2 -> { // 车
+            1 -> { // 车
                 paint.style = Paint.Style.FILL
                 canvas.drawRoundRect(RectF(cx - 20f, cy - 4f, cx + 20f, cy + 10f), 6f, 6f, paint)
                 canvas.drawRoundRect(RectF(cx - 11f, cy - 12f, cx + 11f, cy + 2f), 6f, 6f, paint)
@@ -137,7 +132,7 @@ class DockView(context: Context) : View(context) {
                 canvas.drawCircle(cx - 11f, cy + 12f, 5f, paint)
                 canvas.drawCircle(cx + 11f, cy + 12f, 5f, paint)
             }
-            3 -> { // 应用
+            2 -> { // 应用
                 paint.style = Paint.Style.FILL
                 for (r in 0 until 2) for (c in 0 until 2) {
                     canvas.drawRoundRect(

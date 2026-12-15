@@ -36,7 +36,7 @@ import com.cardesk.launcher.vehicle.VehicleController
  * | 识别 | `core/OemKeyGesture.kt` | 方控广播通道的纯状态机（单击/长按事件流 → 单击/双击/长按） |
  * | 协议 | `core/OemKeyProtocol.kt` | 方控广播的 action / extra / 键码（含车机私有码） |
  * | 解析 | `core/KeyActionResolver.kt` | 「哪个键、哪种手势」→ 「做什么动作」 |
- * | **执行** | **本类** | 真的去切驾驶模式 / 开 360 / 唤起语音助手 |
+ * | **执行** | **本类** | 真的去切驾驶模式 / 唤起语音助手 |
  *
  * ## ⚠️ 为什么单击要延迟
  *
@@ -47,8 +47,6 @@ import com.cardesk.launcher.vehicle.VehicleController
 class KeyActionExecutor(
     private val context: Context,
     private val prefs: Prefs,
-    /** 切换 360 环影（开↔关）。 */
-    private val onToggle360: () -> Unit,
     /** 切换导航投屏（本机不支持时为 null）。 */
     private val onToggleNaviCast: (() -> Unit)? = null,
 ) {
@@ -435,7 +433,6 @@ class KeyActionExecutor(
         onExecuted?.invoke(action, source)
         when (action.action) {
             Prefs.ACTION_DRIVE_MODE -> switchDriveMode(action.driveMode, source)
-            Prefs.ACTION_360_TOGGLE -> toggle360(source)
             Prefs.ACTION_VOICE_ASSIST -> launchOemVoice(source)
             Prefs.ACTION_DIM_NAVI_CAST_TOGGLE -> toggleNaviCast(source)
             else -> Logx.w(LogTags.KEYS, "按键增强：未知动作", "source" to source, "action" to action.action)
@@ -465,12 +462,6 @@ class KeyActionExecutor(
                 Toast.makeText(context, message.ifEmpty { "驾驶模式切换失败" }, Toast.LENGTH_SHORT).show()
             }
         }
-    }
-
-    /** 切换 360 环影。 */
-    private fun toggle360(source: String) {
-        Logx.i(LogTags.KEYS, "按键增强：切换 360", "source" to source, "current" to VehicleController.is360On)
-        onToggle360()
     }
 
     /**

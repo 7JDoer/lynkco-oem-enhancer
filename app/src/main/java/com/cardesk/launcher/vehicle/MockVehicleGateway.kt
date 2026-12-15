@@ -24,7 +24,6 @@ class MockVehicleGateway(
 
     override val id: String = "mock"
     override val displayName: String = "模拟车辆"
-    override var on360State: ((Boolean) -> Unit)? = null
 
     /**
      * 模拟的启停状态（`1` = 开着，`0` = 关闭）。
@@ -39,7 +38,6 @@ class MockVehicleGateway(
     private val listeners = CopyOnWriteArrayList<(Int, Int, Int) -> Unit>()
     private var car = HvacState()
     private var connected = false
-    private var pacOn = false
 
     /** 模拟环境数据，供桌面卡片使用 */
     var simAmbientTemp: Float = 26.5f
@@ -158,11 +156,6 @@ class MockVehicleGateway(
             "value" to value,
         )
         car = reduce(car, func, zone, value)
-        if (func == HvacIds.FUNC_360) {
-            pacOn = value != 0
-            main.post { on360State?.invoke(pacOn) }
-            return true
-        }
         // 模拟总线延迟后回显给订阅方
         main.postDelayed({ listeners.forEach { it(func, zone, value) } }, 120L)
         return true

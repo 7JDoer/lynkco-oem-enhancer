@@ -125,7 +125,6 @@ class DockBarView(context: Context) : View(context) {
     var onHome: (() -> Unit)? = null
     var onApps: (() -> Unit)? = null
     var onSplit: (() -> Unit)? = null
-    var on360: (() -> Unit)? = null
 
     /**
      * 媒体卡**封面 / 歌名区**被点（拉起对应音乐 App）。
@@ -549,7 +548,6 @@ class DockBarView(context: Context) : View(context) {
             DockOrder.ITEM_HOME -> drawHome(canvas, left, cy)
             DockOrder.ITEM_APPS -> drawApps(canvas, cx, cy)
             DockOrder.ITEM_SPLIT -> drawSplit(canvas, cx, cy)
-            DockOrder.ITEM_360 -> draw360(canvas, cx, cy)
             DockOrder.ITEM_MEDIA -> drawMedia(canvas, left, cy - MEDIA_H / 2f, w, MEDIA_H)
             DockOrder.ITEM_POWER -> drawPower(canvas, cx, cy)
             DockOrder.ITEM_TEMP_DRIVER -> drawTempPill(canvas, left, cy, w, passenger = false)
@@ -618,10 +616,10 @@ class DockBarView(context: Context) : View(context) {
     }
 
     // ================================================================
-    // 左段：返回 / 首页 / 网格 / 分屏 / 360
+    // 左段：返回 / 首页 / 网格 / 分屏
     // ================================================================
 
-    /** 返回键（最左侧：简洁向左折线箭头，与网格 / 分屏 / 360 同 72×72 命中区）。 */
+    /** 返回键（最左侧：简洁向左折线箭头，与网格 / 分屏同 72×72 命中区）。 */
     private fun drawBack(canvas: Canvas, cx: Float, cy: Float) {
         withPress(canvas, "back", cx, cy) {
             stroke.color = DOCK_WHITE
@@ -680,23 +678,6 @@ class DockBarView(context: Context) : View(context) {
             canvas.drawRoundRect(r, 6f, 6f, stroke)
         }
         registerIconHit("split", cx, cy, NAV_TILE)
-    }
-
-    /** 360 键（画板：圆角框 + 「360」字，无底板）。 */
-    private fun draw360(canvas: Canvas, cx: Float, cy: Float) {
-        withPress(canvas, "360", cx, cy) {
-            // 圆角 10、1.8px 描边：日间模式下这层浅蓝在白底上看不见，沿用主题弱文字色。
-            stroke.color = DOCK_WHITE
-            stroke.strokeWidth = 2.6f
-            r.set(cx - 28f, cy - 20f, cx + 28f, cy + 20f)
-            canvas.drawRoundRect(r, 14f, 14f, stroke)
-            text.color = stroke.color
-            text.textSize = 22f
-            text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            text.textAlign = Paint.Align.CENTER
-            canvas.drawText("360", cx, cy + 8f, text)
-        }
-        registerIconHit("360", cx, cy, NAV_TILE)
     }
 
     /**
@@ -1406,7 +1387,6 @@ class DockBarView(context: Context) : View(context) {
         "home" -> "首页"
         "apps" -> "应用"
         "split" -> "分屏"
-        "360" -> "360"
         "media" -> "媒体卡"
         "play" -> "播放键"
         "power" -> "电源"
@@ -1744,7 +1724,6 @@ class DockBarView(context: Context) : View(context) {
                         "home" -> onHome?.invoke()
                         "apps" -> (onAppsDrawer ?: onApps)?.invoke()
                         "split" -> onSplit?.invoke()
-                        "360" -> on360?.invoke()
                         "play" -> onPlay?.invoke()
                         "power" -> onPower?.invoke()
                         "fan" -> onFan?.invoke()
@@ -1911,15 +1890,9 @@ class DockBarView(context: Context) : View(context) {
         const val HOME_SIZE = 72f
         const val HOME_RADIUS = 20f
 
-        /**
-         * 网格 / 分屏 / 360 三枚图标键的中心 x。
-         *
-         * 三枚键从「32 左右的裸字形」改成 72×72 的键面（与首页块同尺寸），
-         * 中心随之间距 84 排开（148 / 232 / 316）。
-         */
+        /** 网格 / 分屏图标键的中心 x。 */
         const val NAV_GRID_CX = 146f
         const val NAV_SPLIT_CX = 228f
-        const val NAV_360_CX = 310f
 
         /** 图标键的键面边长（与首页块同尺寸）。 */
         const val NAV_TILE = 72f

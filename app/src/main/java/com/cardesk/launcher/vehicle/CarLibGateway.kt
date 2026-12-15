@@ -22,7 +22,6 @@ class CarLibGateway(private val context: Context) : VehicleGateway {
 
     override val id: String = VehicleGateway.CHANNEL_CARLIB
     override val displayName: String = "AOSP Car 属性通道"
-    override var on360State: ((Boolean) -> Unit)? = null
 
     private val listeners = CopyOnWriteArrayList<(Int, Int, Int) -> Unit>()
     private val main = Handler(Looper.getMainLooper())
@@ -210,19 +209,6 @@ class CarLibGateway(private val context: Context) : VehicleGateway {
         return ok
     }
 
-    /** AOSP 车机没有 360 属性（`HVAC_360_VIEW_ENABLE` 不在标准 VehiclePropertyIds 里）。 */
-    override fun set360(on: Boolean): Boolean {
-        // 排障场景：360 在这条通道上永远不可用，要明确记下来，
-        // 免得误以为「写入失败」是车机的问题。
-        Logx.w(LogTags.CAM360, "AOSP 通道不支持 360 开关", "channel" to id, "on" to on)
-        return false
-    }
-
-    override fun select360View(view: Int): Boolean {
-        Logx.w(LogTags.CAM360, "AOSP 通道不支持 360 视角切换", "channel" to id, "view" to view)
-        return false
-    }
-
     override fun lastError(): String? = lastError
 
     override fun isServiceConnected(): Boolean = connected
@@ -387,7 +373,6 @@ class CarLibGateway(private val context: Context) : VehicleGateway {
             HvacIds.SEAT_HEAT to "HVAC_SEAT_TEMPERATURE",
             HvacIds.SEAT_VENT to "HVAC_SEAT_VENTILATION",
             HvacIds.BLOWING to "HVAC_FAN_DIRECTION",
-            HvacIds.FUNC_360 to "HVAC_360_VIEW_ENABLE",
         )
 
         /** 当前固件是否带 android.car（AAOS / 多数国产车机都有）。 */
