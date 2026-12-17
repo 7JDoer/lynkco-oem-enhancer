@@ -376,6 +376,7 @@ class SettingsOverlay(
                 NavItem("cluster", "方控仪表"),
                 NavItem("tasks", "自动任务"),
                 NavItem("media", "媒体源"),
+                NavItem("xiaoka_ai", "小咔 AI 语音"),
             ),
         ),
         NavGroup(
@@ -786,12 +787,35 @@ class SettingsOverlay(
      *
      * 把它们连同 `tabView` / `paintTab` 一起删掉。
      */
+    private fun findPatchedXiaoka(): Pair<String, Long>? {
+        val pkgs = arrayOf("com.ecarx.xiaokagui", "com.ecarx.xiaoka")
+        for (pkg in pkgs) {
+            try {
+                val pi = context.packageManager.getPackageInfo(pkg, 0)
+                val vc = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    pi.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION")
+                    pi.versionCode.toLong()
+                }
+                if (vc >= 20990101L) return pkg to vc
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun isPatchedXiaokaInstalled(): Boolean = findPatchedXiaoka() != null
+
     private val activeGroups: List<NavGroup>
-        get() = if (!oemEnhancedMode) {
-            mergedGroups
-        } else {
-            mergedGroups.mapNotNull { g ->
-                val kept = g.items.filterNot { it.key in OEM_HIDDEN_KEYS }
+        get() {
+            val hasPatchedXiaoka = isPatchedXiaokaInstalled()
+            return mergedGroups.mapNotNull { g ->
+                val kept = g.items.filter { item ->
+                    val hiddenByOem = oemEnhancedMode && (item.key in OEM_HIDDEN_KEYS)
+                    val hiddenByXiaoka = (item.key == "xiaoka_ai") && !hasPatchedXiaoka
+                    !hiddenByOem && !hiddenByXiaoka
+                }
                 if (kept.isEmpty()) null else g.copy(items = kept)
             }
         }
@@ -802,6 +826,7 @@ class SettingsOverlay(
         "cluster" -> OemIcon.GAUGE
         "tasks" -> OemIcon.CALENDAR
         "media" -> OemIcon.DISC
+        "xiaoka_ai" -> OemIcon.BOLT
         "daynight" -> OemIcon.SUN_MOON
         "wallpaper" -> OemIcon.MOUNTAIN
         "lyric", "desktoplyric", "clusterlyric" -> OemIcon.PLAY
@@ -980,6 +1005,7 @@ class SettingsOverlay(
             "native" -> pageNativeSettings()
             "lyric" -> pageLyric()
             "media" -> pageMedia()
+            "xiaoka_ai" -> pageXiaokaAi()
             "diagnostics" -> pageDiagnostics()
             "restart" -> pageRestart()
             "logs" -> pageLogs()
@@ -5510,6 +5536,74 @@ class SettingsOverlay(
         hairline()
     }
 
+    /** 小咔 AI 语音配置入口（仅检测到安装修改版 com.ecarx.xiaoka versionCode>=20990101 时显示）。 */
+    private fun pageXiaokaAi() {
+        section("小咔 AI 语音（增强版）")
+        val detected = findPatchedXiaoka()
+        val isE03Pkg = detected?.first == "com.ecarx.xiaokagui"
+        val vcText = if (detected != null) {
+            val plat = if (isE03Pkg) "E03" else "820A"
+            "已安装 $plat 增强版（versionCode=${detected.second}）"
+        } else {
+            "未检测到增强版"
+        }
+        kvRow("检测状态", vcText, true)
+        kvRow("配置文件", "/sdcard/xiaoka_ai/config.json", false)
+
+        section("模型与唤醒词配置")
+        actionButton("打开小咔 AI 配置面板（含手机扫码配 Key）", primary = true, full = true) {
+            try {
+                if (isE03Pkg) {
+                    val svc = android.content.Intent().setClassName(
+                        "com.ecarx.xiaokagui",
+                        "com.ecarx.xiaoka.GUIForegroundService",
+                    )
+                    if (android.os.Build.VERSION.SDK_INT >= 26) {
+                        context.startForegroundService(svc)
+                    } else {
+                        context.startService(svc)
+                    }
+                } else {
+                    context.startService(
+                        android.content.Intent().setClassName(
+                            "com.ecarx.xiaoka",
+                            "com.ecarx.xiaoka.service.voice.XKVoiceService",
+                        ),
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+            postDelayed({
+                context.sendBroadcast(
+                    android.content.Intent("com.cardesk.xiaoka.AI_CMD").putExtra("op", "ui"),
+                )
+            }, 250L)
+            onClose?.invoke()
+        }
+        actionButton("热重载 AI 配置", primary = false, full = true) {
+            context.sendBroadcast(
+                android.content.Intent("com.cardesk.xiaoka.AI_CMD").putExtra("op", "reload"),
+            )
+            android.widget.Toast.makeText(context, "已发送配置热重载指令", android.widget.Toast.LENGTH_SHORT).show()
+        }
+        actionButton("打开原厂小咔语音设置", primary = false, full = true) {
+            try {
+                val magicPkg = if (isE03Pkg) "com.ecarx.magicbook" else "com.ecarx.xiaoka"
+                context.startActivity(
+                    android.content.Intent().apply {
+                        setClassName(magicPkg, "com.ecarx.magicbook.ui.MagicActivity")
+                        putExtra("notificationAction", "VODS_SETTING")
+                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    },
+                )
+                onClose?.invoke()
+            } catch (t: Throwable) {
+                android.widget.Toast.makeText(context, "打开失败：${t.message}", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+        note("• 唤醒小咔直接说「打开AI设置」或「配置大模型」也可随时唤出配置面板与手机扫码二维码\n• 说「进入智能模式」开启连续多轮对话，说「退下」退出")
+    }
+
     /** 系统诊断+ 平台与兼容 + 媒体来源。 */
     private fun pageDiagnostics() {
         section("设备与分支")
@@ -6359,14 +6453,23 @@ class SettingsOverlay(
                     if (!alive) return@post
                     when (result) {
                         is ApkStore.FetchResult.Ok -> {
-                            val count = result.index.items.size
+                            val targetId = com.cardesk.launcher.oem.OemTargetProfile.targetId.lowercase(java.util.Locale.ROOT)
+                            val filtered = result.index.items.filter { entry ->
+                                val hay = "${entry.file} ${entry.name} ${entry.url}".lowercase(java.util.Locale.ROOT)
+                                if (targetId == "e03") {
+                                    !hay.contains("820a") && !hay.contains("753") && !hay.contains("mediacenter_v1f")
+                                } else {
+                                    !hay.contains("e03") && !hay.contains("oem-dock-glass-overlay")
+                                }
+                            }
+                            val count = filtered.size
                             val when0 = result.index.updatedAt.take(10)
                             status.text = if (count == 0) {
                                 "状态：云端还没有应用"
                             } else {
                                 "状态：云端有 $count 个应用" + if (when0.isNotEmpty()) "（清单更新于 $when0）" else ""
                             }
-                            render(result.index.items)
+                            render(filtered)
                         }
                         is ApkStore.FetchResult.Failed -> {
                             // 拉不到清单时**不清空列表**：可能只是这一次网络抖了，
@@ -7206,29 +7309,61 @@ class SettingsOverlay(
         refreshStorage()
 
         section("一键卸载（恢复原厂桌面）")
-        kvRow("已检测增强插件", com.cardesk.launcher.oem.OemMaintenance.installedPluginSummary(context), true)
+        val pluginSummaryRow = kvRow("已检测增强插件", com.cardesk.launcher.oem.OemMaintenance.installedPluginSummary(context), true)
         val uninstallStatus = Ui.text(context, "", 16f, pal.textDim).apply {
             setLineSpacing(6f, 1f)
             visibility = View.GONE
         }
         hostCol.addView(uninstallStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8 })
         note(
-            "一键卸载将依次执行：\n" +
-                "1. 关闭并复原方控桥接、按键增强、原车最近任务、系统栏与通知监听；\n" +
-                "2. 清理增强桌面自身的缓存与配置数据；\n" +
-                "3. 卸载透明 Dock 插件（RRO）、修改版系统插件（XCSystemUIPlugin）及修改版媒体中心（ecarx.xsf.mediacenter），均回退原厂；\n" +
-                "4. 卸载增强桌面更新包，自动恢复车机原厂默认桌面版本。",
+            "「仅卸载增强插件」将卸载透明 Dock 插件（RRO）、修改版系统插件（XCSystemUIPlugin）及修改版媒体中心（ecarx.xsf.mediacenter），并保留增强桌面；\n" +
+                "「一键卸载并恢复原厂桌面」将同时复原方控/按键增强、清理增强桌面数据，并卸载增强桌面恢复原厂默认版本。",
         )
 
+        val uninstallPluginsBtn = actionButton("仅卸载增强插件（保留桌面）", primary = false, full = true) {}
         val uninstallBtn = actionButton("一键卸载并恢复原厂桌面", primary = true, full = true) {}
         uninstallBtn.background = Ui.round(0xFFD9383A.toInt(), PILL)
         uninstallBtn.setTextColor(0xFFFFFFFF.toInt())
+
+        uninstallPluginsBtn.setOnClickListener {
+            android.app.AlertDialog.Builder(context)
+                .setTitle("确认仅卸载增强插件？")
+                .setMessage("将卸载透明 Dock 插件、修改版系统插件及修改版媒体中心并恢复原厂组件，增强桌面与现有设置将保留。确定继续吗？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认卸载插件") { _, _ ->
+                    uninstallPluginsBtn.isEnabled = false
+                    uninstallPluginsBtn.alpha = 0.6f
+                    uninstallBtn.isEnabled = false
+                    uninstallBtn.alpha = 0.6f
+                    uninstallStatus.visibility = View.VISIBLE
+                    uninstallStatus.text = "正在准备卸载插件…"
+                    com.cardesk.launcher.oem.OemMaintenance.uninstallPluginsOnly(
+                        context = context,
+                        onProgress = { msg ->
+                            uninstallStatus.text = msg
+                        },
+                        onFinished = { _, msg ->
+                            uninstallStatus.text = msg
+                            pluginSummaryRow.text = com.cardesk.launcher.oem.OemMaintenance.installedPluginSummary(context)
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            uninstallPluginsBtn.isEnabled = true
+                            uninstallPluginsBtn.alpha = 1f
+                            uninstallBtn.isEnabled = true
+                            uninstallBtn.alpha = 1f
+                        },
+                    )
+                }
+                .show()
+        }
+
         uninstallBtn.setOnClickListener {
             android.app.AlertDialog.Builder(context)
                 .setTitle("确认一键卸载增强桌面？")
                 .setMessage("将复原方控/按键增强，卸载所有配套插件及增强桌面，并恢复车机原厂默认桌面。确定继续吗？")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("确认卸载") { _, _ ->
+                    uninstallPluginsBtn.isEnabled = false
+                    uninstallPluginsBtn.alpha = 0.6f
                     uninstallBtn.isEnabled = false
                     uninstallBtn.alpha = 0.6f
                     uninstallStatus.visibility = View.VISIBLE
@@ -7242,6 +7377,8 @@ class SettingsOverlay(
                             uninstallStatus.text = msg
                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                             if (!ok) {
+                                uninstallPluginsBtn.isEnabled = true
+                                uninstallPluginsBtn.alpha = 1f
                                 uninstallBtn.isEnabled = true
                                 uninstallBtn.alpha = 1f
                             }
@@ -7829,11 +7966,11 @@ class SettingsOverlay(
         const val KEY_BRIDGE_ENABLED = "session_bridge_enabled"
 
         /** 按键动作清单。 */
-        val KEY_ACTION_LABELS: List<String> = listOf("无", "切换驾驶模式", "唤起语音助手")
+        val KEY_ACTION_LABELS: List<String> = listOf("无", "切换驾驶模式", "打开 360", "唤起语音助手")
 
         /** 按键动作编码。 */
         val KEY_ACTION_VALUES: List<Int> = listOf(
-            Prefs.ACTION_NONE, Prefs.ACTION_DRIVE_MODE, Prefs.ACTION_VOICE_ASSIST,
+            Prefs.ACTION_NONE, Prefs.ACTION_DRIVE_MODE, Prefs.ACTION_360_TOGGLE, Prefs.ACTION_VOICE_ASSIST,
         )
     }
 }
