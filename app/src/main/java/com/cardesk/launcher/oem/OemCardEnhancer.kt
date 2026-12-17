@@ -2357,10 +2357,7 @@ object OemCardEnhancer {
         val refreshBtn = pillAction(ctx, "刷新") {
             val pkg = activePipPkg ?: detectAmapPackage(ctx)
             if (pkg != null) {
-                // 用户明确要它回画中画 → 「全屏」标记立刻作废，否则重建后不会搬回。
-                HostTaskMigration.clearUserFullscreen(pkg)
-                pip.release("oem_manual_refresh")
-                pip.show(pkg, "高德地图")
+                pip.manualRefresh(pkg, "高德地图")
             }
         }
         topBar.addView(refreshBtn, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpInt(ctx, 10) })
@@ -3083,6 +3080,7 @@ object OemCardEnhancer {
 
             applyTheme()
             MusicController.get().addListener(this)
+            MusicController.get().addActionStateListener(this)
         }
 
         override fun onConfigurationChanged(newConfig: Configuration?) {
@@ -3129,8 +3127,15 @@ object OemCardEnhancer {
             iconMode?.setColor(p.textSub)
         }
 
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            MusicController.get().addListener(this)
+            MusicController.get().addActionStateListener(this)
+        }
+
         fun detach() {
             MusicController.get().removeListener(this)
+            MusicController.get().removeActionStateListener(this)
         }
 
         override fun onDetachedFromWindow() {

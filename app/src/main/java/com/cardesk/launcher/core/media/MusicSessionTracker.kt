@@ -2113,6 +2113,7 @@ class MusicSessionTracker private constructor() {
     private val voiceSink = object : VoiceMediaBridge.Sink {
         override fun onSearch(query: VoiceMediaBridge.Query) {
             val ctx = appContext ?: return
+            coldPlayGen++
             val kw = query.keyword()
             val target = voiceDefaultTarget(ctx)
             Logx.i(
@@ -2140,11 +2141,29 @@ class MusicSessionTracker private constructor() {
                 "kw" to kw, "w" to query.targetPlayType, "target" to target,
             )
             if (PlayTarget.isQqTarget(target)) {
+                val wasCold = !isQqWarm()
+                val alreadyPlaying = isQqPlayingNow(target)
                 when (query.targetPlayType) {
-                    1 -> QqBroadcast.sendPage(ctx, PAGE_MY_FAVORITE, directPlay = true)
-                    2 -> QqBroadcast.sendPage(ctx, PAGE_MUSIC_HALL, directPlay = true)
+                    1 -> {
+                        val ok = QqBroadcast.sendPage(ctx, PAGE_MY_FAVORITE, directPlay = true)
+                        QqBroadcast.openSendDoor(ctx)
+                        if (ok && (wasCold || !alreadyPlaying)) {
+                            scheduleQqVoiceAutoPlay(ctx, target, page = PAGE_MY_FAVORITE, keyword = "", wasCold = wasCold)
+                        }
+                    }
+                    2 -> {
+                        val ok = QqBroadcast.sendPage(ctx, PAGE_MUSIC_HALL, directPlay = true)
+                        QqBroadcast.openSendDoor(ctx)
+                        if (ok && (wasCold || !alreadyPlaying)) {
+                            scheduleQqVoiceAutoPlay(ctx, target, page = PAGE_MUSIC_HALL, keyword = "", wasCold = wasCold)
+                        }
+                    }
                     else -> if (kw.isNotBlank()) {
-                        QqBroadcast.sendSearch(ctx, kw, directPlay = true)
+                        val ok = QqBroadcast.sendSearch(ctx, kw, directPlay = true)
+                        QqBroadcast.openSendDoor(ctx)
+                        if (ok && (wasCold || !alreadyPlaying)) {
+                            scheduleQqVoiceAutoPlay(ctx, target, page = 0, keyword = kw, wasCold = wasCold)
+                        }
                     } else {
                         voiceTransport(MediaButtonTransport.ACTION_PLAY, target)
                     }
@@ -2249,6 +2268,9 @@ class MusicSessionTracker private constructor() {
      * 其它没会话的 → 切歌走定向媒体键，播放则拉起 App。
      */
     private fun voiceTransport(action: String, target: String): Boolean {
+        if (action == MediaButtonTransport.ACTION_PAUSE || action == "stop") {
+            coldPlayGen++
+        }
         val c = controllableController()
         if (c != null && c.packageName == target) {
             return when (action) {
@@ -2348,6 +2370,99 @@ class MusicSessionTracker private constructor() {
         return launched
     }
 
+    /** QQ 音乐当前是否正在播放（会话或广播任一回报 playing=true 即视为已起播）。 */
+    private fun isQqPlayingNow(target: String): Boolean {
+        val c = controllableController()
+        if (c != null && PlayTarget.isQqTarget(c.packageName) &&
+            runCatching { c.playbackState?.state }.getOrNull() == PlaybackState.STATE_PLAYING
+        ) {
+            return true
+        }
+        val t = MusicController.get().track
+        return t != null && PlayTarget.isQqTarget(t.pkg) && t.playing
+    }
+
+    /**
+     * QQ 音乐语音直达（我喜欢 / 音乐馆 / 搜歌）冷启动续播守卫。
+     *
+     * 逆向确认：`MineFavSongFragment` / `SearchSongResultFragment` 在冷启动首次 `renderUiState`
+     * 会立刻消费掉 `direct_play` 并调用 `recyclerView.findViewHolderForAdapterPosition(0).performClick()`，
+     * 但此时 `PlayerService` / 收藏列表往往尚未就绪导致停在列表页不起播。
+     * 这里在冷启动完成后（4.5s / 7.5s）若仍未起播，重新下发一次同目标 `direct_play=true`（此时进程已热，
+     * 走 `BroadcastReceiverCenterForThird` → `AppStarterActivity.onNewIntent` 命中已加载的列表直接起播），
+     * 并在 10.5s / 13s 兜底补发 `ACTION_PLAY`；一旦检测到已在播放或用户手动暂停即立即终止。
+     */
+    private fun scheduleQqVoiceAutoPlay(
+        ctx: Context,
+        target: String,
+        page: Int,
+        keyword: String,
+        wasCold: Boolean,
+    ) {
+        val gen = ++coldPlayGen
+        val delays = if (wasCold) {
+            longArrayOf(2_200L, 4_500L, 7_500L, 10_500L, 13_000L)
+        } else {
+            longArrayOf(4_500L)
+        }
+        delays.forEachIndexed { idx, delayMs ->
+            main.postDelayed({
+                if (gen != coldPlayGen) return@postDelayed
+                QqBroadcast.openSendDoor(ctx)
+                if (isQqPlayingNow(target)) {
+                    coldPlayGen++
+                    Logx.i(
+                        LogTags.MEDIA, "QQ 语音续播守卫：已在播放，结束轮询",
+                        "page" to page, "kw" to keyword, "wasCold" to wasCold,
+                    )
+                    return@postDelayed
+                }
+                if (!wasCold) {
+                    // 热态兜底（仅一次）：列表网络慢加载错过首帧 direct_play 时重发一次
+                    val ok = if (keyword.isNotBlank()) {
+                        QqBroadcast.sendSearch(ctx, keyword, directPlay = true)
+                    } else if (page > 0) {
+                        QqBroadcast.sendPage(ctx, page, directPlay = true)
+                    } else {
+                        QqBroadcast.sendControlBroadcast(ctx, MediaButtonTransport.ACTION_PLAY)
+                    }
+                    Logx.i(
+                        LogTags.MEDIA, "QQ 语音续播守卫(热态兜底)：重发直达起播",
+                        "page" to page, "kw" to keyword, "ok" to ok,
+                    )
+                    return@postDelayed
+                }
+                when (idx) {
+                    0 -> {
+                        // 2.2s：仅开门探测，给首帧冷启动留出加载窗口
+                    }
+                    1, 2 -> {
+                        // 4.5s / 7.5s：此时 AppStarterActivity、PlayerService、MyFavManager 已完成冷启，重发同意图直达起播
+                        val ok = if (keyword.isNotBlank()) {
+                            QqBroadcast.sendSearch(ctx, keyword, directPlay = true)
+                        } else if (page > 0) {
+                            QqBroadcast.sendPage(ctx, page, directPlay = true)
+                        } else {
+                            QqBroadcast.sendControlBroadcast(ctx, MediaButtonTransport.ACTION_PLAY)
+                        }
+                        Logx.i(
+                            LogTags.MEDIA, "QQ 语音续播守卫(冷启重试)：重发直达起播",
+                            "step" to idx, "page" to page, "kw" to keyword, "ok" to ok,
+                        )
+                    }
+                    else -> {
+                        // 10.5s / 13s：最终兜底发后台 PLAY 广播
+                        val ok = QqBroadcast.sendControlBroadcast(ctx, MediaButtonTransport.ACTION_PLAY)
+                        Logx.i(
+                            LogTags.MEDIA, "QQ 语音续播守卫(冷启兜底)：补发后台 PLAY",
+                            "step" to idx, "page" to page, "kw" to keyword, "ok" to ok,
+                        )
+                    }
+                }
+            }, delayMs)
+        }
+    }
+
     /** 拉起后短轮询等待目标会话就绪并自动起播（已起播则提前结束）。 */
     private fun scheduleColdAutoPlay(
         target: String,
@@ -2355,7 +2470,11 @@ class MusicSessionTracker private constructor() {
         jimuForegroundFallback: Boolean = false,
     ) {
         val gen = ++coldPlayGen
-        val delays = longArrayOf(600L, 1_400L, 2_600L, 4_500L, 6_800L)
+        val delays = if (PlayTarget.isQqTarget(target)) {
+            longArrayOf(1_200L, 2_600L, 4_500L, 6_800L, 9_500L, 12_800L)
+        } else {
+            longArrayOf(600L, 1_400L, 2_600L, 4_500L, 6_800L)
+        }
         delays.forEachIndexed { idx, delayMs ->
             main.postDelayed({
                 if (gen != coldPlayGen) return@postDelayed
@@ -2406,12 +2525,19 @@ class MusicSessionTracker private constructor() {
                     val ctx = appContext
                     if (ctx != null) {
                         QqBroadcast.openSendDoor(ctx)
-                        if (MusicController.get().track?.pkg == target && MusicController.get().track?.playing == true) {
+                        if (isQqPlayingNow(target)) {
                             coldPlayGen++
                             Logx.i(LogTags.MEDIA, "冷启动自动起播：QQ 广播已在播放", "target" to target)
                             return@postDelayed
                         }
-                        if (idx >= 1) QqBroadcast.sendControlBroadcast(ctx, MediaButtonTransport.ACTION_PLAY)
+                        if (idx == 2 && !isQqWarm()) {
+                            // 4.5s 仍无曲目/未起播：重发一次音乐馆直达起播（防空队列时纯 PLAY 无效）
+                            val pOk = QqBroadcast.sendPage(ctx, PAGE_MUSIC_HALL, directPlay = true)
+                            Logx.i(LogTags.MEDIA, "冷启动自动起播：QQ 4.5s 仍未播，补发音乐馆直达", "ok" to pOk)
+                        } else if (idx >= 1) {
+                            val bOk = QqBroadcast.sendControlBroadcast(ctx, MediaButtonTransport.ACTION_PLAY)
+                            Logx.i(LogTags.MEDIA, "冷启动自动起播：QQ 补发后台 PLAY", "step" to idx, "ok" to bOk)
+                        }
                     }
                 } else if (jimuForegroundFallback && idx == 1) {
                     // 积木音乐后台拉起 1.4s 仍未见活跃会话（如强停后 FLAG_STOPPED 拦截首次广播）：
@@ -2963,6 +3089,7 @@ class MusicSessionTracker private constructor() {
      * @return 是否真的下发了控制命令；false = 已满足 / 没有会话且无需动作
      */
     fun setPlaying(desired: Boolean, force: Boolean = false): Boolean {
+        if (!desired) coldPlayGen++
         val c = controller
         if (c == null) {
             if (!desired) {
@@ -3185,12 +3312,19 @@ class MusicSessionTracker private constructor() {
             )
             // —— QQ 音乐车机版走它自己的三方协议 ——
             //
-            // `qqmusiccar://?action=20&m0=N` 才会**真的开始播**
-            // （广播通道的 action=0/2/3 只会把界面打开，不会播），
-            // 而且 QQ 音乐没在运行时它会自己把 App 拉起来 ——
-            // 这正是「按播放」该有的样子。
-            val viaQq = PlayTarget.isQqTarget(target) &&
-                broadcastControl?.invoke(MediaButtonTransport.ACTION_PLAY) == true
+            // 注意：`DispacherActivityForThird.gotoNextByHtmlScheme` 在冷启动（sAcounts<=1）时
+            // 没有 case 20，直接发 `qqmusiccar://?action=20&m0=0` 只会 `openQQMusic(0)` 拉起不播；
+            // 因此 QQ 处于冷态时必须走 `coldStartAndPlay`（音乐馆直达 + 后台 PLAY 轮询）。
+            val ctx = appContext
+            val viaQq = if (PlayTarget.isQqTarget(target)) {
+                if (ctx != null && !isQqWarm()) {
+                    coldStartAndPlay(ctx, target, "无会话：桌面选定QQ冷启动")
+                } else {
+                    broadcastControl?.invoke(MediaButtonTransport.ACTION_PLAY) == true
+                }
+            } else {
+                false
+            }
             if (!viaQq) {
                 // 其它播放器：先给目标发一路**定向**播放事件（有些 App 收到就会接着放），
                 // 再把它拉起来 —— 没运行时只有拉起来才谈得上「控制」。

@@ -31,6 +31,7 @@ object OemMaintenance {
 
     private const val SYSTEMUI_PLUGIN_PKG = "com.ecarx.systemui.plugin"
     private const val MEDIACENTER_PKG = "ecarx.xsf.mediacenter"
+    private const val XIAOKA_PKG = "com.ecarx.xiaoka"
     private val KNOWN_RRO_PKGS = listOf(
         "com.cardesk.oemdock.glass.overlay",
         "com.cardesk.oemdock.glass.overlay.e03",
@@ -146,28 +147,7 @@ object OemMaintenance {
                 report("正在清理增强桌面缓存与配置数据…")
                 clearEnhancerData(appCtx)
 
-                report("正在卸载透明 Dock 插件（RRO）…")
-                val rroPkgs = (KNOWN_RRO_PKGS + OemTargetProfile.dockRroPkg)
-                    .filter { it.isNotBlank() }
-                    .distinct()
-                for (rro in rroPkgs) {
-                    if (isPackageInstalled(appCtx, rro)) {
-                        disableOverlay(rro)
-                        SystemOps.uninstallPackage(appCtx, rro)
-                    }
-                }
-
-                if (isUpdatedSystemApp(appCtx, SYSTEMUI_PLUGIN_PKG)) {
-                    report("正在恢复原厂系统 Dock 插件（XCSystemUIPlugin）…")
-                    SystemOps.uninstallPackage(appCtx, SYSTEMUI_PLUGIN_PKG)
-                    Thread.sleep(600L)
-                }
-
-                if (isUpdatedSystemApp(appCtx, MEDIACENTER_PKG)) {
-                    report("正在恢复原厂媒体中心（ecarx.xsf.mediacenter）…")
-                    SystemOps.uninstallPackage(appCtx, MEDIACENTER_PKG)
-                    Thread.sleep(600L)
-                }
+                uninstallPluginsInternal(appCtx, ::report)
 
                 report("正在卸载增强桌面并恢复原厂默认版本…")
                 val selfPkg = appCtx.packageName
@@ -197,6 +177,71 @@ object OemMaintenance {
         }, "cardesk-oem-uninstall").start()
     }
 
+    /**
+     * 仅卸载增强插件（RRO 透明底栏、修改版 `XCSystemUIPlugin`、修改版 `ecarx.xsf.mediacenter`），
+     * 保留增强桌面本身与现有配置。
+     */
+    fun uninstallPluginsOnly(
+        context: Context,
+        onProgress: (String) -> Unit,
+        onFinished: (Boolean, String) -> Unit,
+    ) {
+        val appCtx = context.applicationContext
+        Thread({
+            fun report(msg: String) {
+                Logx.i(LogTags.SYS, "仅卸载插件进度", "step" to msg)
+                mainHandler.post { onProgress(msg) }
+            }
+            try {
+                val removed = uninstallPluginsInternal(appCtx, ::report)
+                val msg = if (removed == 0) {
+                    "未检测到已安装的增强插件"
+                } else {
+                    "已卸载 $removed 个增强插件并恢复原厂组件，增强桌面已保留"
+                }
+                mainHandler.post { onFinished(true, msg) }
+            } catch (t: Throwable) {
+                Logx.e(LogTags.SYS, "仅卸载插件执行异常", t)
+                mainHandler.post {
+                    onFinished(false, "卸载插件异常：${t.message ?: "未知错误"}")
+                }
+            }
+        }, "cardesk-oem-uninstall-plugins").start()
+    }
+
+    private fun uninstallPluginsInternal(appCtx: Context, report: (String) -> Unit): Int {
+        var removed = 0
+        report("正在卸载透明 Dock 插件（RRO）…")
+        val rroPkgs = (KNOWN_RRO_PKGS + OemTargetProfile.dockRroPkg)
+            .filter { it.isNotBlank() }
+            .distinct()
+        for (rro in rroPkgs) {
+            if (isPackageInstalled(appCtx, rro)) {
+                disableOverlay(rro)
+                if (SystemOps.uninstallPackage(appCtx, rro)) removed++
+            }
+        }
+
+        if (isUpdatedSystemApp(appCtx, SYSTEMUI_PLUGIN_PKG)) {
+            report("正在恢复原厂系统 Dock 插件（XCSystemUIPlugin）…")
+            if (SystemOps.uninstallPackage(appCtx, SYSTEMUI_PLUGIN_PKG)) removed++
+            Thread.sleep(600L)
+        }
+
+        if (isUpdatedSystemApp(appCtx, MEDIACENTER_PKG)) {
+            report("正在恢复原厂媒体中心（ecarx.xsf.mediacenter）…")
+            if (SystemOps.uninstallPackage(appCtx, MEDIACENTER_PKG)) removed++
+            Thread.sleep(600L)
+        }
+
+        if (isUpdatedSystemApp(appCtx, XIAOKA_PKG)) {
+            report("正在恢复原厂语音助手（$XIAOKA_PKG）…")
+            if (SystemOps.uninstallPackage(appCtx, XIAOKA_PKG)) removed++
+            Thread.sleep(600L)
+        }
+        return removed
+    }
+
     fun isUpdatedSystemApp(context: Context, pkg: String): Boolean = runCatching {
         val info = context.packageManager.getApplicationInfo(pkg, 0)
         (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
@@ -217,6 +262,9 @@ object OemMaintenance {
         }
         if (isUpdatedSystemApp(context, MEDIACENTER_PKG)) {
             found += "修改版媒体中心（$MEDIACENTER_PKG）"
+        }
+        if (isUpdatedSystemApp(context, XIAOKA_PKG)) {
+            found += "修改版语音助手（$XIAOKA_PKG）"
         }
         return if (found.isEmpty()) "未检测到额外增强插件" else found.joinToString("、")
     }

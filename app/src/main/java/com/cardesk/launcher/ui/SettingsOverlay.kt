@@ -7316,7 +7316,7 @@ class SettingsOverlay(
         }
         hostCol.addView(uninstallStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8 })
         note(
-            "「仅卸载增强插件」将卸载透明 Dock 插件（RRO）、修改版系统插件（XCSystemUIPlugin）及修改版媒体中心（ecarx.xsf.mediacenter），并保留增强桌面；\n" +
+            "「仅卸载增强插件」将卸载透明 Dock 插件（RRO）、修改版系统插件（XCSystemUIPlugin）、修改版媒体中心（ecarx.xsf.mediacenter）及修改版语音助手（com.ecarx.xiaoka），并保留增强桌面；\n" +
                 "「一键卸载并恢复原厂桌面」将同时复原方控/按键增强、清理增强桌面数据，并卸载增强桌面恢复原厂默认版本。",
         )
 
@@ -7328,7 +7328,7 @@ class SettingsOverlay(
         uninstallPluginsBtn.setOnClickListener {
             android.app.AlertDialog.Builder(context)
                 .setTitle("确认仅卸载增强插件？")
-                .setMessage("将卸载透明 Dock 插件、修改版系统插件及修改版媒体中心并恢复原厂组件，增强桌面与现有设置将保留。确定继续吗？")
+                .setMessage("将卸载透明 Dock 插件、修改版系统插件、修改版媒体中心及修改版语音助手并恢复原厂组件，增强桌面与现有设置将保留。确定继续吗？")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("确认卸载插件") { _, _ ->
                     uninstallPluginsBtn.isEnabled = false

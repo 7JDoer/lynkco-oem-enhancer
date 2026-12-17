@@ -14,6 +14,7 @@ import com.cardesk.launcher.core.apkstore.ApkEntry
 import com.cardesk.launcher.core.apkstore.ApkStore
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import com.cardesk.launcher.core.update.AppUpdate
 import java.io.File
 import java.io.InputStream
 import java.util.Locale
@@ -35,6 +36,7 @@ object OemPluginInstaller {
         SYSTEMUI_DOCK_PLUGIN,
         DOCK_RRO_OVERLAY,
         MEDIACENTER_PATCH,
+        XIAOKA_AI_PATCH,
     }
 
     data class PluginSpec(
@@ -62,7 +64,9 @@ object OemPluginInstaller {
         val isUpToDate: Boolean
             get() = when (spec.type) {
                 PluginType.DOCK_RRO_OVERLAY -> installedVersion >= spec.targetVersion && rroEnabled
-                PluginType.SYSTEMUI_DOCK_PLUGIN, PluginType.MEDIACENTER_PATCH ->
+                PluginType.SYSTEMUI_DOCK_PLUGIN,
+                PluginType.MEDIACENTER_PATCH,
+                PluginType.XIAOKA_AI_PATCH ->
                     installedVersion >= spec.targetVersion && isUpdatedSystemApp
             }
 
@@ -137,6 +141,18 @@ object OemPluginInstaller {
                 fallbackAssetName = OemTargetProfile.mediaCenterAsset,
                 targetVersion = OemTargetProfile.mediaCenterVersion,
                 reloadProcessPkg = OemTargetProfile.mediaCenterPkg,
+            )
+        }
+        if (OemTargetProfile.targetId == "820a") {
+            list += PluginSpec(
+                id = "xiaoka_ai",
+                type = PluginType.XIAOKA_AI_PATCH,
+                title = "小咔 AI 语音增强插件（AIXiaokaGUI）",
+                description = "支持自定义唤醒词、云端大模型连续对话、硅基流动模板与手机扫码配置（820A 专用）",
+                pkg = "com.ecarx.xiaoka",
+                fallbackAssetName = "",
+                targetVersion = 20990101,
+                reloadProcessPkg = "com.ecarx.xiaoka",
             )
         }
         return list
@@ -221,6 +237,9 @@ object OemPluginInstaller {
                     } else {
                         !hay.contains("e03")
                     }
+                }
+                PluginType.XIAOKA_AI_PATCH -> {
+                    if (isE03) false else hay.contains("xiaoka")
                 }
             }
         }
@@ -321,8 +340,26 @@ object OemPluginInstaller {
                         } else {
                             try {
                                 report("$prefix：下载校验通过，正在静默安装…")
-                                downloaded.inputStream().use { input ->
+                                val first = downloaded.inputStream().use { input ->
                                     installStreamSilently(appCtx, spec, input)
+                                }
+                                if (!first.first && spec.type == PluginType.DOCK_RRO_OVERLAY &&
+                                    first.second.contains("INCOMPATIBLE", ignoreCase = true)
+                                ) {
+                                    report("$prefix：检测到旧版签名冲突，正在清理旧版并重装…")
+                                    setOverlayEnabled(spec.pkg, false)
+                                    SystemOps.uninstallPackage(appCtx, spec.pkg)
+                                    downloaded.inputStream().use { input ->
+                                        installStreamSilently(appCtx, spec, input)
+                                    }
+                                } else if (!first.first && !SystemOps.hasPermission(appCtx, SystemOps.Capability.SILENT_INSTALL.permission)) {
+                                    when (val ext = AppUpdate.installExternal(appCtx, downloaded, allowDowngrade = true)) {
+                                        AppUpdate.InstallResult.Silent -> true to "OK"
+                                        is AppUpdate.InstallResult.Installer -> false to "已拉起系统安装器（${ext.location}），请确认安装"
+                                        is AppUpdate.InstallResult.Fail -> false to ext.reason
+                                    }
+                                } else {
+                                    first
                                 }
                             } finally {
                                 runCatching { downloaded.delete() }
@@ -356,6 +393,10 @@ object OemPluginInstaller {
                         }
                         PluginType.MEDIACENTER_PATCH -> {
                             report("$prefix：正在重载媒体中心服务使补丁立即生效…")
+                            spec.reloadProcessPkg?.let { killAppProcessSafely(appCtx, it) }
+                        }
+                        PluginType.XIAOKA_AI_PATCH -> {
+                            report("$prefix：正在重载小咔语音服务使补丁立即生效…")
                             spec.reloadProcessPkg?.let { killAppProcessSafely(appCtx, it) }
                         }
                     }
@@ -417,6 +458,9 @@ object OemPluginInstaller {
             val installer = appCtx.packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                 setAppPackageName(spec.pkg)
+                runCatching {
+                    javaClass.getMethod("setAllowDowngrade", Boolean::class.javaPrimitiveType).invoke(this, true)
+                }
             }
             val sid = installer.createSession(params)
             installer.openSession(sid).use { session ->

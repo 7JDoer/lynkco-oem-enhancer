@@ -36,7 +36,7 @@ import com.cardesk.launcher.vehicle.VehicleController
  * | 识别 | `core/OemKeyGesture.kt` | 方控广播通道的纯状态机（单击/长按事件流 → 单击/双击/长按） |
  * | 协议 | `core/OemKeyProtocol.kt` | 方控广播的 action / extra / 键码（含车机私有码） |
  * | 解析 | `core/KeyActionResolver.kt` | 「哪个键、哪种手势」→ 「做什么动作」 |
- * | **执行** | **本类** | 真的去切驾驶模式 / 唤起语音助手 |
+ * | **执行** | **本类** | 真的去切驾驶模式 / 打开 360 / 唤起语音助手 |
  *
  * ## ⚠️ 为什么单击要延迟
  *
@@ -47,6 +47,8 @@ import com.cardesk.launcher.vehicle.VehicleController
 class KeyActionExecutor(
     private val context: Context,
     private val prefs: Prefs,
+    /** 打开 360 环影（可选覆盖；默认直接唤起原厂 AVM）。 */
+    private val onToggle360: (() -> Unit)? = null,
     /** 切换导航投屏（本机不支持时为 null）。 */
     private val onToggleNaviCast: (() -> Unit)? = null,
 ) {
@@ -433,6 +435,7 @@ class KeyActionExecutor(
         onExecuted?.invoke(action, source)
         when (action.action) {
             Prefs.ACTION_DRIVE_MODE -> switchDriveMode(action.driveMode, source)
+            Prefs.ACTION_360_TOGGLE -> open360(source)
             Prefs.ACTION_VOICE_ASSIST -> launchOemVoice(source)
             Prefs.ACTION_DIM_NAVI_CAST_TOGGLE -> toggleNaviCast(source)
             else -> Logx.w(LogTags.KEYS, "按键增强：未知动作", "source" to source, "action" to action.action)
@@ -460,6 +463,40 @@ class KeyActionExecutor(
             )
             if (!ok) {
                 Toast.makeText(context, message.ifEmpty { "驾驶模式切换失败" }, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** 打开 360 环影。 */
+    private fun open360(source: String) {
+        Logx.i(LogTags.KEYS, "按键增强：打开 360", "source" to source)
+        val custom = onToggle360
+        if (custom != null) {
+            custom.invoke()
+            return
+        }
+        val candidates = listOf(
+            android.content.ComponentName("com.ecarx.avm", "com.ecarx.avm.MainActivity"),
+            android.content.ComponentName("com.geely.avm", "com.geely.avm.MainActivity"),
+        )
+        for (cn in candidates) {
+            val ok = runCatching {
+                context.startActivity(Intent().setComponent(cn).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+            if (ok) return
+        }
+        val hvacOk = runCatching {
+            val gw = VehicleController.gateway
+            if (gw.isConnected() && gw.id != "mock") {
+                gw.setHvac(0x20150100, 0, 1)
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (!hvacOk) {
+            runCatching {
+                context.sendBroadcast(Intent("ecarx.intent.action.OPEN_AVM"))
             }
         }
     }

@@ -119,8 +119,13 @@ object ApkStore {
         // 文件名来自清单（外部数据）—— 只取最后一段，别让它带路径
         val fileName = entry.file.substringAfterLast('/').ifBlank { "app.apk" }
         val target = File(File(context.cacheDir, "apkstore"), fileName)
+        val downloadUrl = if (entry.sha256.isNotBlank() && '?' !in entry.url) {
+            "${entry.url}?sha=${entry.sha256.take(8)}"
+        } else {
+            entry.url
+        }
         val result = FileDownload.download(
-            url = entry.url,
+            url = downloadUrl,
             target = target,
             expectSize = entry.size,
             expectSha256 = entry.sha256,

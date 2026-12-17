@@ -1763,6 +1763,9 @@ class Prefs(context: Context) {
         /** 切换驾驶模式（`ACTION_DRIVE_MODE` = 0）。 */
         const val ACTION_DRIVE_MODE = 0
 
+        /** 打开 360 环影（`ACTION_360_TOGGLE` = 1）。 */
+        const val ACTION_360_TOGGLE = 1
+
         /** 唤起语音助手（`ACTION_VOICE_ASSIST` = 2）。 */
         const val ACTION_VOICE_ASSIST = 2
 

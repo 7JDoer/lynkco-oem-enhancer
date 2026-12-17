@@ -1061,12 +1061,7 @@ class OemAmapPipCard(
         bar.addView(
             makePill("刷新", 0xFF334155.toInt()) {
                 Logx.i(LogTags.HOME, "独立画中画卡片点击刷新", "pkg" to amapPkg)
-                com.cardesk.launcher.ui.embed.HostTaskMigration.clearUserFullscreen(amapPkg)
-                pipSurface.release("oem_manual_refresh")
-                pipSurface.setContentVisible(true)
-                pipSurface.show(amapPkg, "高德地图")
-                pipSurface.notifyLocationChanged()
-                pipSurface.wakeByUser("用户点击刷新")
+                pipSurface.manualRefresh(amapPkg, "高德地图")
             },
         )
         sizeToggleBtn = makePill(if (currentSpanX == 2) "1×2" else "2×2", 0xFF334155.toInt()) {

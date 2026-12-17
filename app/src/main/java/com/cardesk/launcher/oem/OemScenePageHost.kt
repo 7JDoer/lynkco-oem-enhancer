@@ -221,6 +221,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             p.clipToPadding = false
         }
         MusicController.get().addListener(this)
+        MusicController.get().addActionStateListener(this)
         VehicleController.addObserver(hvacObserver)
         startNavGuideAndWeather()
         reloadStyleAndLayout()
@@ -244,6 +245,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         mainHandler.removeCallbacks(tickRunnable)
         stopNavGuideAndWeather()
         MusicController.get().removeListener(this)
+        MusicController.get().removeActionStateListener(this)
         VehicleController.removeObserver(hvacObserver)
     }
 

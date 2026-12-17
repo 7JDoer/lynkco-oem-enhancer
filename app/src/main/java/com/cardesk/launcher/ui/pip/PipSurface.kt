@@ -1047,8 +1047,15 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         // 验收阻断项 1：外部全屏覆盖层（360）显示期间连「体检 / 搬屏」也停手 ——
         // 承载应用被盖住时本来可能停画，这时候搬 task 只会干扰倒车影像。
         if (PipBlackHeal.suspendedByOverlay(lastExternalOverlayOn == true)) return@Runnable
-        runCatching { checkDisplaySurface("可见-延迟") }
+        val surfaceReattached = runCatching { checkDisplaySurface("可见-延迟") }
             .onFailure { Logx.w(LogTags.NAV_UI, "画中画输出面体检异常", it, "role" to role) }
+            .getOrDefault(false)
+        // 若输出面丢失且此次重绑失败（surface 可能还在异步重建途中），600ms 后快速复查一次，
+        // 不必等 3s 看门狗多轮才恢复。
+        if (!surfaceReattached && surfaceLostStreak > 0) {
+            handler.removeCallbacks(surfaceQuickRecheck)
+            handler.postDelayed(surfaceQuickRecheck, SURFACE_QUICK_RECHECK_MS)
+        }
         // 再查一条「承载任务的 task 还在不在我们虚拟屏上」 ——
         //
         // `checkDisplaySurface` 只看**输出面**（VirtualDisplay 有没有绑 surface）；
@@ -1056,6 +1063,24 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         // 出问题的是「task 根本不在我们屏上」—— 这一侧只能靠 task 归属判据。
         runCatching { ensureHostTaskOnOurDisplay("可见-延迟") }
             .onFailure { Logx.w(LogTags.NAV_UI, "画中画承载任务归属复查异常", it, "role" to role) }
+    }
+
+    private val surfaceQuickRecheck = Runnable {
+        if (!isShown || !contentVisible) return@Runnable
+        if (PipBlackHeal.suspendedByOverlay(lastExternalOverlayOn == true)) return@Runnable
+        runCatching { checkDisplaySurface("可见-快查") }
+            .onFailure { Logx.w(LogTags.NAV_UI, "画中画输出面快查异常", it, "role" to role) }
+        runCatching { ensureHostTaskOnOurDisplay("可见-快查") }
+            .onFailure { Logx.w(LogTags.NAV_UI, "画中画任务快查异常", it, "role" to role) }
+    }
+
+    private val postLaunchRecheck = Runnable {
+        if (!isShown || !contentVisible || !ready || packageName.isBlank()) return@Runnable
+        if (PipBlackHeal.suspendedByOverlay(lastExternalOverlayOn == true)) return@Runnable
+        runCatching { checkDisplaySurface("启动后复检") }
+            .onFailure { Logx.w(LogTags.NAV_UI, "画中画启动后输出面复检异常", it, "role" to role) }
+        runCatching { ensureHostTaskOnOurDisplay("启动后复检", wake = true) }
+            .onFailure { Logx.w(LogTags.NAV_UI, "画中画启动后任务复检异常", it, "role" to role) }
     }
 
     /**
@@ -1409,6 +1434,36 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         if (!ready || content == null || packageName.isBlank()) return
         needsResumeWake = true
         scheduleResumeWake("承载应用启动后", LAUNCH_WAKE_DELAY_MS, WakeKind.LAUNCH)
+        handler.removeCallbacks(postLaunchRecheck)
+        handler.postDelayed(postLaunchRecheck, POST_LAUNCH_RECHECK_DELAY_MS)
+    }
+
+    /**
+     * 用户手动点击「刷新」恢复画中画。
+     *
+     * 避免先 `release()` 再同步 `wakeByUser(0ms)`：刚新建的 `ActivityView` 此时还没有
+     * `VirtualDisplay`（`surfaceCreated` 异步到达），0ms 唤醒会直接落空且把冷却时间戳写死，
+     * 导致随后 `surfaceCreated` 的重建唤醒被冷却跳过（实测需要连续点击多次才出图）。
+     */
+    fun manualRefresh(pkg: String, appName: String? = null) {
+        if (pkg.isBlank()) return
+        HostTaskMigration.clearUserFullscreen(pkg)
+        blackHealStage = PipBlackHeal.STAGE_NONE
+        lastBlackHealAt = 0L
+        surfaceLostStreak = 0
+        lastWakeAtMs = 0L
+        frameProbe?.markHealed()
+        setContentVisible(true)
+
+        Logx.i(
+            LogTags.NAV_UI,
+            "画中画手动刷新：销毁重建承载面",
+            "pkg" to pkg,
+            "role" to role,
+        )
+        release("oem_manual_refresh")
+        show(pkg, appName ?: pkg)
+        notifyLocationChanged()
     }
 
     /**
@@ -1447,6 +1502,8 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         if (!ready || content == null || pkg.isBlank()) return
         cancelPendingWake()
         handler.removeCallbacks(surfaceRecheck)
+        handler.removeCallbacks(surfaceQuickRecheck)
+        handler.removeCallbacks(postLaunchRecheck)
         HostTaskMigration.markUserFullscreen(context, pkg)
         Logx.i(
             LogTags.NAV_UI,
@@ -1584,6 +1641,8 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
     private fun stopWatchdog() {
         handler.removeCallbacks(watchdog)
         handler.removeCallbacks(surfaceRecheck)
+        handler.removeCallbacks(surfaceQuickRecheck)
+        handler.removeCallbacks(postLaunchRecheck)
         handler.removeCallbacks(tapExcludeRefresh)
         cancelPendingWake()
         watchdogMisses = 0
@@ -1798,7 +1857,21 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         )
         if (surfaceLostStreak >= SURFACE_LOST_LIMIT) {
             surfaceLostStreak = 0
-            relaunch("surface-lost")
+            val pkg = packageName
+            if (pkg.isNotBlank()) {
+                Logx.w(
+                    LogTags.NAV_UI,
+                    "承载面输出面持续丢失，销毁重建承载面",
+                    "pkg" to pkg,
+                    "role" to role,
+                    "tag" to tag,
+                )
+                lastWakeAtMs = 0L
+                release("surface-lost")
+                show(pkg, null)
+            } else {
+                relaunch("surface-lost")
+            }
             return true
         }
         return false
@@ -2555,6 +2628,7 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
          * 留出「SurfaceView 的 surface 重建 → ActivityView 绑给 VirtualDisplay」的时序差。
          */
         const val SURFACE_REATTACH_RETRY_MS = 500L
+        const val SURFACE_QUICK_RECHECK_MS = 600L
 
         /** 切页动画落位后再刷新镜像路线的触摸排除区（动画时长 260ms，留 60ms 余量）。 */
         const val TAP_EXCLUDE_SETTLE_MS = 320L
@@ -2567,7 +2641,7 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
         const val RESUME_WAKE_MAX_RETRIES = 2
 
         /** 两次承载面重建唤醒之间的冷却（避免实车承载面频繁重建时反复抢焦点诱发高德弹全屏）。 */
-        const val SURFACE_REBUILD_WAKE_COOLDOWN_MS = 15_000L
+        const val SURFACE_REBUILD_WAKE_COOLDOWN_MS = 2_000L
 
         /**
          * 两次**自动**唤醒（抢焦点）之间的最小间隔。
@@ -2586,6 +2660,7 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
          * 会打在还没建好的栈上。
          */
         const val LAUNCH_WAKE_DELAY_MS = 1_500L
+        const val POST_LAUNCH_RECHECK_DELAY_MS = 2_500L
 
         /**
          * 自动唤醒要求桌面**已稳定在前台**的时长。
@@ -2612,7 +2687,7 @@ class PipSurface(context: Context, private var pal: Palette) : FrameLayout(conte
          *
          * 看门狗 3s 一轮 → 3 轮 ≈ 9 秒；留出 surface 重建的时间，别一丢就重启。
          */
-        const val SURFACE_LOST_LIMIT = 3
+        const val SURFACE_LOST_LIMIT = 2
 
         /** 连续几帧全黑才判定「黑屏」（见 [PipBlackHeal]）。 */
         const val BLACK_STREAK_LIMIT = PipBlackHeal.BLACK_STREAK_LIMIT

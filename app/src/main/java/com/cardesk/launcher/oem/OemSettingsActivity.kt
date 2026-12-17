@@ -14,6 +14,7 @@ import com.cardesk.launcher.cluster.ClusterLyricsService
 import com.cardesk.launcher.core.CardStyle
 import com.cardesk.launcher.core.CustomWallpaper
 import com.cardesk.launcher.core.Design
+import com.cardesk.launcher.core.ImagePicker
 import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.Palettes
 import com.cardesk.launcher.core.Prefs
@@ -21,12 +22,15 @@ import com.cardesk.launcher.core.ScheduledTask
 import com.cardesk.launcher.core.SceneQuickApps
 import com.cardesk.launcher.core.SceneQuickControls
 import com.cardesk.launcher.core.Skin
+import com.cardesk.launcher.core.VideoPicker
 import com.cardesk.launcher.core.VideoWallpaper
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MusicController
 import com.cardesk.launcher.core.wallpaperstore.WallpaperKind
+import com.cardesk.launcher.ui.ImagePickerOverlay
 import com.cardesk.launcher.ui.SettingsOverlay
+import com.cardesk.launcher.ui.VideoPickerOverlay
 import com.cardesk.launcher.ui.dialogs.ColorPickerDialog
 import com.cardesk.launcher.ui.dialogs.DialogSheet
 import com.cardesk.launcher.ui.dialogs.RestartDialog
@@ -137,9 +141,12 @@ class OemSettingsActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK) return
-        val uri = data?.data ?: return
         when (requestCode) {
             REQ_PICK_IMG_DAY, REQ_PICK_IMG_NIGHT -> {
+                val uri = ImagePicker.extractUri(data) ?: run {
+                    Toast.makeText(this, "未选择图片文件", Toast.LENGTH_SHORT).show()
+                    return
+                }
                 val night = requestCode == REQ_PICK_IMG_NIGHT
                 val ok = CustomWallpaper.importFromUri(applicationContext, uri, night = night)
                 if (ok) {
@@ -148,19 +155,23 @@ class OemSettingsActivity : Activity() {
                     prefs.videoWallpaperEnabled = false
                     OemCardEnhancer.refreshWallpaperAndCards()
                     Toast.makeText(this, if (night) "夜间壁纸已导入" else "自定义壁纸已导入", Toast.LENGTH_SHORT).show()
-                    mountSettingsOverlay()
+                    settingsOverlay?.refreshWallpaperPage() ?: mountSettingsOverlay()
                 } else {
                     Toast.makeText(this, "导入壁纸失败", Toast.LENGTH_SHORT).show()
                 }
             }
             REQ_PICK_VIDEO_DAY, REQ_PICK_VIDEO_NIGHT -> {
+                val uri = VideoPicker.extractUri(data) ?: run {
+                    Toast.makeText(this, "未选择视频文件", Toast.LENGTH_SHORT).show()
+                    return
+                }
                 val night = requestCode == REQ_PICK_VIDEO_NIGHT
                 val ok = VideoWallpaper.importFromUri(applicationContext, uri, night = night)
                 if (ok) {
                     prefs.videoWallpaperEnabled = true
                     OemCardEnhancer.refreshWallpaperAndCards()
                     Toast.makeText(this, if (night) "夜间动态壁纸已导入" else "动态壁纸已导入", Toast.LENGTH_SHORT).show()
-                    mountSettingsOverlay()
+                    settingsOverlay?.refreshWallpaperPage() ?: mountSettingsOverlay()
                 } else {
                     Toast.makeText(this, "导入动态壁纸失败", Toast.LENGTH_SHORT).show()
                 }
@@ -289,10 +300,10 @@ class OemSettingsActivity : Activity() {
             prefs.videoWallpaperEnabled = false
             OemCardEnhancer.refreshWallpaperAndCards()
         }
-        overlay.onImportWallpaper = { openSystemPicker("image/*", REQ_PICK_IMG_DAY) }
-        overlay.onImportNightWallpaper = { openSystemPicker("image/*", REQ_PICK_IMG_NIGHT) }
-        overlay.onPickWallpaper = { openSystemPicker("image/*", REQ_PICK_IMG_DAY) }
-        overlay.onPickNightWallpaper = { openSystemPicker("image/*", REQ_PICK_IMG_NIGHT) }
+        overlay.onImportWallpaper = { startImageImport(night = false, preferInApp = false) }
+        overlay.onImportNightWallpaper = { startImageImport(night = true, preferInApp = false) }
+        overlay.onPickWallpaper = { startImageImport(night = false, preferInApp = true) }
+        overlay.onPickNightWallpaper = { startImageImport(night = true, preferInApp = true) }
         overlay.onUseCustomWallpaper = {
             prefs.wallpaperCustom = true
             prefs.wallpaperDefaultDayNight = false
@@ -318,15 +329,15 @@ class OemSettingsActivity : Activity() {
             OemCardEnhancer.refreshWallpaperAndCards()
             Toast.makeText(this, if (on) "动态壁纸已启用" else "动态壁纸已关闭", Toast.LENGTH_SHORT).show()
         }
-        overlay.onImportVideoWallpaper = { openSystemPicker("video/*", REQ_PICK_VIDEO_DAY) }
-        overlay.onPickVideoWallpaper = { openSystemPicker("video/*", REQ_PICK_VIDEO_DAY) }
+        overlay.onImportVideoWallpaper = { startVideoImport(night = false, preferInApp = false) }
+        overlay.onPickVideoWallpaper = { startVideoImport(night = false, preferInApp = true) }
         overlay.onDeleteVideoWallpaper = {
             VideoWallpaper.delete(applicationContext)
             if (!VideoWallpaper.has(applicationContext)) prefs.videoWallpaperEnabled = false
             OemCardEnhancer.refreshWallpaperAndCards()
         }
-        overlay.onImportNightVideoWallpaper = { openSystemPicker("video/*", REQ_PICK_VIDEO_NIGHT) }
-        overlay.onPickNightVideoWallpaper = { openSystemPicker("video/*", REQ_PICK_VIDEO_NIGHT) }
+        overlay.onImportNightVideoWallpaper = { startVideoImport(night = true, preferInApp = false) }
+        overlay.onPickNightVideoWallpaper = { startVideoImport(night = true, preferInApp = true) }
         overlay.onDeleteNightVideoWallpaper = {
             VideoWallpaper.deleteNight(applicationContext)
             if (!VideoWallpaper.has(applicationContext)) prefs.videoWallpaperEnabled = false
@@ -363,16 +374,144 @@ class OemSettingsActivity : Activity() {
         rootCanvas.post { fitCanvasScale(overlay) }
     }
 
-    private fun openSystemPicker(mime: String, reqCode: Int) {
-        runCatching {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = mime
+    private fun startImageImport(night: Boolean, preferInApp: Boolean) {
+        if (preferInApp) {
+            openInAppImagePicker(night)
+            return
+        }
+        val reqCode = if (night) REQ_PICK_IMG_NIGHT else REQ_PICK_IMG_DAY
+        for (strategy in ImagePicker.strategies()) {
+            val intent = ImagePicker.buildIntent(strategy)
+            val resolved = runCatching { packageManager.resolveActivity(intent, 0) }.getOrNull() ?: continue
+            val ok = runCatching {
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, reqCode)
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                Logx.i(LogTags.SETTING, "静态壁纸：已拉起系统图片选择器", "handler" to (resolved.activityInfo?.packageName ?: "?"))
+                return
             }
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, reqCode)
-        }.onFailure {
-            Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show()
+        }
+        Toast.makeText(this, "车机没有系统图片选择器，已打开车机里的图片列表", Toast.LENGTH_SHORT).show()
+        openInAppImagePicker(night)
+    }
+
+    private fun openInAppImagePicker(night: Boolean) {
+        ensureStoragePermission()
+        val overlay = ImagePickerOverlay(this).apply {
+            onPick = { item ->
+                rootCanvas.removeView(this)
+                val ok = CustomWallpaper.importFromUri(applicationContext, android.net.Uri.fromFile(java.io.File(item.path)), night = night)
+                if (ok) {
+                    prefs.wallpaperCustom = true
+                    prefs.wallpaperDefaultDayNight = false
+                    prefs.videoWallpaperEnabled = false
+                    OemCardEnhancer.refreshWallpaperAndCards()
+                    Toast.makeText(this@OemSettingsActivity, if (night) "夜间壁纸已导入" else "自定义壁纸已导入", Toast.LENGTH_SHORT).show()
+                    settingsOverlay?.refreshWallpaperPage()
+                } else {
+                    Toast.makeText(this@OemSettingsActivity, "导入壁纸失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+            onUseSystemPicker = {
+                rootCanvas.removeView(this)
+                val reqCode = if (night) REQ_PICK_IMG_NIGHT else REQ_PICK_IMG_DAY
+                var launched = false
+                for (strategy in ImagePicker.strategies()) {
+                    val intent = ImagePicker.buildIntent(strategy)
+                    if (runCatching { packageManager.resolveActivity(intent, 0) }.getOrNull() == null) continue
+                    if (runCatching {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, reqCode)
+                            true
+                        }.getOrDefault(false)
+                    ) {
+                        launched = true
+                        break
+                    }
+                }
+                if (!launched) {
+                    Toast.makeText(this@OemSettingsActivity, "车机没有系统图片选择器", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        rootCanvas.addView(overlay, FrameLayout.LayoutParams(Design.W.toInt(), Design.H.toInt()))
+        fitCanvasScale(overlay)
+        overlay.show()
+    }
+
+    private fun startVideoImport(night: Boolean, preferInApp: Boolean) {
+        if (preferInApp) {
+            openInAppVideoPicker(night)
+            return
+        }
+        val reqCode = if (night) REQ_PICK_VIDEO_NIGHT else REQ_PICK_VIDEO_DAY
+        for (strategy in VideoPicker.strategies()) {
+            val intent = VideoPicker.buildIntent(strategy)
+            val resolved = runCatching { packageManager.resolveActivity(intent, 0) }.getOrNull() ?: continue
+            val ok = runCatching {
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, reqCode)
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                Logx.i(LogTags.SETTING, "动态壁纸：已拉起系统视频选择器", "handler" to (resolved.activityInfo?.packageName ?: "?"))
+                return
+            }
+        }
+        Toast.makeText(this, "车机没有系统视频选择器，已打开车机里的视频列表", Toast.LENGTH_SHORT).show()
+        openInAppVideoPicker(night)
+    }
+
+    private fun openInAppVideoPicker(night: Boolean) {
+        ensureStoragePermission()
+        val overlay = VideoPickerOverlay(this).apply {
+            onPick = { item ->
+                rootCanvas.removeView(this)
+                val ok = VideoWallpaper.importFromUri(applicationContext, android.net.Uri.fromFile(java.io.File(item.path)), night = night)
+                if (ok) {
+                    prefs.videoWallpaperEnabled = true
+                    OemCardEnhancer.refreshWallpaperAndCards()
+                    Toast.makeText(this@OemSettingsActivity, if (night) "夜间动态壁纸已导入" else "动态壁纸已导入", Toast.LENGTH_SHORT).show()
+                    settingsOverlay?.refreshWallpaperPage()
+                } else {
+                    Toast.makeText(this@OemSettingsActivity, "导入动态壁纸失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+            onUseSystemPicker = {
+                rootCanvas.removeView(this)
+                val reqCode = if (night) REQ_PICK_VIDEO_NIGHT else REQ_PICK_VIDEO_DAY
+                var launched = false
+                for (strategy in VideoPicker.strategies()) {
+                    val intent = VideoPicker.buildIntent(strategy)
+                    if (runCatching { packageManager.resolveActivity(intent, 0) }.getOrNull() == null) continue
+                    if (runCatching {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, reqCode)
+                            true
+                        }.getOrDefault(false)
+                    ) {
+                        launched = true
+                        break
+                    }
+                }
+                if (!launched) {
+                    Toast.makeText(this@OemSettingsActivity, "车机没有系统视频选择器", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        rootCanvas.addView(overlay, FrameLayout.LayoutParams(Design.W.toInt(), Design.H.toInt()))
+        fitCanvasScale(overlay)
+        overlay.show()
+    }
+
+    private fun ensureStoragePermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            val perm = android.Manifest.permission.READ_EXTERNAL_STORAGE
+            if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                runCatching { requestPermissions(arrayOf(perm), 909) }
+            }
         }
     }
 
