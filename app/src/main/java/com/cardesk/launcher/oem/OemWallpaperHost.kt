@@ -308,9 +308,10 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
         bgView.wallpaper = prefs.wallpaper
         bgView.defaultDayNight = prefs.wallpaperDefaultDayNight && !prefs.wallpaperCustom
         if (prefs.wallpaperCustom && CustomWallpaper.has(context)) {
-            val bmp = CustomWallpaper.loadForMode(context, night)
+            val activeId = prefs.wallpaperCustomActiveId
+            val bmp = CustomWallpaper.loadActiveForMode(context, night, activeId)
             bgView.custom = bmp != null
-            bgView.customUsesNightAsset = CustomWallpaper.usesDedicatedNight(context, night)
+            bgView.customUsesNightAsset = activeId.isBlank() && CustomWallpaper.usesDedicatedNight(context, night)
             bgView.customBitmap = bmp
         } else {
             bgView.custom = false

@@ -1755,9 +1755,10 @@ object OemCardEnhancer {
     @JvmStatic
     fun resetWallpaperCarouselTimer() {
         wallpaperSwitchedAtMs = SystemClock.uptimeMillis()
+        backendContext?.let { scheduleWallpaperCarouselIfEnabled(it) }
     }
 
-    /** 轮播到点就换下一张预设壁纸（判据全在 [WallpaperCarousel]）。 */
+    /** 轮播到点就换下一张壁纸（支持内置预设 / 已导入壁纸 / 混合模式，判据全在 [WallpaperCarousel]）。 */
     private fun checkWallpaperCarousel(ctx: Context) {
         val prefs = Prefs(ctx)
         if (!prefs.wallpaperCarousel) return
@@ -1771,25 +1772,78 @@ object OemCardEnhancer {
             dragging = false,
         )
         if (!should) return
-        // 自定义壁纸（一张照片）没有「下一张」可切 —— 跳过这一轮。
-        if (prefs.wallpaperCustom && CustomWallpaper.has(ctx)) {
+
+        val source = prefs.wallpaperCarouselSource
+        val galleryIds = CustomWallpaper.listGallery(ctx).map { it.id }
+        val selectedIds = if (prefs.wallpaperCarouselCustomConfigured) {
+            prefs.wallpaperCarouselCustomIds
+        } else {
+            prefs.wallpaperCarouselCustomIds.ifEmpty { galleryIds }
+        }
+        val pool = WallpaperCarousel.buildPool(
+            source = source,
+            selectedCustomIds = selectedIds,
+            availableCustomIds = galleryIds,
+            presetCount = Wallpapers.COUNT,
+        )
+        if (pool.isEmpty()) {
             wallpaperSwitchedAtMs = SystemClock.uptimeMillis()
             return
         }
-        val from = prefs.wallpaper
-        val next = Wallpapers.normalize(WallpaperCarousel.nextIndex(from, Wallpapers.COUNT))
-        Logx.event(
-            LogTags.SCENE,
-            "壁纸轮播切换",
-            "from" to from,
-            "to" to next,
-            "intervalSec" to prefs.wallpaperCarouselIntervalSec,
-        )
-        prefs.wallpaperDefaultDayNight = false
-        prefs.wallpaper = next
-        prefs.wallpaperCustom = false
-        prefs.videoWallpaperEnabled = false
-        prefs.videoWallpaper = false
+        // 纯内置预设模式下，若用户当前停留在单张自定义静态壁纸且未选定导入轮播，则不强行打断；
+        // 只要来源包含已导入壁纸（custom/mixed）则按候选池正常轮播。
+        if (source == WallpaperCarousel.SOURCE_PRESET && prefs.wallpaperCustom && CustomWallpaper.has(ctx)) {
+            wallpaperSwitchedAtMs = SystemClock.uptimeMillis()
+            return
+        }
+
+        val current: WallpaperCarousel.Entry? = if (prefs.wallpaperCustom) {
+            val activeId = prefs.wallpaperCustomActiveId.ifBlank { galleryIds.firstOrNull().orEmpty() }
+            if (activeId.isNotEmpty()) WallpaperCarousel.Entry.Custom(activeId) else null
+        } else {
+            WallpaperCarousel.Entry.Preset(Wallpapers.normalize(prefs.wallpaper))
+        }
+        val next = WallpaperCarousel.nextEntry(pool, current) ?: return
+        if (pool.size == 1 && next == current) {
+            wallpaperSwitchedAtMs = SystemClock.uptimeMillis()
+            return
+        }
+
+        when (next) {
+            is WallpaperCarousel.Entry.Custom -> {
+                Logx.event(
+                    LogTags.SCENE,
+                    "壁纸轮播切换",
+                    "source" to source,
+                    "type" to "custom",
+                    "to" to next.id,
+                    "intervalSec" to prefs.wallpaperCarouselIntervalSec,
+                )
+                prefs.wallpaperDefaultDayNight = false
+                prefs.wallpaperCustom = true
+                prefs.wallpaperCustomActiveId = next.id
+                prefs.videoWallpaperEnabled = false
+                prefs.videoWallpaper = false
+            }
+            is WallpaperCarousel.Entry.Preset -> {
+                val targetIdx = Wallpapers.normalize(next.index)
+                Logx.event(
+                    LogTags.SCENE,
+                    "壁纸轮播切换",
+                    "source" to source,
+                    "type" to "preset",
+                    "from" to prefs.wallpaper,
+                    "to" to targetIdx,
+                    "intervalSec" to prefs.wallpaperCarouselIntervalSec,
+                )
+                prefs.wallpaperDefaultDayNight = false
+                prefs.wallpaper = targetIdx
+                prefs.wallpaperCustom = false
+                prefs.wallpaperCustomActiveId = ""
+                prefs.videoWallpaperEnabled = false
+                prefs.videoWallpaper = false
+            }
+        }
         wallpaperSwitchedAtMs = SystemClock.uptimeMillis()
         refreshWallpaperAndCards()
     }
@@ -2937,26 +2991,28 @@ object OemCardEnhancer {
                     bottomMargin = oemDpInt(context, 10)
                 })
 
-                // 1×1 底部 3 大键（上一首 / 播放暂停 / 下一首，纯矢量图标零 Emoji）
+                // 1×1 底部 5 键矢量播控栏（收藏 / 上一首 / 播放暂停 / 下一首 / 播放顺序，纯矢量图标零 Emoji）
                 val controls = LinearLayout(context).apply {
                     orientation = HORIZONTAL
                     gravity = Gravity.CENTER
                 }
                 val btnH = oemDpInt(context, 52)
-                val btnGap = oemDpInt(context, 10)
-                btnFav = null
-                iconFav = null
-                btnMode = null
-                iconMode = null
-                val pPrev = vectorBtn(OemIcon.PREV, 24) { MusicController.get().previous() }
+                val btnGap = oemDpInt(context, 8)
+                val pFav = vectorBtn(OemIcon.HEART, 22) { MusicController.get().toggleFavorite() }
+                btnFav = pFav.first; iconFav = pFav.second
+                val pPrev = vectorBtn(OemIcon.PREV, 22) { MusicController.get().previous() }
                 btnPrev = pPrev.first; iconPrev = pPrev.second
                 val pPlay = vectorBtn(OemIcon.PLAY, 26) { MusicController.get().playPause("原车桌面媒体卡") }
                 btnPlay = pPlay.first; iconPlay = pPlay.second
-                val pNext = vectorBtn(OemIcon.NEXT, 24) { MusicController.get().next() }
+                val pNext = vectorBtn(OemIcon.NEXT, 22) { MusicController.get().next() }
                 btnNext = pNext.first; iconNext = pNext.second
+                val pMode = vectorBtn(OemIcon.REPEAT, 22) { MusicController.get().cyclePlayMode() }
+                btnMode = pMode.first; iconMode = pMode.second
+                controls.addView(btnFav, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
                 controls.addView(btnPrev, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
                 controls.addView(btnPlay, LayoutParams(0, btnH, 1.35f).apply { rightMargin = btnGap })
-                controls.addView(btnNext, LayoutParams(0, btnH, 1f))
+                controls.addView(btnNext, LayoutParams(0, btnH, 1f).apply { rightMargin = btnGap })
+                controls.addView(btnMode, LayoutParams(0, btnH, 1f))
                 addView(controls, LayoutParams(-1, -2))
             } else {
                 // 1×2 标准版：适度收紧封面为超大号 3 行歌词留出充裕舞台

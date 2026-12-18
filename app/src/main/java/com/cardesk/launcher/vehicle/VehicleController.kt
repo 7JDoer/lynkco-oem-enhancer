@@ -951,6 +951,9 @@ object VehicleController {
         val odoSensor = runCatching { AdaptapiSensors.odometerKm() }.getOrDefault(-1)
         lines += "总里程 ISensor：${if (odoSensor > 0) "$odoSensor km" else "读不到"}"
         lines += "续航 ISensor：${runCatching { AdaptapiSensors.rangeKm() }.getOrDefault(-1).let { if (it > 0) "$it km" else "读不到" }}"
+        val ecarxRange = if (EcarxSignals.isAvailable()) runCatching { EcarxSignals.rangeKm() }.getOrNull() else null
+        val vhalRange = if (carOk) runCatching { CarBodySignals.readRangeRemainingKm() }.getOrNull() else null
+        lines += "续航 兜底通道：ECarXCar=${ecarxRange?.let { "$it km" } ?: "读不到"} | VHAL(0x11600308)=${vhalRange?.let { "$it km" } ?: "读不到"}"
         // 油量这一行把**原始值 + 油箱容量**一起报出来 ——
         // 「油量没拿到」到底是传感器没推、还是容量没读到，只有这两个数能分清。
         val fuelPct = runCatching { AdaptapiSensors.fuelPercent() }.getOrDefault(-1)

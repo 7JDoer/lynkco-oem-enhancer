@@ -211,13 +211,9 @@ enum class LyricLayout(
         currentIndex = 0,
         slots = intArrayOf(0, 1),
         sizeTiers = intArrayOf(LyricSizeTier.NEAR, LyricSizeTier.NEAR),
+        gapScale = 1.6f,
         boldCurrent = false,
-        anchors = arrayOf(
-            // 行 0 = 这一对的第一句（贴左边距，在上面）
-            LyricAnchor(KTV_CURRENT_LEFT_X, KTV_CURRENT_BASELINE_Y),
-            // 行 1 = 这一对的第二句（往右下错开）
-            LyricAnchor(KTV_NEXT_LEFT_X, KTV_NEXT_BASELINE_Y),
-        ),
+        anchors = null,
         pairwise = true,
     ),
 
@@ -302,7 +298,7 @@ enum class LyricLayout(
     /** 一句话说明这个布局长什么样（设置页的提示文案）。 */
     val hint: String get() = when (this) {
         THREE -> "上一句 / 当前句 / 下一句"
-        KTV -> "两句成对出现：第一句在左上、第二句在右下，两句都唱完才换下一对"
+        KTV -> "两句成对居中显示：第一句在上、第二句在下，两句都唱完才换下一对"
         BOARD -> "一句歌词自动排成 1–3 行、字尽量大，逐字从左往右扫亮"
         RING -> "当前句在椭圆环前沿、下一句在对面，唱到哪个字环就转到哪个字"
         STAGGER -> "一句歌词切成不等长的几段竖着堆起来，每段左右交错"
@@ -321,7 +317,7 @@ enum class LyricLayout(
         // 加了位置调整滑杆，所以「居中 / 定死」都要说清楚
         // 「调字号时不变，但可以用滑杆整块挪」。
         THREE -> "歌词块居中，调大调小都不会往一边偏；整块位置可以用下面的滑杆挪。"
-        KTV -> "两行错落成阶梯：第一句贴左边在左上，第二句往右下错开；整块位置可以用下面的滑杆挪。"
+        KTV -> "两行居中排布，避免被底部卡片遮挡；调大调小不偏移，整块位置可以用下面的滑杆挪。"
         BOARD -> "词板居中排布，行数与字号自动算；整块位置可以用下面的滑杆挪。"
         RING -> "环心居中；整块位置可以用下面的滑杆挪。"
         STAGGER -> "云阶居中排布，每段左右交错；整块位置可以用下面的滑杆挪。"

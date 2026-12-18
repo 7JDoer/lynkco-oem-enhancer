@@ -292,7 +292,7 @@ object EcarxSignals {
                 if (connected) {
                     Logx.i(LogTags.SIGNAL, "ECarXCar 信号通道连接成功", "phevManager" to (phevManager != null))
                 } else {
-                    Logx.w(LogTags.SIGNAL, "ECarXCar 信号通道连接失败", "reason" to "car_signal manager 未就绪")
+                    Logx.d(LogTags.SIGNAL, "ECarXCar 信号通道异步建连中（等待 onServiceConnected）")
                 }
                 connected
             }.getOrElse {
@@ -301,8 +301,10 @@ object EcarxSignals {
                 false
             }
         }
-        // ECarXCar 这条路走不通时，再试直接拿 CarSignalManager。
-        if (!ok) return tryDirectSignalManager(context)
+        // ECarXCar 已创建实例时，连接是异步的（onServiceConnected 会回调 resolveManagers），
+        // 绝不能立刻回落 tryDirectSignalManager —— E03 的 CarSignalManager() 无参构造器内部
+        // mMgr == null，会造出僵尸实例并把后续真实连接挡住。
+        if (!ok && car == null) return tryDirectSignalManager(context)
         return ok
     }
 
@@ -368,9 +370,30 @@ object EcarxSignals {
         for (params in listOf(arrayOf<Any>(), arrayOf<Any>(context))) {
             val types = params.map { if (it is Context) ctx else Any::class.java }.toTypedArray()
             val ctor = runCatching { cls.getConstructor(*types) }.getOrNull() ?: continue
-            runCatching { ctor.newInstance(*params) }.getOrNull()?.let { return it }
+            val inst = runCatching { ctor.newInstance(*params) }.getOrNull() ?: continue
+            // E03 的 CarSignalManager() 无参构造器会把私有字段 mMgr 置为 null，
+            // 调用任何 getter 都会 NPE —— 必须校验 mMgr 非空才允许使用。
+            if (isUsableSignalManager(inst)) return inst
         }
         return null
+    }
+
+    /** 校验 CarSignalManager 实例有效（若声明了 mMgr 字段则必须非 null，过滤无参构造的空壳实例）。 */
+    private fun isUsableSignalManager(inst: Any): Boolean {
+        val f = runCatching {
+            var c: Class<*>? = inst.javaClass
+            var found: java.lang.reflect.Field? = null
+            while (c != null && found == null) {
+                val cur = c
+                found = runCatching { cur.getDeclaredField("mMgr") }.getOrNull()
+                c = cur.superclass
+            }
+            found
+        }.getOrNull() ?: return true
+        return runCatching {
+            f.isAccessible = true
+            f.get(inst) != null
+        }.getOrDefault(false)
     }
 
     /** `CarSignalManager` 的候选静态工厂方法名。 */
@@ -387,11 +410,11 @@ object EcarxSignals {
      */
     private fun resolveManagers(cls: Class<*>) {
         val instance = car ?: return
-        if (signalManager == null) {
+        if (signalManager == null || !isUsableSignalManager(signalManager!!)) {
             val sm = runCatching {
                 cls.getMethod("getCarManager", String::class.java).invoke(instance, "car_signal")
             }.getOrNull()
-            if (sm != null) {
+            if (sm != null && isUsableSignalManager(sm)) {
                 signalManager = sm
                 registerSignalCallback(sm)
                 Logx.i(LogTags.SIGNAL, "car_signal 管理器就绪", "class" to sm.javaClass.name)
@@ -426,7 +449,8 @@ object EcarxSignals {
             val add = filterCls.getMethod("add", Integer.TYPE)
             for (id in intArrayOf(
                 SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
-                SIG_HOOD, SIG_TRUNK, SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY, SIG_GEAR, SIG_VOICE,
+                SIG_HOOD, SIG_TRUNK, SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY,
+                SIG_BATTERY_VOLTAGE, SIG_GEAR, SIG_VOICE,
             )) {
                 add.invoke(filter, id)
             }
@@ -543,28 +567,46 @@ object EcarxSignals {
 
     private var rangeFailNextTryAt = 0L
 
-    /** 剩余续航（km）：SCR_DST_TO_EMPTY → DST_TO_EMPTY → PHEV DTE。 */
+    /** 剩余续航（km）：E03 无参 getter → signalId 读 → PHEV PA_TS_DTEIndicated / 兜底 getter。 */
     fun rangeKm(): Int? {
         val now = System.currentTimeMillis()
         if (now < rangeFailNextTryAt) return null
         val sm = signalManager
         if (sm != null) {
+            // 1. E03 CarSignalManager 真实暴露的是无参 getter（getDstToEmpty / getScrDstToEmpty），
+            // 没有 getSignalValue(int) 重载；0 视为未就绪占位值，跳过继续降级。
+            for (name in arrayOf("getDstToEmpty", "getScrDstToEmpty")) {
+                val raw = invokeNoArgInt(sm, name) ?: continue
+                CarSignalMath.rangeKm(raw.toFloat())?.let { km ->
+                    rangeFailNextTryAt = 0L
+                    return km
+                }
+            }
+            // 2. 兼容带 int signalId 参数的固件。
             for (id in intArrayOf(SIG_SCR_DST_TO_EMPTY, SIG_DST_TO_EMPTY)) {
-                readInt(sm, id)?.let {
-                    if (it in 0..2000) {
-                        rangeFailNextTryAt = 0L
-                        return it
-                    }
+                val raw = readInt(sm, id) ?: continue
+                CarSignalMath.rangeKm(raw.toFloat())?.let { km ->
+                    rangeFailNextTryAt = 0L
+                    return km
                 }
             }
         }
         phevManager?.let { pm ->
+            // 3. E03 ECarXCarPhevManager 真实方法：getPA_TS_DTEIndicated() / getPA_TS_DTEHVBattIndicated() → PA_IntBase.getData() (km)。
+            for (name in arrayOf("getPA_TS_DTEIndicated", "getPA_TS_DTEHVBattIndicated")) {
+                val pa = runCatching { pm.javaClass.getMethod(name).invoke(pm) }.getOrNull() ?: continue
+                val data = invokeNoArgInt(pa, "getData") ?: continue
+                CarSignalMath.rangeKm(data.toFloat())?.let { km ->
+                    rangeFailNextTryAt = 0L
+                    return km
+                }
+            }
             for (name in listOf("getDte", "getPhevDte", "getRemainDistance", "getEndurance")) {
                 val v = runCatching { pm.javaClass.getMethod(name).invoke(pm) }.getOrNull()
-                val asInt = (v as? Int) ?: (v as? Float)?.toInt() ?: (v as? Double)?.toInt()
-                if (asInt != null && asInt in 0..2000) {
+                val rawF = (v as? Number)?.toFloat() ?: continue
+                CarSignalMath.rangeKm(rawF)?.let { km ->
                     rangeFailNextTryAt = 0L
-                    return asInt
+                    return km
                 }
             }
         }
@@ -573,15 +615,17 @@ object EcarxSignals {
         return null
     }
 
-    /** 电瓶电压（V）：`car_signal` 通道 [SIG_BATTERY_VOLTAGE]（29386）。 */
-    fun batteryVoltage(): Float? {
+    /** 读取电瓶电压原始值（`getVehBattUSysU()` → `readFloat(29386)`）；供诊断输出与换算。 */
+    fun batteryVoltageRaw(): Float? {
         val sm = signalManager ?: return null
-        val raw = readFloat(sm, SIG_BATTERY_VOLTAGE) ?: return null
-        return when {
-            raw in 5f..30f -> raw
-            raw in 50f..300f -> raw / 10f
-            else -> null
-        }
+        invokeNoArgFloat(sm, "getVehBattUSysU")?.let { return it }
+        return readFloat(sm, SIG_BATTERY_VOLTAGE)
+    }
+
+    /** 电瓶电压（V）：`car_signal` 通道 [SIG_BATTERY_VOLTAGE]（29386 / `getVehBattUSysU()`）。 */
+    fun batteryVoltage(): Float? {
+        val raw = batteryVoltageRaw() ?: return null
+        return BatteryVoltageProbe.normalizeVoltage(raw)
     }
 
     /**
@@ -690,6 +734,14 @@ object EcarxSignals {
         }
         return null
     }
+
+    /** 调一个**无参**方法并把返回值转成 Float（找不到 / 失败都返回 null）。 */
+    private fun invokeNoArgFloat(target: Any, name: String): Float? = runCatching {
+        val m = target.javaClass.methods.firstOrNull {
+            it.name == name && it.parameterCount == 0
+        } ?: return null
+        (m.invoke(target) as? Number)?.toFloat()
+    }.getOrNull()
 
     /** 调一个**无参**方法并把返回值转成 Int（找不到 / 失败都返回 null）。 */
     private fun invokeNoArgInt(target: Any, name: String): Int? = runCatching {

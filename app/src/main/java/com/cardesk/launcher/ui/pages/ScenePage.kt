@@ -2307,12 +2307,17 @@ class ScenePage(context: Context) : View(context) {
                 rows,
                 current,
             )
+            val blockCenterY = if (hideAllCards && layout == com.cardesk.launcher.core.media.LyricLayout.KTV) {
+                LYRIC_KTV_OEM_CENTER_Y
+            } else {
+                LYRIC_BLOCK_CENTER_Y
+            }
             val shift = com.cardesk.launcher.core.media.LyricBlockLayout.centerShift(
                 asc,
                 desc,
                 b,
                 // 块中心按用户的垂直偏移挪（整块平移，块内相对位置不变）。
-                com.cardesk.launcher.core.media.LyricBlockLayout.shiftedCenter(LYRIC_BLOCK_CENTER_Y, dy),
+                com.cardesk.launcher.core.media.LyricBlockLayout.shiftedCenter(blockCenterY, dy),
                 rows,
             )
             for (i in 0 until rows) b[i] += shift
@@ -2647,7 +2652,12 @@ class ScenePage(context: Context) : View(context) {
         text.textSize = sizes[i]
         val leftX = anchors?.get(i)?.leftX
         val inkTop = track.targetBase - asc[i]
-        val w = if (guideOn && inkTop < LYRIC_GUIDE_CARD_BOTTOM) {
+        val guideBottom = if (hideAllCards && showTopLeftGuideWhenHidden) {
+            LYRIC_COMPACT_GUIDE_BOTTOM
+        } else {
+            LYRIC_GUIDE_CARD_BOTTOM
+        }
+        val w = if (guideOn && inkTop < guideBottom) {
             LYRIC_GUIDE_CLEAR_W
         } else {
             lyricMaxWidth(leftX)
@@ -2836,7 +2846,7 @@ class ScenePage(context: Context) : View(context) {
     private fun lyricMaxWidth(leftX: Float?): Float =
         com.cardesk.launcher.core.media.LyricBlockLayout.rowMaxWidth(
             leftX = leftX,
-            maxWidth = LYRIC_MAX_W,
+            maxWidth = if (hideAllCards && leftX == null) LYRIC_OEM_MAX_W else LYRIC_MAX_W,
             safeRight = LYRIC_SAFE_RIGHT,
         )
 
@@ -6925,6 +6935,20 @@ class ScenePage(context: Context) : View(context) {
          * 用户看惯了那个位置，后面几版不该让他觉得「往下沉了」。
          */
         const val LYRIC_BLOCK_CENTER_Y = 500f
+
+        /**
+         * 负一屏（[hideAllCards] 模式）KTV 两行歌词的垂直居中中心（设计 px）。
+         *
+         * 顶部状态栏下方 ~60 到 底部小卡片上沿 ~708/740 的视觉中点为 ~400~415px；
+         * 居中排布后即使放大到 1.4× 且行距 2.0× 也完全不会与底部卡片或顶部边缘重叠。
+         */
+        const val LYRIC_KTV_OEM_CENTER_Y = 410f
+
+        /** 负一屏（无右侧车况卡）居中歌词可用宽度，兼顾长句展示与左右呼吸感。 */
+        const val LYRIC_OEM_MAX_W = 1160f
+
+        /** 负一屏紧凑导航引导卡（0.78× 缩放）的下沿，用于精准避让。 */
+        const val LYRIC_COMPACT_GUIDE_BOTTOM = 330f
 
         // —— folia 动效参数（照搬 folia-major 的 Monet / Lattice）——
 

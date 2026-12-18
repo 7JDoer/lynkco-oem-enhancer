@@ -91,12 +91,18 @@ object TripDataReader {
          * 而 [tripFuelConsumption] 是「L」，单位不同，不能直接顶。
          */
         val avgFuelConsumptionFromTrip: Double? = null,
+        /** E03 `IDrivingInfo.getTripDistanceByFuel()`（底层的 `PA_TS_DTEIndicated * 1000`）换算出的燃油续航（km）。 */
+        val dteFuelKm: Int? = null,
+        /** E03 `IDrivingInfo.getTripDistanceByEle()`（底层的 `PA_TS_DTEHVBattIndicated * 1000`）换算出的纯电续航（km）。 */
+        val dteEleKm: Int? = null,
     )
 
     private val tripDistanceM = AtomicReference<Double?>(null)
     private val tripDurationMs = AtomicReference<Double?>(null)
     private val tripFuel = AtomicReference<Double?>(null)
     private val tripEle = AtomicReference<Double?>(null)
+    private val dteFuelM = AtomicReference<Double?>(null)
+    private val dteEleM = AtomicReference<Double?>(null)
     private val avgFuel = AtomicReference<Double?>(null)
     private val avgEle = AtomicReference<Double?>(null)
 
@@ -190,6 +196,8 @@ object TripDataReader {
         tripDurationMs.set(callDouble(info, "getTripDuration"))
         tripFuel.set(callDouble(info, "getTripFuelConsumption"))
         tripEle.set(callDouble(info, "getTripEleConsumption"))
+        dteFuelM.set(callDouble(info, "getTripDistanceByFuel"))
+        dteEleM.set(callDouble(info, "getTripDistanceByEle"))
     }
 
     /**
@@ -303,6 +311,8 @@ object TripDataReader {
                         callDouble(d, "getTripDuration")?.let { tripDurationMs.set(it) }
                         callDouble(d, "getTripFuelConsumption")?.let { tripFuel.set(it) }
                         callDouble(d, "getTripEleConsumption")?.let { tripEle.set(it) }
+                        callDouble(d, "getTripDistanceByFuel")?.let { dteFuelM.set(it) }
+                        callDouble(d, "getTripDistanceByEle")?.let { dteEleM.set(it) }
                     }
                     null
                 }
@@ -343,6 +353,8 @@ object TripDataReader {
             avgEleConsumption = avgEle.get(),
             tripFuelConsumption = tripFuel,
             avgFuelConsumptionFromTrip = avgFromTrip,
+            dteFuelKm = dteFuelM.get()?.let { CarSignalMath.rangeKm(it.toFloat()) },
+            dteEleKm = dteEleM.get()?.let { CarSignalMath.rangeKm(it.toFloat()) },
         )
     }
 

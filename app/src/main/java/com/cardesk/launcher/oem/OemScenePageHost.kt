@@ -194,6 +194,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             onOpenMusic = { openMusicApp() },
             onOpenVehicleDetail = { OemCardEnhancer.openVehicleDetail(context) },
             onLaunchApp = { pkg -> launchApp(pkg) },
+            onQuickControl = { id -> executeQuickControl(id) },
             onEditQuickApps = {
                 OemCardEnhancer.openEnhancedSettings(context, OemSettingsActivity.DIALOG_QUICK_APPS)
             },
@@ -411,9 +412,16 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             ?: com.cardesk.launcher.vehicle.HvacState()
         scenePage.bind(latestVehicleInfo, vState, prefs.wallpaper)
         bottomCardsRow.applyTheme(night)
-        bottomCardsRow.refreshApps()
+        bottomCardsRow.refreshOrder()
+        bottomCardsRow.refreshControls(force = true)
+        bottomCardsRow.refreshApps(force = true)
         bottomCardsRow.bindVehicleInfo(latestVehicleInfo)
         bottomCardsRow.bindHvac(vState)
+        bottomCardsRow.bindControlExtras(
+            issOn = scenePage.quickIssOn,
+            ambientOn = prefs.ambientEnabled,
+            hotspotOn = HotspotController.isEnablingOrEnabled(context),
+        )
         syncTrack(MusicController.get().track)
         scenePage.invalidate()
     }
@@ -537,6 +545,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         scenePage.onWallpaperDot = { index ->
             prefs.wallpaper = index
             prefs.wallpaperCustom = false
+            prefs.wallpaperCustomActiveId = ""
             prefs.wallpaperDefaultDayNight = false
             prefs.videoWallpaperEnabled = false
             OemCardEnhancer.refreshWallpaperAndCards()
@@ -664,7 +673,10 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             SceneQuickControls.ISS_TOGGLE -> {
                 val target = !(scenePage.quickIssOn ?: true)
                 VehicleController.setIssEnabled(target) { ok, msg ->
-                    if (ok) scenePage.quickIssOn = target
+                    if (ok) {
+                        scenePage.quickIssOn = target
+                        post { bottomCardsRow.bindControlExtras(issOn = target) }
+                    }
                     toast(msg)
                 }
             }
@@ -684,16 +696,20 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
                 val next = !prefs.ambientEnabled
                 AmbientLightController.setEnabled(context, next)
                 scenePage.quickAmbientOn = next
+                bottomCardsRow.bindControlExtras(ambientOn = next)
                 toast(if (next) "已开启音乐氛围灯" else "已关闭音乐氛围灯")
             }
             SceneQuickControls.HOTSPOT_TOGGLE -> {
                 val target = !HotspotController.isEnablingOrEnabled(context)
                 HotspotController.setEnabledAsync(context, target, "桌面快捷车控") { res ->
-                    scenePage.quickHotspotOn = HotspotController.isEnablingOrEnabled(context)
+                    val on = HotspotController.isEnablingOrEnabled(context)
+                    scenePage.quickHotspotOn = on
+                    post { bottomCardsRow.bindControlExtras(hotspotOn = on) }
                     toast(res.message)
                 }
             }
         }
+        bottomCardsRow.bindHvac(VehicleController.state)
         scenePage.invalidate()
     }
 

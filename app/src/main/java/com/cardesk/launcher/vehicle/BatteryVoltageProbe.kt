@@ -229,8 +229,14 @@ object BatteryVoltageProbe {
         // 1. 候选电压汇总 + OBD2 CarDiagnosticManager
         val obd = probeObdDiagnostic()
         val canbus = probeCanbusService()
+        val ecarxRaw = if (EcarxSignals.isAvailable()) EcarxSignals.batteryVoltageRaw() else null
         val ecarxV = if (EcarxSignals.isAvailable()) EcarxSignals.batteryVoltage() else null
-        lines += "电瓶电压探测：ECarXCar=${ecarxV ?: "不可用"} | OBD2(${obd.status}) | CANBus(${canbus.status})"
+        val ecarxDesc = when {
+            ecarxV != null -> "${ecarxV}V(raw=$ecarxRaw)"
+            ecarxRaw != null -> "原始=$ecarxRaw(未归一化)"
+            else -> "不可用"
+        }
+        lines += "电瓶电压探测：ECarXCar=$ecarxDesc | OBD2(${obd.status}) | CANBus(${canbus.status})"
         if (obd.detail.isNotEmpty()) {
             lines += "OBD2 LiveFrame 原始：${obd.detail}"
         }

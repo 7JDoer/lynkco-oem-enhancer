@@ -467,13 +467,36 @@ class KeyActionExecutor(
         }
     }
 
-    /** 打开 360 环影。 */
+    /** 打开/切换 360 环影（领克实车走 AdaptAPI 2 参 FUNC_360=0x23030100，失败再回退 Activity/广播）。 */
     private fun open360(source: String) {
         Logx.i(LogTags.KEYS, "按键增强：打开 360", "source" to source)
         val custom = onToggle360
         if (custom != null) {
             custom.invoke()
             return
+        }
+        val gw = VehicleController.gateway
+        if (gw.isConnected() && gw.id != "mock") {
+            val cur = runCatching { gw.readFunction(com.cardesk.launcher.vehicle.HvacIds.FUNC_360) }.getOrNull()
+            val target = if (cur == 1) 0 else 1
+            val ok = runCatching {
+                gw.writeFunction(com.cardesk.launcher.vehicle.HvacIds.FUNC_360, target) ||
+                    gw.setHvac(
+                        com.cardesk.launcher.vehicle.HvacIds.FUNC_360,
+                        com.cardesk.launcher.vehicle.HvacIds.ZONE_GLOBAL,
+                        target,
+                    )
+            }.getOrDefault(false)
+            Logx.i(
+                LogTags.KEYS,
+                "按键增强：360 车控通道写入",
+                "source" to source,
+                "gateway" to gw.id,
+                "cur" to (cur ?: -1),
+                "target" to target,
+                "ok" to ok,
+            )
+            if (ok) return
         }
         val candidates = listOf(
             android.content.ComponentName("com.ecarx.avm", "com.ecarx.avm.MainActivity"),
@@ -484,21 +507,16 @@ class KeyActionExecutor(
                 context.startActivity(Intent().setComponent(cn).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 true
             }.getOrDefault(false)
-            if (ok) return
-        }
-        val hvacOk = runCatching {
-            val gw = VehicleController.gateway
-            if (gw.isConnected() && gw.id != "mock") {
-                gw.setHvac(0x20150100, 0, 1)
-            } else {
-                false
+            if (ok) {
+                Logx.i(LogTags.KEYS, "按键增强：已拉起 360 Activity", "source" to source, "component" to cn.flattenToShortString())
+                return
             }
+        }
+        val bcastOk = runCatching {
+            context.sendBroadcast(Intent("ecarx.intent.action.OPEN_AVM"))
+            true
         }.getOrDefault(false)
-        if (!hvacOk) {
-            runCatching {
-                context.sendBroadcast(Intent("ecarx.intent.action.OPEN_AVM"))
-            }
-        }
+        Logx.i(LogTags.KEYS, "按键增强：已发送 OPEN_AVM 广播兜底", "source" to source, "ok" to bcastOk)
     }
 
     /**

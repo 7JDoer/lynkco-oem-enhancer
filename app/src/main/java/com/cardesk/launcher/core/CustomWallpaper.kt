@@ -5,30 +5,31 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.util.LruCache
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * 自定义壁纸。
+ * 自定义静态壁纸与本地导入壁纸库。
  *
- * ## 口径（与「资源占用性能对比」会话里的结论一致）
+ * ## 口径
  *
- * 导入时**只解一次**，并且在后台线程里：
+ * 导入时在后台线程**只解一次**：
  * 1. `inJustDecodeBounds` 读尺寸，按 2 的幂算 `inSampleSize`，避免把 4K 原图整张解进内存；
  * 2. 解出来立刻**等比缩放 + 居中裁切**到 [TARGET_W]×[TARGET_H]（1920×1080）；
- * 3. 只把这张**预缩放副本**存成 JPEG 落盘（约 0.2–0.8 MB），原图不留在 App 里；
- * 4. 冷启动/切换时只解这张小图（约 80–150 ms），并且**只保留一张**全屏位图
- *    （[cachedBitmap] 单槽缓存），不进 [com.cardesk.launcher.ui.widget.WallpaperRenderer] 的 LRU。
+ * 3. 只把预缩放副本存成 JPEG 落盘（约 0.2–0.8 MB），不保留 4K 原图；
+ * 4. 内存缓存严格限额：日/夜槽位与图库当前生效位图各最多留 1 张全屏位图，缩略图走小容量 `LruCache`。
  *
- * 夜间模式不额外存第二张图：绘制时盖一层 scrim（见 BackgroundView）。
+ * ## 文件布局
  *
- * ## 文件
- *
- * `filesDir/custom_wallpaper/wallpaper.jpg`
+ * - `filesDir/custom_wallpaper/wallpaper.jpg`：日间兼容槽位
+ * - `filesDir/custom_wallpaper/wallpaper_night.jpg`：夜间兼容槽位
+ * - `filesDir/custom_wallpaper/gallery/<id>.jpg`：多图导入壁纸库（供单选应用与壁纸轮播勾选）
  */
 object CustomWallpaper {
 
@@ -36,9 +37,27 @@ object CustomWallpaper {
     const val TARGET_H = 1080
 
     private const val DIR = "custom_wallpaper"
+    private const val GALLERY_DIR = "gallery"
     private const val FILE_DAY = "wallpaper.jpg"
     private const val FILE_NIGHT = "wallpaper_night.jpg"
+    private const val LEGACY_DAY_ID = "legacy_day.jpg"
+    private const val LEGACY_NIGHT_ID = "legacy_night.jpg"
     private const val QUALITY = 88
+
+    private val seq = AtomicInteger(0)
+
+    data class GalleryItem(
+        val id: String,
+        val file: File,
+        val modifiedAt: Long,
+    )
+
+    data class BatchImportResult(
+        val importedIds: List<String>,
+        val failedCount: Int,
+    ) {
+        val successCount: Int get() = importedIds.size
+    }
 
     /** 双槽缓存：日间与夜间自定义壁纸的全屏位图（各最多留一张）。 */
     @Volatile
@@ -47,12 +66,29 @@ object CustomWallpaper {
     @Volatile
     private var cachedNight: Bitmap? = null
 
+    /** 图库单槽全屏缓存（仅保留当前显示中的那一张）。 */
+    @Volatile
+    private var cachedGalleryId: String? = null
+
+    @Volatile
+    private var cachedGalleryBmp: Bitmap? = null
+
+    /** 图库缩略图缓存（最多 24 张 RGB_565 240×135 ≈ 1.5MB）。 */
+    private val thumbCache = object : LruCache<String, Bitmap>(24) {}
+
     fun dayFile(context: Context): File = File(File(context.filesDir, DIR), FILE_DAY)
 
     fun nightFile(context: Context): File = File(File(context.filesDir, DIR), FILE_NIGHT)
 
     fun file(context: Context, night: Boolean = false): File =
         if (night) nightFile(context) else dayFile(context)
+
+    fun galleryDir(context: Context): File = File(File(context.filesDir, DIR), GALLERY_DIR)
+
+    fun galleryFile(context: Context, id: String): File {
+        val safeName = File(id).name
+        return File(galleryDir(context), safeName)
+    }
 
     fun hasDay(context: Context): Boolean {
         val f = dayFile(context)
@@ -64,8 +100,39 @@ object CustomWallpaper {
         return f.isFile && f.length() > 0
     }
 
-    /** 是否已导入任意一张自定义静态壁纸（日间或夜间）。 */
-    fun has(context: Context): Boolean = hasDay(context) || hasNight(context)
+    fun hasGallery(context: Context): Boolean = listGallery(context).isNotEmpty()
+
+    /** 是否已导入任意一张自定义静态壁纸（日间、夜间或图库）。 */
+    fun has(context: Context): Boolean = hasDay(context) || hasNight(context) || hasGallery(context)
+
+    /** 首次访问图库时把历史单图槽位平滑纳入图库，避免老用户升级后看不到已导入的壁纸。 */
+    @Synchronized
+    fun ensureLegacyMigrated(context: Context) {
+        val gDir = galleryDir(context)
+        val existing = gDir.listFiles()?.count { it.isFile && it.length() > 0L } ?: 0
+        if (existing > 0) return
+        val day = dayFile(context)
+        val night = nightFile(context)
+        if (!day.isFile && !night.isFile) return
+        gDir.mkdirs()
+        if (day.isFile && day.length() > 0L) {
+            runCatching { day.copyTo(File(gDir, LEGACY_DAY_ID), overwrite = true) }
+        }
+        if (night.isFile && night.length() > 0L) {
+            runCatching { night.copyTo(File(gDir, LEGACY_NIGHT_ID), overwrite = true) }
+        }
+    }
+
+    /** 列出全部已导入的静态壁纸（按最新导入在前排序）。 */
+    fun listGallery(context: Context): List<GalleryItem> {
+        ensureLegacyMigrated(context)
+        val dir = galleryDir(context)
+        val files = dir.listFiles() ?: return emptyList()
+        return files
+            .filter { it.isFile && it.length() > 0L }
+            .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+            .map { GalleryItem(id = it.name, file = it, modifiedAt = it.lastModified()) }
+    }
 
     /** 当前日夜模式下是否命中了**独立夜间静态壁纸**（命中时绘制不再叠加人工压暗 scrim）。 */
     fun usesDedicatedNight(context: Context, night: Boolean): Boolean = night && hasNight(context)
@@ -82,32 +149,79 @@ object CustomWallpaper {
     fun cachedBitmap(night: Boolean = false): Bitmap? =
         (if (night) cachedNight else cachedDay)?.takeIf { !it.isRecycled }
 
-    /** 已解码的当前日夜模式生效位图（未缓存则返回 null）。 */
-    fun cachedForMode(context: Context, night: Boolean): Bitmap? =
-        if (!has(context)) null else cachedBitmap(activeSlotIsNight(context, night))
+    /** 已解码的指定图库壁纸（未命中缓存返回 null）。 */
+    fun cachedGalleryBitmap(id: String): Bitmap? =
+        if (cachedGalleryId == id) cachedGalleryBmp?.takeIf { !it.isRecycled } else null
 
-    /** 丢掉缓存（传 null 清两槽；传 true/false 只清对应槽位）。 */
-    fun invalidate(night: Boolean? = null) {
-        if (night == null || !night) {
-            val old = cachedDay
-            cachedDay = null
-            if (old != null && !old.isRecycled) old.recycle()
+    /** 已解码的当前日夜模式生效位图（未缓存则返回 null）。 */
+    fun cachedForMode(context: Context, night: Boolean, activeGalleryId: String? = null): Bitmap? {
+        if (!activeGalleryId.isNullOrBlank()) {
+            cachedGalleryBitmap(activeGalleryId)?.let { return it }
         }
-        if (night == null || night) {
-            val old = cachedNight
-            cachedNight = null
-            if (old != null && !old.isRecycled) old.recycle()
-        }
+        return if (!has(context)) null else cachedBitmap(activeSlotIsNight(context, night))
     }
 
     /**
-     * 解码落盘的预缩放副本（后台线程调用，结果进对应槽位缓存）。
-     *
-     * @return 解码失败（文件损坏/被删）时返回 null。
+     * 丢掉缓存（传 null 清全部；传 true/false 只清对应槽位）。
+     * 不主动调用 `recycle()`，避免正在绘制中的 `BackgroundView` / `ImageView` 踩到已回收位图。
      */
+    fun invalidate(night: Boolean? = null) {
+        if (night == null || !night) {
+            cachedDay = null
+        }
+        if (night == null || night) {
+            cachedNight = null
+        }
+        if (night == null) {
+            cachedGalleryId = null
+            cachedGalleryBmp = null
+            synchronized(thumbCache) { thumbCache.evictAll() }
+        }
+    }
+
+    /** 解码落盘的预缩放副本（日/夜兼容槽位）。 */
     fun loadScaled(context: Context, night: Boolean = false): Bitmap? {
         cachedBitmap(night)?.let { return it }
         val f = file(context, night)
+        val bmp = decodeFittedFile(f) ?: return null
+        if (night) cachedNight = bmp else cachedDay = bmp
+        return bmp
+    }
+
+    /** 解码图库中指定 ID 的全屏位图（单槽缓存，切换壁纸不堆叠内存）。 */
+    fun loadGalleryBitmap(context: Context, id: String): Bitmap? {
+        if (id.isBlank()) return null
+        cachedGalleryBitmap(id)?.let { return it }
+        val f = galleryFile(context, id)
+        val bmp = decodeFittedFile(f) ?: return null
+        cachedGalleryId = id
+        cachedGalleryBmp = bmp
+        return bmp
+    }
+
+    /** 加载图库缩略图（供设置页壁纸库与壁纸轮播勾选条使用）。 */
+    fun loadThumb(context: Context, id: String, targetW: Int = 240, targetH: Int = 135): Bitmap? {
+        if (id.isBlank()) return null
+        synchronized(thumbCache) {
+            thumbCache.get(id)?.takeIf { !it.isRecycled }?.let { return it }
+        }
+        val f = galleryFile(context, id)
+        if (!f.isFile || f.length() <= 0L) return null
+        val bmp = runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(f.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, targetW, targetH)
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeFile(f.absolutePath, opts)
+        }.getOrNull() ?: return null
+        synchronized(thumbCache) { thumbCache.put(id, bmp) }
+        return bmp
+    }
+
+    private fun decodeFittedFile(f: File): Bitmap? {
         if (!f.isFile || f.length() <= 0L) return null
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -120,7 +234,6 @@ object CustomWallpaper {
             val decoded = BitmapFactory.decodeFile(f.absolutePath, opts) ?: return null
             val fitted = fitTo(decoded, TARGET_W, TARGET_H)
             if (fitted !== decoded) decoded.recycle()
-            if (night) cachedNight = fitted else cachedDay = fitted
             fitted
         } catch (e: Exception) {
             Logx.w(LogTags.SETTING, "自定义壁纸解码失败", e)
@@ -132,57 +245,113 @@ object CustomWallpaper {
     fun loadForMode(context: Context, night: Boolean): Bitmap? {
         if (!has(context)) return null
         val slotNight = activeSlotIsNight(context, night)
-        return loadScaled(context, slotNight) ?: loadScaled(context, !slotNight)
+        val slotBmp = loadScaled(context, slotNight) ?: loadScaled(context, !slotNight)
+        if (slotBmp != null) return slotBmp
+        val first = listGallery(context).firstOrNull() ?: return null
+        return loadGalleryBitmap(context, first.id)
     }
 
     /**
-     * 从本地文件导入静态壁纸（后台线程调用，供在线壁纸下载后复用同一套缩放裁切链路）。
+     * 加载当前生效的自定义静态壁纸：
+     * 优先按 [activeGalleryId] 加载用户主动选中或壁纸轮播切到的图库壁纸；
+     * 若未指定或文件已删，则自动回落至日/夜槽位或图库首图。
      */
-    fun importFromFile(context: Context, source: File, night: Boolean = false): Boolean {
+    fun loadActiveForMode(context: Context, night: Boolean, activeGalleryId: String?): Bitmap? {
+        if (!activeGalleryId.isNullOrBlank()) {
+            val f = galleryFile(context, activeGalleryId)
+            if (f.isFile && f.length() > 0L) {
+                loadGalleryBitmap(context, activeGalleryId)?.let { return it }
+            }
+        }
+        return loadForMode(context, night)
+    }
+
+    /** 从本地文件导入单张静态壁纸（同时写入图库与日/夜槽位）。 */
+    fun importFromFile(context: Context, source: File, night: Boolean = false): Boolean =
+        importFromFileReturningId(context, source, night, updateSlot = true) != null
+
+    /** 从本地文件批量导入多张静态壁纸（后台线程调用）。 */
+    fun importManyFromFiles(context: Context, files: List<File>, night: Boolean = false): BatchImportResult {
+        ensureLegacyMigrated(context)
+        val imported = ArrayList<String>(files.size)
+        var failed = 0
+        for (file in files) {
+            val id = importFromFileReturningId(context, file, night, updateSlot = imported.isEmpty())
+            if (id != null) imported.add(id) else failed++
+        }
+        return BatchImportResult(imported, failed)
+    }
+
+    /** 从相册 Uri 导入单张静态壁纸（同时写入图库与日/夜槽位）。 */
+    fun importFromUri(context: Context, uri: Uri, night: Boolean = false): Boolean =
+        importFromUriReturningId(context, uri, night, updateSlot = true) != null
+
+    /** 从相册/系统选择器返回的多个 Uri 批量导入静态壁纸（后台线程调用）。 */
+    fun importManyFromUris(context: Context, uris: List<Uri>, night: Boolean = false): BatchImportResult {
+        ensureLegacyMigrated(context)
+        val imported = ArrayList<String>(uris.size)
+        var failed = 0
+        for (uri in uris) {
+            val id = importFromUriReturningId(context, uri, night, updateSlot = imported.isEmpty())
+            if (id != null) imported.add(id) else failed++
+        }
+        return BatchImportResult(imported, failed)
+    }
+
+    private fun importFromFileReturningId(
+        context: Context,
+        source: File,
+        night: Boolean,
+        updateSlot: Boolean,
+    ): String? {
         return try {
             if (!source.isFile || source.length() <= 0L) {
                 Logx.w(LogTags.SETTING, "自定义壁纸导入失败：文件不存在或为空", "path" to source.absolutePath)
-                return false
+                return null
             }
             val bytes = source.inputStream().use { readAllBounded(it) }
-            importBytes(context, bytes, night)
+            importBytesToGallery(context, bytes, night, updateSlot)
         } catch (e: Exception) {
             Logx.w(LogTags.SETTING, "自定义壁纸从文件导入失败", e, "path" to source.absolutePath)
-            false
+            null
         }
     }
 
-    /**
-     * 从相册 Uri 导入（后台线程调用）。
-     *
-     * 失败都返回 false 并写日志，调用方只需要提示用户。
-     */
-    fun importFromUri(context: Context, uri: Uri, night: Boolean = false): Boolean {
+    private fun importFromUriReturningId(
+        context: Context,
+        uri: Uri,
+        night: Boolean,
+        updateSlot: Boolean,
+    ): String? {
         return try {
             val resolver = context.contentResolver
-            // content:// 的流可能只能读一次（相册 provider 常见）：整个读进内存再解两遍。
             val bytes = resolver.openInputStream(uri)?.use { readAllBounded(it) }
                 ?: run {
-                    Logx.w(LogTags.SETTING, "自定义壁纸导入失败：打不开图片")
-                    return false
+                    Logx.w(LogTags.SETTING, "自定义壁纸导入失败：打不开图片", "uri" to uri.toString())
+                    return null
                 }
-            importBytes(context, bytes, night)
+            importBytesToGallery(context, bytes, night, updateSlot)
         } catch (e: Exception) {
-            Logx.w(LogTags.SETTING, "自定义壁纸导入失败", e)
-            false
+            Logx.w(LogTags.SETTING, "自定义壁纸导入失败", e, "uri" to uri.toString())
+            null
         }
     }
 
-    private fun importBytes(context: Context, bytes: ByteArray, night: Boolean): Boolean {
+    private fun importBytesToGallery(
+        context: Context,
+        bytes: ByteArray,
+        night: Boolean,
+        updateSlot: Boolean,
+    ): String? {
         if (bytes.isEmpty()) {
             Logx.w(LogTags.SETTING, "自定义壁纸导入失败：图片为空")
-            return false
+            return null
         }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             Logx.w(LogTags.SETTING, "自定义壁纸导入失败：读不到图片尺寸")
-            return false
+            return null
         }
         val opts = BitmapFactory.Options().apply {
             inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, TARGET_W, TARGET_H)
@@ -191,53 +360,97 @@ object CustomWallpaper {
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             ?: run {
                 Logx.w(LogTags.SETTING, "自定义壁纸导入失败：解码为空")
-                return false
+                return null
             }
         val orientation = parseJpegOrientation(bytes)
         val rotated = if (orientation != 0) rotate(decoded, orientation) else decoded
         val fitted = fitTo(rotated, TARGET_W, TARGET_H)
         if (rotated !== decoded) decoded.recycle()
         if (fitted !== rotated) rotated.recycle()
-        val out = file(context, night)
-        out.parentFile?.mkdirs()
-        FileOutputStream(out).use { fitted.compress(Bitmap.CompressFormat.JPEG, QUALITY, it) }
+
+        val gDir = galleryDir(context)
+        gDir.mkdirs()
+        val id = "wp_${System.currentTimeMillis()}_${seq.incrementAndGet()}.jpg"
+        val galleryOut = File(gDir, id)
+        FileOutputStream(galleryOut).use { fitted.compress(Bitmap.CompressFormat.JPEG, QUALITY, it) }
         fitted.recycle()
-        invalidate(night)
+
+        if (updateSlot) {
+            val slotOut = file(context, night)
+            slotOut.parentFile?.mkdirs()
+            runCatching { galleryOut.copyTo(slotOut, overwrite = true) }
+            invalidate(night)
+        }
+        synchronized(thumbCache) { thumbCache.remove(id) }
         Logx.i(
             LogTags.SETTING,
             "自定义壁纸已导入",
+            "id" to id,
             "night" to night,
             "srcW" to bounds.outWidth,
             "srcH" to bounds.outHeight,
             "sample" to opts.inSampleSize,
-            "bytes" to out.length(),
+            "bytes" to galleryOut.length(),
         )
-        return true
+        return id
     }
 
-    /** 删除日间自定义壁纸。 */
+    /** 将指定图库壁纸同步到日间或夜间兼容槽位。 */
+    fun applyGalleryToSlot(context: Context, id: String, night: Boolean = false): Boolean {
+        val src = galleryFile(context, id)
+        if (!src.isFile || src.length() <= 0L) return false
+        return runCatching {
+            val dst = file(context, night)
+            dst.parentFile?.mkdirs()
+            src.copyTo(dst, overwrite = true)
+            invalidate(night)
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 删除图库中的单张已导入壁纸。 */
+    fun deleteGalleryItem(context: Context, id: String): Boolean {
+        if (id.isBlank()) return false
+        val f = galleryFile(context, id)
+        val deleted = runCatching { f.delete() }.getOrDefault(false)
+        if (cachedGalleryId == id) {
+            cachedGalleryId = null
+            cachedGalleryBmp = null
+        }
+        synchronized(thumbCache) { thumbCache.remove(id) }
+        // 若图库已空，同步清理兼容槽位
+        val remain = galleryDir(context).listFiles()?.filter { it.isFile && it.length() > 0L }.orEmpty()
+        if (remain.isEmpty()) {
+            resetDay(context)
+            resetNight(context)
+        }
+        return deleted
+    }
+
+    /** 删除日间自定义壁纸槽位。 */
     fun resetDay(context: Context) {
         invalidate(night = false)
         runCatching { dayFile(context).delete() }
     }
 
-    /** 删除夜间自定义壁纸。 */
+    /** 删除夜间自定义壁纸槽位。 */
     fun resetNight(context: Context) {
         invalidate(night = true)
         runCatching { nightFile(context).delete() }
     }
 
-    /** 删除全部自定义壁纸（日间 + 夜间，文件 + 缓存）。 */
+    /** 删除全部自定义壁纸（日间 + 夜间 + 图库，文件 + 缓存）。 */
     fun reset(context: Context) {
-        resetDay(context)
-        resetNight(context)
+        invalidate(night = null)
+        runCatching { dayFile(context).delete() }
+        runCatching { nightFile(context).delete() }
+        runCatching {
+            galleryDir(context).listFiles()?.forEach { runCatching { it.delete() } }
+        }
     }
 
     // ------------------------------------------------------------------ 纯函数（可单测）
 
-    /**
-     * 按 2 的幂算 inSampleSize：解码后的宽高都不小于目标（避免先解 4K 再缩）。
-     */
     fun computeSampleSize(srcW: Int, srcH: Int, targetW: Int, targetH: Int): Int {
         if (srcW <= 0 || srcH <= 0 || targetW <= 0 || targetH <= 0) return 1
         var sample = 1
@@ -247,7 +460,6 @@ object CustomWallpaper {
         return sample
     }
 
-    /** 等比缩放 + 居中裁切到目标尺寸（宽高比不同就以填满为准）。 */
     fun fitTo(src: Bitmap, targetW: Int, targetH: Int): Bitmap {
         if (src.width == targetW && src.height == targetH) return src
         val scale = max(targetW / src.width.toFloat(), targetH / src.height.toFloat())
@@ -268,7 +480,6 @@ object CustomWallpaper {
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
     }
 
-    /** 最多读 64 MB（一张照片足够；防止坏文件把内存吃光）。 */
     private fun readAllBounded(input: java.io.InputStream): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         val buf = ByteArray(64 * 1024)
@@ -283,14 +494,9 @@ object CustomWallpaper {
         return out.toByteArray()
     }
 
-    /**
-     * 读 JPEG 的 EXIF Orientation，返回需要顺时针旋转的角度（0/90/180/270）。
-     *
-     * 只处理最常见的 1/3/6/8；PNG 等非 JPEG 直接返回 0。
-     */
     private fun parseJpegOrientation(bytes: ByteArray): Int {
         return try {
-            var i = 2 // 跳过 SOI
+            var i = 2
             while (i + 4 <= bytes.size) {
                 if ((bytes[i].toInt() and 0xFF) != 0xFF) {
                     i++
@@ -301,7 +507,7 @@ object CustomWallpaper {
                     i += 2
                     continue
                 }
-                if (marker == 0xDA) return 0 // SOS 之后没有元数据
+                if (marker == 0xDA) return 0
                 val len = ((bytes[i + 2].toInt() and 0xFF) shl 8) or (bytes[i + 3].toInt() and 0xFF)
                 if (len < 2) return 0
                 if (marker == 0xE1 && i + 10 <= bytes.size) {
@@ -354,10 +560,11 @@ object CustomWallpaper {
         return 0
     }
 
-    /** 供「资源占用」口径的自检：当前缓存位图的总字节数（日间 + 夜间）。 */
+    /** 供「资源占用」口径的自检：当前缓存位图的总字节数（日间 + 夜间 + 图库当前槽）。 */
     fun cachedBytes(): Long {
         val d = cachedDay?.takeIf { !it.isRecycled }?.byteCount?.toLong() ?: 0L
         val n = cachedNight?.takeIf { !it.isRecycled }?.byteCount?.toLong() ?: 0L
-        return d + n
+        val g = cachedGalleryBmp?.takeIf { !it.isRecycled }?.byteCount?.toLong() ?: 0L
+        return d + n + g
     }
 }

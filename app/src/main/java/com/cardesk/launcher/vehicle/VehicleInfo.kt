@@ -275,10 +275,19 @@ fun currentVehicleInfo(): VehicleInfo {
             // 之前车窗完全没有回读来源，桌面显示的是本地乐观值。
             if (ctx != null) CarBodySignals.attach(ctx)
             val signalsReady = ctx != null && EcarxSignals.connect(ctx)
-            // 续航：优先走 AdaptAPI 的 ISensor 通道
-            // 读不到再退回 ECarXCar 的 SignalManager（老路）。
+            // 续航多级降级：
+            // 1. AdaptAPI ISensor (1050624)
+            // 2. ECarXCar CarSignalManager (getDstToEmpty / getScrDstToEmpty) & PHEV (PA_TS_DTEIndicated)
+            // 3. 标准 VHAL CarPropertyManager (RANGE_REMAINING = 0x11600308，E03 car_service 已注册)
+            // 4. ITripData IDrivingInfo (PA_TS_DTEIndicated / PA_TS_DTEHVBattIndicated)
             val sensorRange = gw.rangeKm()
-            val range = sensorRange ?: (if (signalsReady) EcarxSignals.rangeKm() ?: -1 else -1)
+            val ecarxRange = if (sensorRange == null && signalsReady) EcarxSignals.rangeKm() else null
+            val vhalRange = if (sensorRange == null && ecarxRange == null) CarBodySignals.readRangeRemainingKm() else null
+            val trip = TripDataReader.stats()
+            val tripDteRange = if (sensorRange == null && ecarxRange == null && vhalRange == null) {
+                trip.dteFuelKm ?: trip.dteEleKm
+            } else null
+            val range = sensorRange ?: ecarxRange ?: vhalRange ?: tripDteRange ?: -1
             // 驾驶模式：文档口径先读一参 `getFunctionValue(0x22010100)`，
             // 读不到再退带 zone 的两参（部分固件只实现后者）。
             // 读不到时退避 10s，避免每轮连续触发 3 次失败 Binder 调用与 CarFunctionValueImpl 错误日志刷屏。
@@ -310,8 +319,6 @@ fun currentVehicleInfo(): VehicleInfo {
             // 车窗：IDoorAndWindow → BCM_FUNC_WINDOW → WINDOW_POS 属性
             // （前只有最后一档，而那一档在这台车上不可用）
             val windows = WindowState.resolve(gw, ctx)
-            // 行程与油耗：AdaptAPI 的 ITripData
-            val trip = TripDataReader.stats()
             // 行程1（总行程）只有 VHAL TS_* 属性一条路（ITripData 没有行程1 的 API）。
             val trip1 = runCatching { TripSignals.readTrip1() }.getOrNull()
             // 行程2 兜底：ITripData 读不到时用 TS_OdometerTripMeter2 / TS_EDT_time2。
@@ -332,6 +339,11 @@ fun currentVehicleInfo(): VehicleInfo {
             val odoSensor = AdaptapiSensors.odometerKm().takeIf { it > 0 }
             val odoProperty = CarBodySignals.readOdometerKm()
             val odometer = odoSensor ?: odoProperty ?: -1
+            val battVoltage = BatteryVoltageProbe.readVoltage(ctx, signalsReady)
+            val battEnergyLevel = BatteryVoltageProbe.readEnergyLevel()
+                ?: battVoltage?.takeIf { it > 0f }?.let { v ->
+                    if (v >= 11.8f) BatteryVoltageProbe.ENERGY_LEVEL_HIGH else BatteryVoltageProbe.ENERGY_LEVEL_LOW
+                }
             VehicleInfo(
                 rangeKm = range,
                 odometerKm = odometer,
@@ -358,8 +370,8 @@ fun currentVehicleInfo(): VehicleInfo {
                 // 修正：之前直接退 `tripFuelConsumption`（单位是 L），
                 // 会把「本行程烧了 12.3 升」显示成「12.3 L/100km」，差 100 倍。
                 avgFuelConsumption = trip.avgFuelConsumption ?: trip.avgFuelConsumptionFromTrip,
-                batteryVoltage = BatteryVoltageProbe.readVoltage(ctx, signalsReady),
-                batteryEnergyLevel = BatteryVoltageProbe.readEnergyLevel(),
+                batteryVoltage = battVoltage,
+                batteryEnergyLevel = battEnergyLevel,
                 aqiIndoor = AdaptapiSensors.aqiIndoor().takeIf { it >= 0 },
                 pm25Indoor = AdaptapiSensors.pm25Indoor().takeIf { it >= 0 },
                 maintenanceKm = AdaptapiSensors.maintenanceKm().takeIf { it > 0 },

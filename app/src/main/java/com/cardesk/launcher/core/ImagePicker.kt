@@ -62,36 +62,47 @@ object ImagePicker {
         Strategy(Intent.ACTION_GET_CONTENT, "image/*"),
     )
 
-    /** 按策略构造 intent。 */
-    fun buildIntent(strategy: Strategy): Intent = Intent(strategy.action).apply {
+    /** 按策略构造 intent（默认开启多选，支持一次导入多张静态壁纸）。 */
+    fun buildIntent(strategy: Strategy, allowMultiple: Boolean = true): Intent = Intent(strategy.action).apply {
         addCategory(Intent.CATEGORY_OPENABLE)
         if (strategy.mime != null) type = strategy.mime
+        if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
     }
 
     /**
-     * 从返回的 Intent 里**取图片的 uri**（多级兜底）。
-     *
-     * 顺序与 [VideoPicker.extractUri] 一致：
-     * 1. `intent.data`；
-     * 2. `intent.clipData[i]`；
-     * 3. `intent.getParcelableExtra(EXTRA_STREAM)`。
+     * 从返回的 Intent 里提取**全部**选中的图片 Uri（多选兼容 + 多级兜底）：
+     * 1. `intent.clipData`（系统多选返回的标准承载）；
+     * 2. `intent.data`（单选返回）；
+     * 3. `intent.getParcelableArrayListExtra(EXTRA_STREAM)` / `getParcelableExtra(EXTRA_STREAM)`。
      */
-    fun extractUri(data: Intent?): Uri? {
-        if (data == null) return null
-        data.data?.let { return it }
+    fun extractUris(data: Intent?): List<Uri> {
+        if (data == null) return emptyList()
+        val out = LinkedHashSet<Uri>()
         val clip = data.clipData
         if (clip != null) {
             for (i in 0 until clip.itemCount) {
                 val uri = runCatching { clip.getItemAt(i).uri }.getOrNull()
-                if (uri != null) return uri
+                if (uri != null) out.add(uri)
             }
         }
-        val extra = runCatching {
+        data.data?.let { out.add(it) }
+        runCatching {
             @Suppress("DEPRECATION")
-            data.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
-        }.getOrNull()
-        return extra
+            val list = data.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            list?.forEach { if (it != null) out.add(it) }
+        }
+        runCatching {
+            @Suppress("DEPRECATION")
+            val single = data.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+            if (single != null) out.add(single)
+        }
+        return out.toList()
     }
+
+    /**
+     * 从返回的 Intent 里**取首张图片的 uri**（兼容历史单图调用）。
+     */
+    fun extractUri(data: Intent?): Uri? = extractUris(data).firstOrNull()
 
     /**
      * 判断 uri 是不是「像图片」（按扩展名粗筛）。

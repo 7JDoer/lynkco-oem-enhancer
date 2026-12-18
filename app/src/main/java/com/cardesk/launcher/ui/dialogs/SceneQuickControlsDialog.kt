@@ -25,7 +25,7 @@ class SceneQuickControlsDialog(
     context: Context,
     pal: Palette,
     private val store: SceneQuickControls.Store,
-) : DialogSheet(context, pal, 1480, 820, "自定义快捷车控", 220, 130) {
+) : DialogSheet(context, pal, 1480, 790, "自定义快捷车控", 220, 72) {
 
     var onChanged: ((List<String>) -> Unit)? = null
 

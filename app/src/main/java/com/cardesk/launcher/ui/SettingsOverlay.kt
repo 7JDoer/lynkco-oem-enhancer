@@ -287,6 +287,12 @@ class SettingsOverlay(
     /** 删除夜间自定义壁纸。 */
     var onDeleteCustomNightWallpaper: (() -> Unit)? = null
 
+    /** 从本地导入壁纸库选中单张壁纸立即应用。 */
+    var onSelectCustomGalleryWallpaper: ((String) -> Unit)? = null
+
+    /** 从本地导入壁纸库删除单张壁纸。 */
+    var onDeleteCustomGalleryWallpaper: ((String) -> Unit)? = null
+
     /** 壁纸轮播开关变了。 */
     var onWallpaperCarouselChange: ((Boolean) -> Unit)? = null
 
@@ -3090,9 +3096,10 @@ class SettingsOverlay(
     private fun pageWallpaper() {
         val current = com.cardesk.launcher.core.Wallpapers.normalize(prefs.wallpaper)
         val core = com.cardesk.launcher.core.CustomWallpaper
+        val galleryItems = core.listGallery(context)
         val hasDayCustom = core.hasDay(context)
         val hasNightCustom = core.hasNight(context)
-        val hasCustom = hasDayCustom || hasNightCustom
+        val hasCustom = hasDayCustom || hasNightCustom || galleryItems.isNotEmpty()
         val hasDayVideo = com.cardesk.launcher.core.VideoWallpaper.hasDay(context)
         val hasNightVideo = com.cardesk.launcher.core.VideoWallpaper.hasNight(context)
         val hasAnyVideo = hasDayVideo || hasNightVideo
@@ -3100,10 +3107,19 @@ class SettingsOverlay(
         val usingCustom = !usingVideo && prefs.wallpaperCustom && hasCustom
         val usingDefaultDayNight = !usingVideo && !usingCustom && prefs.wallpaperDefaultDayNight
 
+        val activeGalleryId = prefs.wallpaperCustomActiveId.takeIf { id ->
+            id.isNotBlank() && galleryItems.any { it.id == id }
+        }.orEmpty()
         val dayCustomBmp = if (hasDayCustom) (core.cachedBitmap(night = false) ?: core.loadScaled(context, night = false)) else null
         val nightCustomBmp = if (hasNightCustom) (core.cachedBitmap(night = true) ?: core.loadScaled(context, night = true)) else null
-        val activeCustomIsNight = hasCustom && core.activeSlotIsNight(context, pal.night)
-        val activeCustomBmp = if (activeCustomIsNight) (nightCustomBmp ?: dayCustomBmp) else (dayCustomBmp ?: nightCustomBmp)
+        val activeCustomIsNight = activeGalleryId.isBlank() && hasCustom && core.activeSlotIsNight(context, pal.night)
+        val activeCustomBmp = when {
+            activeGalleryId.isNotBlank() -> core.loadGalleryBitmap(context, activeGalleryId)
+                ?: dayCustomBmp
+                ?: nightCustomBmp
+            activeCustomIsNight -> nightCustomBmp ?: dayCustomBmp
+            else -> dayCustomBmp ?: nightCustomBmp
+        } ?: galleryItems.firstOrNull()?.let { core.loadGalleryBitmap(context, it.id) }
 
         val activeVideoIsNight = hasAnyVideo && com.cardesk.launcher.core.VideoWallpaper.activeSlotIsNight(context, pal.night)
         val dayVideoThumb = if (hasDayVideo) com.cardesk.launcher.core.VideoWallpaper.cachedThumbnail(night = false) else null
@@ -3544,9 +3560,9 @@ class SettingsOverlay(
                     hostCol.addView(slotsRow, LinearLayout.LayoutParams(-1, -2))
 
                     wpButtonRow(
-                        wpButton("导入照片…") { onImportWallpaper?.invoke() },
+                        wpButton("批量导入照片…") { (onPickWallpaper ?: onImportWallpaper)?.invoke() },
                         wpButton(if (hasNightCustom) "更换夜间照片…" else "导入夜间照片…") {
-                            onImportNightWallpaper?.invoke()
+                            (onPickNightWallpaper ?: onImportNightWallpaper)?.invoke()
                         },
                         height = 46,
                         topGap = 12,
@@ -3561,9 +3577,85 @@ class SettingsOverlay(
                     if (staticDeletes.isNotEmpty()) {
                         wpButtonRow(*staticDeletes.toTypedArray(), height = 40, topGap = 4)
                     }
+                    if (galleryItems.isNotEmpty()) {
+                        val galHeader = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        galHeader.addView(
+                            Ui.text(context, "已导入壁纸库（${galleryItems.size} 张）", 14f, pal.textDim, bold = true),
+                            LinearLayout.LayoutParams(0, -2, 1f),
+                        )
+                        galHeader.addView(
+                            Ui.text(context, "点击即可应用", 12f, pal.textFaint),
+                            LinearLayout.LayoutParams(-2, -2),
+                        )
+                        hostCol.addView(galHeader, LinearLayout.LayoutParams(-1, -2).also {
+                            it.topMargin = 10
+                            it.bottomMargin = 6
+                        })
+                        val strip = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                        galleryItems.forEachIndexed { idx, item ->
+                            val isAct = usingCustom && item.id == activeGalleryId
+                            val thumbBmp = core.loadThumb(context, item.id)
+                            val cell = FrameLayout(context).apply {
+                                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+                                setOnClickListener { onSelectCustomGalleryWallpaper?.invoke(item.id) }
+                            }
+                            val iv = android.widget.ImageView(context).apply {
+                                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                                background = Ui.round(pal.surfaceSoft, com.cardesk.launcher.core.Shape.INNER, 1f, Skin.GLASS_STROKE)
+                                clipToOutline = true
+                                if (thumbBmp != null) setImageBitmap(thumbBmp)
+                            }
+                            cell.addView(iv, FrameLayout.LayoutParams(-1, -1))
+                            val bd = View(context).apply {
+                                background = Ui.round(
+                                    0x00000000,
+                                    com.cardesk.launcher.core.Shape.INNER,
+                                    if (isAct) 2.5f else 1f,
+                                    if (isAct) pal.accent else Skin.GLASS_STROKE,
+                                )
+                            }
+                            cell.addView(bd, FrameLayout.LayoutParams(-1, -1))
+                            if (isAct) {
+                                cell.addView(
+                                    modeBadge("当前", active = true),
+                                    FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).also {
+                                        it.leftMargin = 6
+                                        it.bottomMargin = 6
+                                    },
+                                )
+                            }
+                            val delBtn = Ui.text(context, "×", 14f, 0xFFF4F8FC.toInt(), bold = true).apply {
+                                gravity = Gravity.CENTER
+                                background = Ui.round(0xB8121826.toInt(), 12f)
+                                setOnClickListener { onDeleteCustomGalleryWallpaper?.invoke(item.id) }
+                            }
+                            cell.addView(
+                                delBtn,
+                                FrameLayout.LayoutParams(24, 24, Gravity.TOP or Gravity.END).also {
+                                    it.topMargin = 5
+                                    it.rightMargin = 5
+                                },
+                            )
+                            strip.addView(
+                                cell,
+                                LinearLayout.LayoutParams(132, 78).also {
+                                    if (idx > 0) it.leftMargin = 8
+                                },
+                            )
+                        }
+                        val hScroll = android.widget.HorizontalScrollView(context).apply {
+                            isHorizontalScrollBarEnabled = false
+                            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                            addView(strip, FrameLayout.LayoutParams(-2, -2))
+                        }
+                        hostCol.addView(hScroll, LinearLayout.LayoutParams(-1, 82))
+                    }
                 }
 
-                // ③ 静态壁纸轮播
+                // ③ 静态壁纸轮播（支持选择内置预设 / 已导入壁纸 / 混合轮播）
                 wpCard(topGap = 14) {
                     wpCardHeader(title = "壁纸轮播")
                     switchRow(
@@ -3636,6 +3728,246 @@ class SettingsOverlay(
                     hostCol.addView(intervalRow, LinearLayout.LayoutParams(-1, 48).also {
                         it.topMargin = 4
                     })
+
+                    // 轮播来源选择：内置预设 / 已导入壁纸 / 预设 + 已导入
+                    val sourceKeys = com.cardesk.launcher.core.WallpaperCarousel.SOURCE_KEYS
+                    var activeSource = prefs.wallpaperCarouselSource
+                    val sourceRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    sourceRow.addView(
+                        Ui.text(context, "轮播来源", 16f, pal.text, bold = true),
+                        LinearLayout.LayoutParams(-2, -2),
+                    )
+                    sourceRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+                    val sourcePills = ArrayList<TextView>()
+                    val customPickerBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+                    fun paintSourcePills() {
+                        sourceKeys.forEachIndexed { idx, key ->
+                            val on = key == activeSource
+                            val tv = sourcePills[idx]
+                            tv.setTextColor(if (on) pal.accent else pal.textDim)
+                            tv.background = if (on) {
+                                Ui.round(pal.accentSoft, PILL, 1f, pal.accent)
+                            } else {
+                                Ui.round(pal.surfaceStrong, PILL, 1f, Skin.GLASS_STROKE)
+                            }
+                        }
+                        customPickerBox.visibility = if (
+                            galleryItems.isNotEmpty() || activeSource != com.cardesk.launcher.core.WallpaperCarousel.SOURCE_PRESET
+                        ) {
+                            View.VISIBLE
+                        } else {
+                            View.GONE
+                        }
+                    }
+
+                    sourceKeys.forEachIndexed { idx, key ->
+                        val tv = Ui.text(
+                            context,
+                            com.cardesk.launcher.core.WallpaperCarousel.sourceLabel(key),
+                            13f,
+                            pal.textDim,
+                            bold = true,
+                        ).apply {
+                            gravity = Gravity.CENTER
+                            setPadding(12, 0, 12, 0)
+                            Motion.press(this)
+                            setOnClickListener {
+                                if (activeSource == key) return@setOnClickListener
+                                val prev = activeSource
+                                activeSource = key
+                                prefs.wallpaperCarouselSource = key
+                                // 首次切到含导入壁纸的模式且尚未手工配置过勾选列表时，默认全选全部导入壁纸
+                                if (key != com.cardesk.launcher.core.WallpaperCarousel.SOURCE_PRESET &&
+                                    !prefs.wallpaperCarouselCustomConfigured &&
+                                    galleryItems.isNotEmpty()
+                                ) {
+                                    prefs.wallpaperCarouselCustomIds = galleryItems.map { it.id }
+                                }
+                                paintSourcePills()
+                                logSetting("design_wallpaper_carousel_source", "轮播来源", prev, key, LogTags.SETTING)
+                                onWallpaperCarouselChange?.invoke(prefs.wallpaperCarousel)
+                            }
+                        }
+                        sourcePills.add(tv)
+                        sourceRow.addView(
+                            tv,
+                            LinearLayout.LayoutParams(-2, 36).also {
+                                if (idx > 0) it.leftMargin = 6
+                            },
+                        )
+                    }
+                    hostCol.addView(sourceRow, LinearLayout.LayoutParams(-1, 46).also {
+                        it.topMargin = 2
+                    })
+
+                    // 参与轮播的导入壁纸勾选区
+                    val galleryIdSet = galleryItems.map { it.id }.toSet()
+                    val selectedCustomSet = LinkedHashSet<String>().apply {
+                        val saved = prefs.wallpaperCarouselCustomIds.filter { it in galleryIdSet }
+                        if (prefs.wallpaperCarouselCustomConfigured) {
+                            addAll(saved)
+                        } else {
+                            addAll(if (saved.isNotEmpty()) saved else galleryItems.map { it.id })
+                        }
+                    }
+                    if (galleryItems.isEmpty()) {
+                        val emptyRow = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        emptyRow.addView(
+                            Ui.text(context, "暂无已导入壁纸，请先批量导入照片", 13f, pal.textFaint),
+                            LinearLayout.LayoutParams(0, -2, 1f),
+                        )
+                        emptyRow.addView(
+                            wpHeaderPill("去导入…", primary = false) {
+                                (onPickWallpaper ?: onImportWallpaper)?.invoke()
+                            },
+                            LinearLayout.LayoutParams(-2, -2),
+                        )
+                        customPickerBox.addView(emptyRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 8 })
+                    } else {
+                        val pickCountTv = Ui.text(context, "", 13f, pal.textDim, bold = true)
+                        val tileRefMap = LinkedHashMap<String, Triple<android.widget.ImageView, View, TextView>>()
+
+                        fun persistAndPaintCustomSelection() {
+                            val ordered = galleryItems.map { it.id }.filter { it in selectedCustomSet }
+                            prefs.wallpaperCarouselCustomIds = ordered
+                            prefs.wallpaperCarouselCustomConfigured = true
+                            pickCountTv.text = "轮播导入壁纸（已选 ${ordered.size}/${galleryItems.size}）"
+                            for (item in galleryItems) {
+                                val ref = tileRefMap[item.id] ?: continue
+                                val on = item.id in selectedCustomSet
+                                ref.first.alpha = if (on) 1f else 0.48f
+                                ref.second.background = Ui.round(
+                                    0x00000000,
+                                    com.cardesk.launcher.core.Shape.INNER,
+                                    if (on) 2.5f else 1f,
+                                    if (on) pal.accent else Skin.GLASS_STROKE,
+                                )
+                                ref.third.text = if (on) "✓" else ""
+                                ref.third.background = if (on) {
+                                    Ui.round(pal.accent, 11f)
+                                } else {
+                                    Ui.round(0x88121826.toInt(), 11f, 1f, 0x66FFFFFF)
+                                }
+                            }
+                        }
+
+                        val pickHeader = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        pickHeader.addView(pickCountTv, LinearLayout.LayoutParams(0, -2, 1f))
+                        val selectAllMini = Ui.text(context, "全选", 12f, pal.accent, bold = true).apply {
+                            setPadding(10, 3, 10, 3)
+                            background = Ui.round(pal.surfaceStrong, PILL, 1f, Skin.GLASS_STROKE)
+                            Motion.press(this)
+                            setOnClickListener {
+                                galleryItems.forEach { selectedCustomSet.add(it.id) }
+                                if (activeSource == com.cardesk.launcher.core.WallpaperCarousel.SOURCE_PRESET) {
+                                    activeSource = com.cardesk.launcher.core.WallpaperCarousel.SOURCE_CUSTOM
+                                    prefs.wallpaperCarouselSource = activeSource
+                                    paintSourcePills()
+                                }
+                                persistAndPaintCustomSelection()
+                                onWallpaperCarouselChange?.invoke(prefs.wallpaperCarousel)
+                            }
+                        }
+                        val clearMini = Ui.text(context, "清空", 12f, pal.textDim, bold = true).apply {
+                            setPadding(10, 3, 10, 3)
+                            background = Ui.round(pal.surfaceStrong, PILL, 1f, Skin.GLASS_STROKE)
+                            Motion.press(this)
+                            setOnClickListener {
+                                selectedCustomSet.clear()
+                                persistAndPaintCustomSelection()
+                                onWallpaperCarouselChange?.invoke(prefs.wallpaperCarousel)
+                            }
+                        }
+                        pickHeader.addView(selectAllMini, LinearLayout.LayoutParams(-2, -2))
+                        pickHeader.addView(clearMini, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 6 })
+                        customPickerBox.addView(pickHeader, LinearLayout.LayoutParams(-1, -2).also {
+                            it.topMargin = 8
+                            it.bottomMargin = 6
+                        })
+
+                        val pickStrip = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                        galleryItems.forEachIndexed { idx, item ->
+                            val thumbBmp = core.loadThumb(context, item.id)
+                            val cell = FrameLayout(context).apply {
+                                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+                            }
+                            val iv = android.widget.ImageView(context).apply {
+                                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                                background = Ui.round(pal.surfaceSoft, com.cardesk.launcher.core.Shape.INNER, 1f, Skin.GLASS_STROKE)
+                                clipToOutline = true
+                                if (thumbBmp != null) setImageBitmap(thumbBmp)
+                            }
+                            val bd = View(context)
+                            val chk = Ui.text(context, "", 13f, pal.accentInk, bold = true).apply {
+                                gravity = Gravity.CENTER
+                            }
+                            cell.addView(iv, FrameLayout.LayoutParams(-1, -1))
+                            cell.addView(bd, FrameLayout.LayoutParams(-1, -1))
+                            cell.addView(
+                                chk,
+                                FrameLayout.LayoutParams(22, 22, Gravity.TOP or Gravity.END).also {
+                                    it.topMargin = 5
+                                    it.rightMargin = 5
+                                },
+                            )
+                            tileRefMap[item.id] = Triple(iv, bd, chk)
+                            cell.setOnClickListener {
+                                if (!selectedCustomSet.add(item.id)) {
+                                    selectedCustomSet.remove(item.id)
+                                } else if (activeSource == com.cardesk.launcher.core.WallpaperCarousel.SOURCE_PRESET) {
+                                    activeSource = com.cardesk.launcher.core.WallpaperCarousel.SOURCE_CUSTOM
+                                    prefs.wallpaperCarouselSource = activeSource
+                                    paintSourcePills()
+                                    com.cardesk.launcher.core.log.LogTools.toast(context, "轮播来源已切换为：已导入壁纸")
+                                }
+                                persistAndPaintCustomSelection()
+                                onWallpaperCarouselChange?.invoke(prefs.wallpaperCarousel)
+                            }
+                            pickStrip.addView(
+                                cell,
+                                LinearLayout.LayoutParams(120, 72).also {
+                                    if (idx > 0) it.leftMargin = 8
+                                },
+                            )
+                        }
+                        val pickScroll = android.widget.HorizontalScrollView(context).apply {
+                            isHorizontalScrollBarEnabled = false
+                            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                            addView(pickStrip, FrameLayout.LayoutParams(-2, -2))
+                        }
+                        customPickerBox.addView(pickScroll, LinearLayout.LayoutParams(-1, 76))
+                        // 初次绘制不写盘 configured，只同步 UI
+                        pickCountTv.text = "轮播导入壁纸（已选 ${selectedCustomSet.size}/${galleryItems.size}）"
+                        for (item in galleryItems) {
+                            val ref = tileRefMap[item.id] ?: continue
+                            val on = item.id in selectedCustomSet
+                            ref.first.alpha = if (on) 1f else 0.48f
+                            ref.second.background = Ui.round(
+                                0x00000000,
+                                com.cardesk.launcher.core.Shape.INNER,
+                                if (on) 2.5f else 1f,
+                                if (on) pal.accent else Skin.GLASS_STROKE,
+                            )
+                            ref.third.text = if (on) "✓" else ""
+                            ref.third.background = if (on) {
+                                Ui.round(pal.accent, 11f)
+                            } else {
+                                Ui.round(0x88121826.toInt(), 11f, 1f, 0x66FFFFFF)
+                            }
+                        }
+                    }
+                    paintSourcePills()
+                    hostCol.addView(customPickerBox, LinearLayout.LayoutParams(-1, -2))
                 }
             }
 

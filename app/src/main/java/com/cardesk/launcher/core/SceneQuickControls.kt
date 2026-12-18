@@ -84,11 +84,12 @@ object SceneQuickControls {
 
     private val BY_ID: Map<String, ControlDef> = ALL.associateBy { it.id }
 
-    /** 默认 3 个槽位（与原版快捷车控卡片完全一致）。 */
+    /** 默认 4 个槽位（与负一屏 2×2 快捷车控卡片一致）。 */
     val DEFAULT_SLOTS: List<String> = listOf(
         SEAT_HEAT_DRIVER,
         SEAT_VENT_DRIVER,
-        MAX_FAN,
+        HVAC_AC,
+        DEFROST_FRONT,
     )
 
     fun defOf(id: String): ControlDef? = BY_ID[id]

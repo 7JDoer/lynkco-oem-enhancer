@@ -62,6 +62,9 @@ object HvacIds {
     const val BLOWING_LEG_WINDOW = 0x10070106
     const val BLOWING_ALL = 0x10070107
 
+    // 360 全景（ECARX AdaptAPI 实车功能号，2 参 setFunctionValue(FUNC_360, 1/0)）
+    const val FUNC_360 = 0x23030100
+
     // 区域
     const val ZONE_DRIVER = 1
     const val ZONE_PASSENGER = 4

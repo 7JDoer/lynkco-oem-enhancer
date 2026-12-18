@@ -377,18 +377,25 @@ class OemVehicleStateWidgetCard(
             alert = false,
         )
         sensorBattery.bind(
-            when (info.batteryEnergyLevel) {
-                BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> "正常"
-                BatteryVoltageProbe.ENERGY_LEVEL_LOW -> "偏低"
+            when {
+                info.batteryVoltage != null && info.batteryVoltage > 0f ->
+                    String.format(Locale.US, "%.1fV", info.batteryVoltage)
+                info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> "正常"
+                info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW -> "偏低"
                 else -> "--"
             },
-            when (info.batteryEnergyLevel) {
-                BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> p.accent
-                BatteryVoltageProbe.ENERGY_LEVEL_LOW -> p.warm
+            when {
+                info.batteryVoltage != null && info.batteryVoltage > 0f -> {
+                    val ok = info.batteryVoltage >= 11.8f && info.batteryEnergyLevel != BatteryVoltageProbe.ENERGY_LEVEL_LOW
+                    if (ok) p.accent else p.warm
+                }
+                info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> p.accent
+                info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW -> p.warm
                 else -> p.textSub
             },
             p,
-            alert = info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW,
+            alert = info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW ||
+                (info.batteryVoltage != null && info.batteryVoltage > 0f && info.batteryVoltage < 11.8f),
         )
         sensorOil.bind(
             AdaptapiSensors.oilLevelLabel(info.oilLevelEvent),

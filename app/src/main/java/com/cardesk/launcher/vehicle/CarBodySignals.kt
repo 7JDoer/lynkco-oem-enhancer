@@ -77,6 +77,11 @@ object CarBodySignals {
     private var odometerCacheAt = 0L
     private var odometerNextTryAt = 0L
 
+    // 续航缓存（标准 VHAL RANGE_REMAINING = 0x11600308）
+    private var rangeCache: Int? = null
+    private var rangeCacheAt = 0L
+    private var rangeNextTryAt = 0L
+
     // 车外温度缓存
     private var outsideTempCache: Float? = null
     private var outsideTempCacheAt = 0L
@@ -119,6 +124,9 @@ object CarBodySignals {
         odometerCache = null
         odometerCacheAt = 0L
         odometerNextTryAt = 0L
+        rangeCache = null
+        rangeCacheAt = 0L
+        rangeNextTryAt = 0L
         outsideTempCache = null
         outsideTempCacheAt = 0L
         outsideTempNextTryAt = 0L
@@ -305,6 +313,36 @@ object CarBodySignals {
         odometerCache = km
         odometerCacheAt = now
         Logx.i(LogTags.SIGNAL, "总里程", "km" to km)
+        return km
+    }
+
+    /**
+     * 剩余续航（km），走标准 VHAL `VehiclePropertyIds.RANGE_REMAINING`（`0x11600308`，单位米或公里）。
+     *
+     * E03 `car_service` 明确注册了 `0x11600308(Float)`；当 `ISensor` 1050624 返回 0.0 时作为高可靠兜底。
+     */
+    fun readRangeRemainingKm(): Int? {
+        val now = System.currentTimeMillis()
+        rangeCache?.let { if (now - rangeCacheAt < ODOMETER_CACHE_MS) return it }
+        if (now < rangeNextTryAt) return null
+        if (!CarProperties.isAvailable()) {
+            rangeNextTryAt = now + UNSUPPORTED_RETRY_MS
+            return null
+        }
+        val propId = VehicleIds.RANGE_REMAINING
+        val raw = CarProperties.readNumber(propId, 0)
+            ?: CarProperties.availableAreas(propId)?.firstOrNull()?.let {
+                CarProperties.readNumber(propId, it)
+            }
+        val km = raw?.toFloat()?.let { CarSignalMath.rangeKm(it) }
+        if (km == null) {
+            rangeNextTryAt = now + ODOMETER_CACHE_MS
+            Logx.d(LogTags.SIGNAL, "续航 VHAL(0x11600308) 读不到", "raw" to raw)
+            return null
+        }
+        rangeCache = km
+        rangeCacheAt = now
+        Logx.d(LogTags.SIGNAL, "续航 VHAL(0x11600308)", "km" to km, "raw" to raw)
         return km
     }
 

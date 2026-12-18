@@ -53,6 +53,7 @@ class OemSettingsActivity : Activity() {
     private lateinit var rootCanvas: FrameLayout
     private var settingsOverlay: SettingsOverlay? = null
     private var currentNight: Boolean = false
+    private var launchedForDialogOnly: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,6 +71,7 @@ class OemSettingsActivity : Activity() {
         }
         setContentView(rootCanvas)
         rootCanvas.post {
+            launchedForDialogOnly = !intent?.getStringExtra(EXTRA_OPEN_DIALOG).isNullOrBlank()
             mountSettingsOverlay()
             openDialogFromIntent(intent)
         }
@@ -79,6 +81,7 @@ class OemSettingsActivity : Activity() {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
+        launchedForDialogOnly = !intent.getStringExtra(EXTRA_OPEN_DIALOG).isNullOrBlank()
         rootCanvas.post { openDialogFromIntent(intent) }
     }
 
@@ -131,6 +134,9 @@ class OemSettingsActivity : Activity() {
             val child = rootCanvas.getChildAt(top - 1)
             if (child is DialogSheet) {
                 closeDialog(child)
+                if (launchedForDialogOnly && rootCanvas.childCount <= 1) {
+                    finish()
+                }
                 return
             }
         }
@@ -143,22 +149,13 @@ class OemSettingsActivity : Activity() {
         if (resultCode != RESULT_OK) return
         when (requestCode) {
             REQ_PICK_IMG_DAY, REQ_PICK_IMG_NIGHT -> {
-                val uri = ImagePicker.extractUri(data) ?: run {
+                val uris = ImagePicker.extractUris(data)
+                if (uris.isEmpty()) {
                     Toast.makeText(this, "未选择图片文件", Toast.LENGTH_SHORT).show()
                     return
                 }
                 val night = requestCode == REQ_PICK_IMG_NIGHT
-                val ok = CustomWallpaper.importFromUri(applicationContext, uri, night = night)
-                if (ok) {
-                    prefs.wallpaperCustom = true
-                    prefs.wallpaperDefaultDayNight = false
-                    prefs.videoWallpaperEnabled = false
-                    OemCardEnhancer.refreshWallpaperAndCards()
-                    Toast.makeText(this, if (night) "夜间壁纸已导入" else "自定义壁纸已导入", Toast.LENGTH_SHORT).show()
-                    settingsOverlay?.refreshWallpaperPage() ?: mountSettingsOverlay()
-                } else {
-                    Toast.makeText(this, "导入壁纸失败", Toast.LENGTH_SHORT).show()
-                }
+                importImageUrisAsync(uris, night)
             }
             REQ_PICK_VIDEO_DAY, REQ_PICK_VIDEO_NIGHT -> {
                 val uri = VideoPicker.extractUri(data) ?: run {
@@ -290,6 +287,7 @@ class OemSettingsActivity : Activity() {
         overlay.onWallpaperChange = { index ->
             prefs.wallpaper = index
             prefs.wallpaperCustom = false
+            prefs.wallpaperCustomActiveId = ""
             prefs.wallpaperDefaultDayNight = false
             prefs.videoWallpaperEnabled = false
             OemCardEnhancer.refreshWallpaperAndCards()
@@ -297,6 +295,7 @@ class OemSettingsActivity : Activity() {
         overlay.onUseDefaultDayNightWallpaper = {
             prefs.wallpaperDefaultDayNight = true
             prefs.wallpaperCustom = false
+            prefs.wallpaperCustomActiveId = ""
             prefs.videoWallpaperEnabled = false
             OemCardEnhancer.refreshWallpaperAndCards()
         }
@@ -309,20 +308,52 @@ class OemSettingsActivity : Activity() {
             prefs.wallpaperDefaultDayNight = false
             prefs.videoWallpaperEnabled = false
             OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
+        }
+        overlay.onSelectCustomGalleryWallpaper = { id ->
+            prefs.wallpaperCustom = true
+            prefs.wallpaperCustomActiveId = id
+            prefs.wallpaperDefaultDayNight = false
+            prefs.videoWallpaperEnabled = false
+            CustomWallpaper.applyGalleryToSlot(applicationContext, id, night = currentNight)
+            OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
+        }
+        overlay.onDeleteCustomGalleryWallpaper = { id ->
+            CustomWallpaper.deleteGalleryItem(applicationContext, id)
+            val updatedSel = prefs.wallpaperCarouselCustomIds.filterNot { it == id }
+            prefs.wallpaperCarouselCustomIds = updatedSel
+            val remain = CustomWallpaper.listGallery(applicationContext)
+            if (prefs.wallpaperCustomActiveId == id) {
+                prefs.wallpaperCustomActiveId = remain.firstOrNull()?.id.orEmpty()
+            }
+            if (!CustomWallpaper.has(applicationContext)) {
+                prefs.wallpaperCustom = false
+                prefs.wallpaperCustomActiveId = ""
+            }
+            OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
         }
         overlay.onDeleteCustomWallpaper = {
             CustomWallpaper.resetDay(applicationContext)
-            if (!CustomWallpaper.has(applicationContext)) prefs.wallpaperCustom = false
+            if (!CustomWallpaper.has(applicationContext)) {
+                prefs.wallpaperCustom = false
+                prefs.wallpaperCustomActiveId = ""
+            }
             OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
         }
         overlay.onDeleteCustomNightWallpaper = {
             CustomWallpaper.resetNight(applicationContext)
-            if (!CustomWallpaper.has(applicationContext)) prefs.wallpaperCustom = false
+            if (!CustomWallpaper.has(applicationContext)) {
+                prefs.wallpaperCustom = false
+                prefs.wallpaperCustomActiveId = ""
+            }
             OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
         }
-        overlay.onWallpaperCarouselChange = { on ->
+        overlay.onWallpaperCarouselChange = { _ ->
             OemCardEnhancer.resetWallpaperCarouselTimer()
-            Toast.makeText(this, if (on) "壁纸轮播已开启" else "壁纸轮播已关闭", Toast.LENGTH_SHORT).show()
         }
         overlay.onVideoWallpaperChange = { on ->
             prefs.videoWallpaperEnabled = on
@@ -347,6 +378,7 @@ class OemSettingsActivity : Activity() {
             when (kind) {
                 WallpaperKind.STATIC -> {
                     prefs.wallpaperCustom = true
+                    prefs.wallpaperCustomActiveId = CustomWallpaper.listGallery(applicationContext).firstOrNull()?.id.orEmpty()
                     prefs.wallpaperDefaultDayNight = false
                     prefs.videoWallpaperEnabled = false
                 }
@@ -355,6 +387,7 @@ class OemSettingsActivity : Activity() {
                 }
             }
             OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
         }
 
         // ---- 中央歌词回调 ----
@@ -399,27 +432,21 @@ class OemSettingsActivity : Activity() {
 
     private fun openInAppImagePicker(night: Boolean) {
         ensureStoragePermission()
-        val overlay = ImagePickerOverlay(this).apply {
+        val overlay = ImagePickerOverlay(this, multiSelect = true).apply {
+            onPickMultiple = { items ->
+                rootCanvas.removeView(this)
+                importImageFilesAsync(items.map { java.io.File(it.path) }, night)
+            }
             onPick = { item ->
                 rootCanvas.removeView(this)
-                val ok = CustomWallpaper.importFromUri(applicationContext, android.net.Uri.fromFile(java.io.File(item.path)), night = night)
-                if (ok) {
-                    prefs.wallpaperCustom = true
-                    prefs.wallpaperDefaultDayNight = false
-                    prefs.videoWallpaperEnabled = false
-                    OemCardEnhancer.refreshWallpaperAndCards()
-                    Toast.makeText(this@OemSettingsActivity, if (night) "夜间壁纸已导入" else "自定义壁纸已导入", Toast.LENGTH_SHORT).show()
-                    settingsOverlay?.refreshWallpaperPage()
-                } else {
-                    Toast.makeText(this@OemSettingsActivity, "导入壁纸失败", Toast.LENGTH_SHORT).show()
-                }
+                importImageFilesAsync(listOf(java.io.File(item.path)), night)
             }
             onUseSystemPicker = {
                 rootCanvas.removeView(this)
                 val reqCode = if (night) REQ_PICK_IMG_NIGHT else REQ_PICK_IMG_DAY
                 var launched = false
                 for (strategy in ImagePicker.strategies()) {
-                    val intent = ImagePicker.buildIntent(strategy)
+                    val intent = ImagePicker.buildIntent(strategy, allowMultiple = true)
                     if (runCatching { packageManager.resolveActivity(intent, 0) }.getOrNull() == null) continue
                     if (runCatching {
                             @Suppress("DEPRECATION")
@@ -439,6 +466,57 @@ class OemSettingsActivity : Activity() {
         rootCanvas.addView(overlay, FrameLayout.LayoutParams(Design.W.toInt(), Design.H.toInt()))
         fitCanvasScale(overlay)
         overlay.show()
+    }
+
+    private fun importImageUrisAsync(uris: List<android.net.Uri>, night: Boolean) {
+        if (uris.size > 1) {
+            Toast.makeText(this, "正在导入 ${uris.size} 张壁纸…", Toast.LENGTH_SHORT).show()
+        }
+        val appCtx = applicationContext
+        Thread {
+            val result = CustomWallpaper.importManyFromUris(appCtx, uris, night = night)
+            runOnUiThread { onBatchImagesImported(result, night) }
+        }.start()
+    }
+
+    private fun importImageFilesAsync(files: List<java.io.File>, night: Boolean) {
+        if (files.size > 1) {
+            Toast.makeText(this, "正在导入 ${files.size} 张壁纸…", Toast.LENGTH_SHORT).show()
+        }
+        val appCtx = applicationContext
+        Thread {
+            val result = CustomWallpaper.importManyFromFiles(appCtx, files, night = night)
+            runOnUiThread { onBatchImagesImported(result, night) }
+        }.start()
+    }
+
+    private fun onBatchImagesImported(result: CustomWallpaper.BatchImportResult, night: Boolean) {
+        if (isFinishing) return
+        if (result.successCount > 0) {
+            // 新导入的壁纸自动追加进轮播已选列表，切到「已导入壁纸」轮播立即可用
+            val existing = prefs.wallpaperCarouselCustomIds
+            val merged = (result.importedIds + existing).distinct()
+            prefs.wallpaperCarouselCustomIds = merged
+            prefs.wallpaperCustom = true
+            prefs.wallpaperDefaultDayNight = false
+            prefs.videoWallpaperEnabled = false
+            if (!night || currentNight) {
+                prefs.wallpaperCustomActiveId = result.importedIds.first()
+            }
+            OemCardEnhancer.refreshWallpaperAndCards()
+            val msg = when {
+                result.successCount == 1 && result.failedCount == 0 ->
+                    if (night) "夜间壁纸已导入" else "自定义壁纸已导入"
+                result.failedCount == 0 ->
+                    "已导入 ${result.successCount} 张壁纸，可在壁纸轮播中选择"
+                else ->
+                    "已导入 ${result.successCount} 张壁纸（${result.failedCount} 张失败）"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            settingsOverlay?.refreshWallpaperPage() ?: mountSettingsOverlay()
+        } else {
+            Toast.makeText(this, "导入壁纸失败", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun startVideoImport(night: Boolean, preferInApp: Boolean) {
@@ -590,7 +668,8 @@ class OemSettingsActivity : Activity() {
 
     private fun showSceneQuickAppsDialog(pal: Palette) {
         val store = SceneQuickApps.PrefsStore(prefs)
-        val dialog = SceneQuickAppsDialog(this, pal, store)
+        val defaults = com.cardesk.launcher.oem.widgets.OemLyricBottomCardsRow.resolveDefaultApps(applicationContext)
+        val dialog = SceneQuickAppsDialog(this, pal, store, defaultPkgs = defaults)
         dialog.onRequestPicker = { slotIndex, currentPkg ->
             val picker = com.cardesk.launcher.ui.dialogs.AppPickerDialog(
                 this,
@@ -608,7 +687,11 @@ class OemSettingsActivity : Activity() {
             picker.onClose = { closeDialog(picker) }
             showDialog(picker)
         }
-        dialog.onClose = { closeDialog(dialog) }
+        dialog.onClose = {
+            closeDialog(dialog)
+            OemCardEnhancer.refreshWallpaperAndCards()
+            if (launchedForDialogOnly && rootCanvas.childCount <= 1) finish()
+        }
         dialog.onChanged = {
             OemCardEnhancer.refreshWallpaperAndCards()
         }
@@ -618,7 +701,11 @@ class OemSettingsActivity : Activity() {
     private fun showSceneQuickControlsDialog(pal: Palette) {
         val store = SceneQuickControls.PrefsStore(prefs)
         val dialog = SceneQuickControlsDialog(this, pal, store)
-        dialog.onClose = { closeDialog(dialog) }
+        dialog.onClose = {
+            closeDialog(dialog)
+            OemCardEnhancer.refreshWallpaperAndCards()
+            if (launchedForDialogOnly && rootCanvas.childCount <= 1) finish()
+        }
         dialog.onChanged = {
             OemCardEnhancer.refreshWallpaperAndCards()
         }

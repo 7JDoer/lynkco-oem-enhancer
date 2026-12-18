@@ -33,6 +33,70 @@ object WallpaperCarousel {
     /** 间隔的上限（秒）。 */
     const val MAX_INTERVAL_SEC: Int = 300
 
+    /** 轮播来源：仅内置预设壁纸。 */
+    const val SOURCE_PRESET: String = "preset"
+
+    /** 轮播来源：仅已勾选的本地导入壁纸。 */
+    const val SOURCE_CUSTOM: String = "custom"
+
+    /** 轮播来源：已勾选的导入壁纸 + 内置预设壁纸。 */
+    const val SOURCE_MIXED: String = "mixed"
+
+    val SOURCE_KEYS: List<String> = listOf(SOURCE_PRESET, SOURCE_CUSTOM, SOURCE_MIXED)
+
+    fun normalizeSource(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        SOURCE_CUSTOM -> SOURCE_CUSTOM
+        SOURCE_MIXED -> SOURCE_MIXED
+        else -> SOURCE_PRESET
+    }
+
+    fun sourceLabel(source: String): String = when (normalizeSource(source)) {
+        SOURCE_CUSTOM -> "已导入壁纸"
+        SOURCE_MIXED -> "预设 + 已导入"
+        else -> "内置预设"
+    }
+
+    /** 轮播池中的单个候选条目（内置预设下标或已导入壁纸 ID）。 */
+    sealed class Entry {
+        data class Preset(val index: Int) : Entry()
+        data class Custom(val id: String) : Entry()
+    }
+
+    /**
+     * 按来源模式构造本轮可轮播的有序候选池：
+     * - [SOURCE_PRESET]：内置 0..presetCount-1；
+     * - [SOURCE_CUSTOM]：仅已勾选且磁盘仍存在的导入壁纸；
+     * - [SOURCE_MIXED]：已勾选的有效导入壁纸 + 内置预设。
+     */
+    fun buildPool(
+        source: String,
+        selectedCustomIds: List<String>,
+        availableCustomIds: List<String>,
+        presetCount: Int = Wallpapers.COUNT,
+    ): List<Entry> {
+        val availSet = availableCustomIds.toSet()
+        val validCustom = LinkedHashSet<String>()
+        for (id in selectedCustomIds) {
+            if (id in availSet) validCustom.add(id)
+        }
+        return when (normalizeSource(source)) {
+            SOURCE_CUSTOM -> validCustom.map { Entry.Custom(it) }
+            SOURCE_MIXED -> buildList {
+                validCustom.forEach { add(Entry.Custom(it)) }
+                for (i in 0 until presetCount) add(Entry.Preset(i))
+            }
+            else -> List(presetCount.coerceAtLeast(0)) { Entry.Preset(it) }
+        }
+    }
+
+    /** 从候选池中计算下一个要切换的条目（末尾回绕；当前不在池中时从首项开始）。 */
+    fun nextEntry(pool: List<Entry>, current: Entry?): Entry? {
+        if (pool.isEmpty()) return null
+        if (current == null) return pool.first()
+        val idx = pool.indexOf(current)
+        return if (idx < 0) pool.first() else pool[(idx + 1) % pool.size]
+    }
+
     /**
      * 把任意秒数归一到**候选里最接近的那一个**。
      *

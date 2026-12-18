@@ -102,6 +102,40 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("design_wallpaper_custom", false)
         set(v) = sp.edit().putBoolean("design_wallpaper_custom", v).apply()
 
+    /** 当前生效的本地导入壁纸图库 ID（空串代表走日/夜兼容槽位）。 */
+    var wallpaperCustomActiveId: String
+        get() = sp.getString("design_wallpaper_custom_active_id", "").orEmpty()
+        set(v) = sp.edit().putString("design_wallpaper_custom_active_id", v.trim()).apply()
+
+    /** 壁纸轮播来源：`preset`（内置预设）/ `custom`（已导入壁纸）/ `mixed`（预设 + 已导入）。 */
+    var wallpaperCarouselSource: String
+        get() = WallpaperCarousel.normalizeSource(
+            sp.getString("design_wallpaper_carousel_source", WallpaperCarousel.SOURCE_PRESET),
+        )
+        set(v) = sp.edit()
+            .putString("design_wallpaper_carousel_source", WallpaperCarousel.normalizeSource(v))
+            .apply()
+
+    /** 用户勾选参与壁纸轮播的导入壁纸 ID 列表（逗号分隔）。 */
+    var wallpaperCarouselCustomIds: List<String>
+        get() = sp.getString("design_wallpaper_carousel_custom_ids", "")
+            .orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        set(v) = sp.edit()
+            .putString(
+                "design_wallpaper_carousel_custom_ids",
+                v.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(","),
+            )
+            .apply()
+
+    /** 用户是否手动编辑过「参与轮播的导入壁纸」勾选集合。 */
+    var wallpaperCarouselCustomConfigured: Boolean
+        get() = sp.getBoolean("design_wallpaper_carousel_custom_configured", false)
+        set(v) = sp.edit().putBoolean("design_wallpaper_carousel_custom_configured", v).apply()
+
     // 壁纸轮播
 
     /**
