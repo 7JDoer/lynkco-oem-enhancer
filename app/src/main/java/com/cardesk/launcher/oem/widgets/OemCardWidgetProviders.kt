@@ -58,6 +58,11 @@ enum class OemWidgetKind(
         viewTag = "cardesk_oem_widget_amap_pip",
         label = "高德画中画",
     ),
+    CARLINK_FUSION(
+        providerPrefix = "com.cardesk.launcher.oem.widgets.OemCarLinkFusionWidgetProvider",
+        viewTag = "cardesk_oem_widget_carlink_fusion",
+        label = "手机融合",
+    ),
     ;
 
     companion object {
@@ -87,6 +92,7 @@ class OemQuickAppsWidgetProvider : BaseOemCardWidgetProvider()
 class OemClockWeatherWidgetProvider : BaseOemCardWidgetProvider()
 class OemTripEnergyWidgetProvider : BaseOemCardWidgetProvider()
 class OemAmapPipWidgetProvider : BaseOemCardWidgetProvider()
+class OemCarLinkFusionWidgetProvider : BaseOemCardWidgetProvider()
 
 // 成对注册的 1×2 与 1×1 Provider（原厂 compareWidgetIsSameTeam + containWidget 原生识别）
 class OemQuickControlWidgetProvider1x2 : BaseOemCardWidgetProvider()
@@ -111,3 +117,6 @@ class OemTripEnergyWidgetProvider1x2 : BaseOemCardWidgetProvider()
 class OemTripEnergyWidgetProvider1x1 : BaseOemCardWidgetProvider()
 
 class OemAmapPipWidgetProvider1x2 : BaseOemCardWidgetProvider()
+
+class OemCarLinkFusionWidgetProvider1x2 : BaseOemCardWidgetProvider()
+class OemCarLinkFusionWidgetProvider1x1 : BaseOemCardWidgetProvider()

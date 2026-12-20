@@ -154,6 +154,17 @@ object OemPluginInstaller {
                 targetVersion = 20990101,
                 reloadProcessPkg = "com.ecarx.xiaoka",
             )
+        } else if (OemTargetProfile.targetId == "e03") {
+            list += PluginSpec(
+                id = "xiaoka_ai",
+                type = PluginType.XIAOKA_AI_PATCH,
+                title = "小咔 AI 语音增强插件（GKAIServiceUI）",
+                description = "支持自定义唤醒词、云端大模型连续对话、硅基流动模板与手机扫码配置（E03 专用）",
+                pkg = "com.ecarx.xiaokagui",
+                fallbackAssetName = "",
+                targetVersion = 20990101,
+                reloadProcessPkg = "com.ecarx.xiaokagui",
+            )
         }
         return list
     }
@@ -239,7 +250,11 @@ object OemPluginInstaller {
                     }
                 }
                 PluginType.XIAOKA_AI_PATCH -> {
-                    if (isE03) false else hay.contains("xiaoka")
+                    if (isE03) {
+                        hay.contains("gkaiserviceui") || (hay.contains("e03") && (hay.contains("xiaoka") || hay.contains("gkai")))
+                    } else {
+                        !hay.contains("e03") && hay.contains("xiaoka")
+                    }
                 }
             }
         }

@@ -240,7 +240,7 @@ if abs(delta) > 1e-6:
         print(f"  [page-indicator] {entry}: margin_bottom 下移 {delta:g}dp (dock={dock_dp:g}dp)")
 PYEOF
 
-for key in quick_control music_lyric vehicle_status climate quick_apps clock_weather trip_energy; do
+for key in quick_control music_lyric vehicle_status climate quick_apps clock_weather trip_energy carlink_fusion; do
   cat > "$WORK/oem/res/xml/oem_widget_${key}_1x2.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
@@ -622,6 +622,29 @@ extra_components_xml = """
         <meta-data
             android:name="android.appwidget.provider"
             android:resource="@xml/oem_widget_amap_pip_1x2" />
+    </receiver>
+
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemCarLinkFusionWidgetProvider1x2"
+        android:exported="true"
+        android:label="手机融合">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_carlink_fusion_1x2" />
+    </receiver>
+    <receiver
+        android:name="com.cardesk.launcher.oem.widgets.OemCarLinkFusionWidgetProvider1x1"
+        android:exported="true"
+        android:label="手机融合">
+        <intent-filter>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent-filter>
+        <meta-data
+            android:name="android.appwidget.provider"
+            android:resource="@xml/oem_widget_carlink_fusion_1x1" />
     </receiver>
 </components>
 """

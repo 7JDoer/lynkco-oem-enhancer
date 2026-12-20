@@ -73,6 +73,7 @@ import com.cardesk.launcher.core.media.MusicController
 import com.cardesk.launcher.core.media.TrackInfo
 import com.cardesk.launcher.oem.widgets.OemAmapPipCard
 import com.cardesk.launcher.oem.widgets.OemCabinControlWidgetCard
+import com.cardesk.launcher.oem.widgets.OemCarLinkFusionCard
 import com.cardesk.launcher.oem.widgets.OemClockWeatherCard
 import com.cardesk.launcher.oem.widgets.OemEqBarsView
 import com.cardesk.launcher.oem.widgets.OemGlassPalette
@@ -3356,6 +3357,7 @@ object OemCardEnhancer {
                 )
                 OemWidgetKind.CLIMATE -> OemCabinControlWidgetCard(ctx, night, compact = isCompact)
                 OemWidgetKind.QUICK_APPS -> OemQuickAppsCard(ctx, night, compact = isCompact)
+                OemWidgetKind.CARLINK_FUSION -> OemCarLinkFusionCard(ctx, night, compact = isCompact)
                 OemWidgetKind.CLOCK_WEATHER -> OemClockWeatherCard(ctx, night, compact = isCompact)
                 OemWidgetKind.TRIP_ENERGY -> OemRangeEnergyWidgetCard(ctx, night, compact = isCompact) {
                     openVehicleDetail(activity ?: ctx)
