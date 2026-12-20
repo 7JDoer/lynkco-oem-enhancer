@@ -6,9 +6,12 @@ import android.content.ServiceConnection
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * `android.car` 的 **CarPropertyManager** 通道：按「属性 id + 区域号」读车身属性。
@@ -110,6 +113,22 @@ object CarProperties {
 
     /** A 路轮询间隔（毫秒）。 */
     private const val CONNECT_POLL_INTERVAL_MS = 150L
+
+    /** 单次 `getProperty` 返回空且耗时超过该阈值时，判定为 VHAL 超时/异常并熔断。 */
+    private const val SLOW_READ_THRESHOLD_MS = 800L
+
+    /** 超时属性的熔断冷却时长（毫秒）：避免每 30 秒把采样线程与 VHAL 拖死。 */
+    private const val SLOW_PROP_COOLDOWN_MS = 600_000L
+
+    /** 属性 id → 熔断到期时间戳（`System.currentTimeMillis`）。 */
+    private val slowPropUntil = ConcurrentHashMap<Int, Long>()
+
+    /** 已通过路 A 注册的事件回调代理（propId → proxy），供 `detach()` 清理。 */
+    private val propCallbacks = ConcurrentHashMap<Int, Any>()
+
+    /** 路 A 重连代数，供上层监听者识别重连后重新订阅。 */
+    @Volatile
+    private var managerAGeneration = 0
 
     private val main = Handler(Looper.getMainLooper())
 
@@ -394,10 +413,24 @@ object CarProperties {
     @Synchronized
     fun detach() {
         val oldCar = car
+        val oldMgrA = managerA
         connected = false
         managerA = null
         managerB = null
         car = null
+        if (oldMgrA != null && propCallbacks.isNotEmpty()) {
+            val unreg = runCatching {
+                val cbCls = Class.forName("android.car.hardware.property.CarPropertyManager\$CarPropertyEventCallback")
+                oldMgrA.javaClass.getMethod("unregisterCallback", cbCls)
+            }.getOrNull()
+            if (unreg != null) {
+                for (proxy in propCallbacks.values) {
+                    runCatching { unreg.invoke(oldMgrA, proxy) }
+                }
+            }
+            propCallbacks.clear()
+        }
+        managerAGeneration++
         disconnectCarQuietly(oldCar)
         activePath = ""
         mGetProperty1A = null
@@ -410,6 +443,8 @@ object CarProperties {
         mGetBytesA = null
         mGetTypedA = null
         propConfigCache = null
+        registeredIdCache = null
+        slowPropUntil.clear()
     }
 
     /** 通道是否可用。 */
@@ -424,7 +459,70 @@ object CarProperties {
     /** 供 [CarLibGateway] 共用同一条连接。 */
     fun manager(): Any? = managerA ?: managerB
 
+    /** 路 A (`CarPropertyManager`) 是否已就绪（事件订阅需要路 A）。 */
+    fun hasManagerA(): Boolean = managerA != null
+
+    /** 当前路 A 连接代数，用于上层检测 `detach()` 后重新订阅。 */
+    fun managerAGeneration(): Int = managerAGeneration
+
+    /**
+     * 通过路 A (`CarPropertyManager.registerCallback`) 订阅单个属性的实时变化事件。
+     *
+     * @param propId VHAL 属性 ID（如 `0x21708302` `PA_McuLog_Panic`）
+     * @param rate 采样率（OnChange 属性传 `0f`）
+     * @param onValue 收到 `onChangeEvent` 时回传 `CarPropertyValue.getValue()`
+     * @return 是否注册成功（路 A 未就绪或属性未注册返回 false）
+     */
+    fun registerPropertyCallback(propId: Int, rate: Float = 0f, onValue: (Any?) -> Unit): Boolean {
+        val m = managerA ?: return false
+        if (isRegistered(propId) == false) return false
+        if (propCallbacks.containsKey(propId)) return true
+        return runCatching {
+            if (mGetValue == null) resolveValueMethods()
+            val cbCls = Class.forName("android.car.hardware.property.CarPropertyManager\$CarPropertyEventCallback")
+            val proxy = Proxy.newProxyInstance(cbCls.classLoader, arrayOf(cbCls)) { proxyObj, method, args ->
+                when (method.name) {
+                    "onChangeEvent" -> {
+                        val propVal = args?.firstOrNull()
+                        if (propVal != null && isValueUsable(propVal)) {
+                            val raw = runCatching { mGetValue?.invoke(propVal) }.getOrNull()
+                            if (raw != null) runCatching { onValue(raw) }
+                        }
+                        null
+                    }
+                    "onErrorEvent" -> null
+                    "hashCode" -> System.identityHashCode(proxyObj)
+                    "equals" -> (args?.firstOrNull() === proxyObj)
+                    "toString" -> "CarDeskPropCallback(0x%08X)".format(propId)
+                    else -> null
+                }
+            }
+            val reg = m.javaClass.getMethod(
+                "registerCallback",
+                cbCls,
+                Int::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+            )
+            val ok = (reg.invoke(m, proxy, propId, rate) as? Boolean) ?: false
+            if (ok) {
+                propCallbacks[propId] = proxy
+                Logx.i(LogTags.SIGNAL, "已订阅 car_service 属性事件", "prop" to "0x%08X".format(propId))
+            }
+            ok
+        }.onFailure {
+            Logx.w(LogTags.SIGNAL, "订阅 car_service 属性事件失败", "prop" to "0x%08X".format(propId), "err" to describeFailure(it))
+        }.getOrDefault(false)
+    }
+
     // ------------------------------------------------------------ 读取
+
+    /** 属性当前是否处于慢超时熔断冷却中。 */
+    fun isSlowCoolingDown(propId: Int): Boolean {
+        val until = slowPropUntil[propId] ?: return false
+        if (System.currentTimeMillis() < until) return true
+        slowPropUntil.remove(propId)
+        return false
+    }
 
     /**
      * 读一个属性在某个区域的值。
@@ -434,8 +532,24 @@ object CarProperties {
      * @return 读不到返回 null
      */
     fun readNumber(propId: Int, areaId: Int): Double? {
+        if (isRegistered(propId) == false) return null
+        if (isSlowCoolingDown(propId)) return null
+        val t0 = SystemClock.elapsedRealtime()
         readViaA(propId, areaId)?.let { return it }
-        return readViaB(propId, areaId)
+        readViaB(propId, areaId)?.let { return it }
+        val elapsed = SystemClock.elapsedRealtime() - t0
+        if (elapsed >= SLOW_READ_THRESHOLD_MS) {
+            slowPropUntil[propId] = System.currentTimeMillis() + SLOW_PROP_COOLDOWN_MS
+            Logx.w(
+                LogTags.SIGNAL,
+                "VHAL 属性读取超时，已熔断冷却",
+                "prop" to "0x%08X".format(propId),
+                "area" to areaId,
+                "costMs" to elapsed,
+                "cooldownMin" to (SLOW_PROP_COOLDOWN_MS / 60_000L),
+            )
+        }
+        return null
     }
 
     /**
@@ -562,6 +676,26 @@ object CarProperties {
     /** 属性清单缓存（车机的属性表是静态的，查一次就够）。 */
     private var propConfigCache: List<PropConfig>? = null
 
+    /** 已注册属性 id 的快速查找集合（由 [propertyConfigs] 同步构建）。 */
+    @Volatile
+    private var registeredIdCache: Set<Int>? = null
+
+    /**
+     * 查询属性是否在 `car_service` 属性清单中注册。
+     * - `true`：已注册；`false`：明确未注册（可直接跳过，避免无效 Binder 调用）；
+     * - `null`：清单尚未加载或不可用（调用方照常探测）。
+     */
+    fun isRegistered(propId: Int): Boolean? {
+        val set = registeredIdCache ?: run {
+            val configs = propertyConfigs()
+            if (configs.isNullOrEmpty()) return null
+            HashSet<Int>(configs.size).apply {
+                for (c in configs) add(c.propertyId)
+            }.also { registeredIdCache = it }
+        }
+        return set.contains(propId)
+    }
+
     /**
      * 车机 `car_service` 支持的**属性清单**。
      *
@@ -589,6 +723,9 @@ object CarProperties {
             raw.mapNotNull { item -> item?.let { toPropConfig(it) } }
         }.getOrNull() ?: return null
         propConfigCache = list
+        registeredIdCache = HashSet<Int>(list.size).apply {
+            for (c in list) add(c.propertyId)
+        }
         Logx.i(
             LogTags.SIGNAL,
             "car_service 属性清单",
@@ -810,6 +947,8 @@ object CarProperties {
      */
     fun readTypedVariants(propId: Int, areaId: Int, classes: List<Class<*>>): Any? {
         if (classes.isEmpty()) return null
+        if (isRegistered(propId) == false) return null
+        if (isSlowCoolingDown(propId)) return null
         val m = managerA ?: return null
         val getter = mGetTypedA ?: run {
             resolveMethodsA(m)

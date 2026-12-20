@@ -86,8 +86,9 @@ object WindowState {
         // —— 源2：Adapt 的 BCM_FUNC_WINDOW ——
         val adapt = AdaptapiBody.readWindowsEach(gw)
 
-        // —— 源3：AOSP 的 WINDOW_POS 属性 ——
-        val prop = CarBodySignals.readWindowsEach()
+        // —— 源3：AOSP 的 WINDOW_POS 属性（前两档已完整覆盖四扇窗时直接短路，避免多余跨进程）——
+        val covered = BodyState.mergeItems(oem, adapt)?.let { it.size >= 4 && it.none { w -> w == null } } == true
+        val prop = if (covered) null else CarBodySignals.readWindowsEach()
 
         val result = compose(oem, adapt, prop)
 

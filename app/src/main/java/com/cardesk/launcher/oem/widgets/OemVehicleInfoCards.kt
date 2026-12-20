@@ -352,10 +352,14 @@ class OemVehicleStateWidgetCard(
         tireRr.bind(tires.getOrNull(3) ?: Float.NaN, p)
 
         val d = info.doorsClosed
-        doorLfRow.bind(d?.getOrNull(0) ?: info.doorsAllClosed, p)
-        doorRfRow.bind(d?.getOrNull(1) ?: info.doorsAllClosed, p)
-        doorLrRow.bind(d?.getOrNull(2) ?: info.doorsAllClosed, p)
-        doorRrRow.bind(d?.getOrNull(3) ?: info.doorsAllClosed, p)
+        // 仅在整体全关或完全没有逐门明细时才回落 doorsAllClosed；
+        // 避免单门（如主驾门）打开导致 doorsAllClosed=false 时把未知（null）的其余门位也误标为未关。
+        val hasAnyPerDoor = d?.any { it != null } == true
+        val doorFallback = if (info.doorsAllClosed == true || !hasAnyPerDoor) info.doorsAllClosed else null
+        doorLfRow.bind(d?.getOrNull(0) ?: doorFallback, p)
+        doorRfRow.bind(d?.getOrNull(1) ?: doorFallback, p)
+        doorLrRow.bind(d?.getOrNull(2) ?: doorFallback, p)
+        doorRrRow.bind(d?.getOrNull(3) ?: doorFallback, p)
         doorHoodRow.bind(info.hoodClosed, p)
         doorTrunkRow.bind(info.trunkClosed, p)
 

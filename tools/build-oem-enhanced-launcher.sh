@@ -939,8 +939,21 @@ screen_order_m = re.search(
     lm_text,
     re.S,
 )
+screen_order_name = "updateWorkspaceScreenOrder"
+if not screen_order_m:
+    # E03（512/691）原厂 LauncherModel.smali 经过混淆（如 o00000O），通过明文日志锚点定位
+    for m_cand in re.finditer(
+        r"\.method public ([A-Za-z0-9_$]+)\(Landroid/content/Context;Ljava/util/ArrayList;[^\)]*\)V(.*?)\.end method",
+        lm_text,
+        re.S,
+    ):
+        if '"updateWorkspaceScreenOrder screens = "' in m_cand.group(2):
+            screen_order_m = m_cand
+            screen_order_name = m_cand.group(1)
+            break
 if screen_order_m:
-    body = screen_order_m.group(1)
+    body_idx = 2 if screen_order_m.lastindex and screen_order_m.lastindex >= 2 else 1
+    body = screen_order_m.group(body_idx)
     arr_reg_m = re.search(r"invoke-virtual \{(p\d)\}, Ljava/util/ArrayList;->size\(\)I", body)
     if arr_reg_m:
         arr_reg = arr_reg_m.group(1)
@@ -950,12 +963,12 @@ if screen_order_m:
             body,
             count=1,
         )
-        lm_text = lm_text[: screen_order_m.start(1)] + new_body + lm_text[screen_order_m.end(1) :]
+        lm_text = lm_text[: screen_order_m.start(body_idx)] + new_body + lm_text[screen_order_m.end(body_idx) :]
         with open(launcher_model_smali, "w", encoding="utf-8") as f:
             f.write(lm_text)
-        print(f"    Hooked LauncherModel.updateWorkspaceScreenOrder (virtual screen ids filtered, reg={arr_reg})")
+        print(f"    Hooked LauncherModel.{screen_order_name} (virtual screen ids filtered, reg={arr_reg})")
     else:
-        print("    WARN: updateWorkspaceScreenOrder: ArrayList register not found, virtual screen ids may leak into OEM DB")
+        print(f"    WARN: {screen_order_name}: ArrayList register not found, virtual screen ids may leak into OEM DB")
 else:
     print("    WARN: updateWorkspaceScreenOrder not found in LauncherModel.smali, virtual screen ids may leak into OEM DB")
 

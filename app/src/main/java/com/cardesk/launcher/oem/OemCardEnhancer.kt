@@ -349,31 +349,32 @@ object OemCardEnhancer {
 
     private var hasPushedVehicleInfo: Boolean = false
 
+    private fun pushVehicleInfoIfChanged(info: VehicleInfo) {
+        if (!HomeForeground.isForeground) return
+        val activity = launcherActivityRef?.get() ?: return
+        if (activity.isFinishing) return
+        runCatching {
+            val changed = !hasPushedVehicleInfo || !info.sameContentAs(latestVehicleInfo)
+            if (changed) {
+                hasPushedVehicleInfo = true
+                latestVehicleInfo = info
+                activeScenePageRef?.get()?.updateVehicleInfo(info)
+                activeVehiclePageRef?.get()?.bind(info)
+                for (listener in vehicleInfoListeners) {
+                    runCatching { listener(info) }
+                }
+                syncDoorAlert(activity, info)
+            }
+        }.onFailure {
+            Log.w(TAG, "pushVehicleInfoIfChanged failed", it)
+        }
+    }
+
     private val vehicleSignalTicker = object : Runnable {
         override fun run() {
             if (!HomeForeground.isForeground) return
-            val activity = launcherActivityRef?.get()
-            if (activity != null && !activity.isFinishing) {
-                runCatching {
-                    // 仅读后台采样线程已就绪的快照，严禁在主线程同步触发 Binder 轮询导致首帧/切页卡顿
-                    val info = VehicleSignalSampler.snapshot()
-                    if (info != null) {
-                        val changed = !hasPushedVehicleInfo || !info.sameContentAs(latestVehicleInfo)
-                        if (changed) {
-                            hasPushedVehicleInfo = true
-                            latestVehicleInfo = info
-                            activeScenePageRef?.get()?.updateVehicleInfo(info)
-                            activeVehiclePageRef?.get()?.bind(info)
-                            for (listener in vehicleInfoListeners) {
-                                runCatching { listener(info) }
-                            }
-                            syncDoorAlert(activity, info)
-                        }
-                    }
-                }.onFailure {
-                    Log.w(TAG, "vehicleSignalTicker failed", it)
-                }
-            }
+            // 仅读后台采样线程已就绪的快照，严禁在主线程同步触发 Binder 轮询导致首帧/切页卡顿
+            VehicleSignalSampler.snapshot()?.let { pushVehicleInfoIfChanged(it) }
             mainHandler.postDelayed(this, VEHICLE_SIGNAL_UI_POLL_MS)
         }
     }
@@ -1604,6 +1605,9 @@ object OemCardEnhancer {
         runCatching {
             val prefs = Prefs(appCtx)
             VehicleController.init(appCtx, prefs)
+            VehicleSignalSampler.onSnapshotUpdated = { info ->
+                mainHandler.post { pushVehicleInfoIfChanged(info) }
+            }
             VehicleSignalSampler.start(appCtx)
             MusicController.get().retain(appCtx, "OemCardEnhancer")
             if (!OemTargetProfile.usesNativeSystemUiPlugin) {

@@ -57,6 +57,17 @@ object EcarxSignals {
     private var lastError: String? = null
 
     /**
+     * 车机是否使用 E03/CMA `DoorSts2` 枚举（`0=Ukwn, 1=Opend, 2=Clsd`）。
+     * 通过检查 `ecarx.car.hardware.annotation.DoorSts2` 是否存在于运行时类路径动态判定。
+     */
+    private val hasDoorSts2Enum: Boolean by lazy {
+        runCatching { Class.forName("ecarx.car.hardware.annotation.DoorSts2") }.isSuccess
+    }
+
+    /** 当前运行环境是否为 E03/CMA `DoorSts2` 平台（供车身/VHAL 保护分支判定）。 */
+    fun isDoorSts2Platform(): Boolean = hasDoorSts2Enum
+
+    /**
      * `car_signal` 信号变化回调（车门 / 引擎盖 / 后备箱 / 续航那几个 id）。
      *
      * 是事件驱动的：信号一变就。
@@ -65,6 +76,13 @@ object EcarxSignals {
      */
     @Volatile
     var onSignalChanged: (() -> Unit)? = null
+
+    /**
+     * 仅在车身开闭（四门 / 前机盖 / 后备箱）信号变化时触发的实时回调。
+     * 用于唤醒后台采样线程做一次轻量快采（避免被高频电瓶电压抖动刷屏）。
+     */
+    @Volatile
+    var onBodySignalChanged: (() -> Unit)? = null
 
     /**
      * 挡位信号变化回调（`car_signal` 通道的 [SIG_GEAR]）。
@@ -85,6 +103,11 @@ object EcarxSignals {
     const val SIG_TRUNK = 29268
     const val SIG_DST_TO_EMPTY = 29524
     const val SIG_SCR_DST_TO_EMPTY = 29720
+
+    private val BODY_SIGNAL_IDS = setOf(
+        SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
+        SIG_HOOD, SIG_TRUNK,
+    )
 
     /** 电瓶电压信号 id = 29386（`car_signal` 通道，单位 V）。 */
     const val SIG_BATTERY_VOLTAGE = 29386
@@ -417,7 +440,7 @@ object EcarxSignals {
             if (sm != null && isUsableSignalManager(sm)) {
                 signalManager = sm
                 registerSignalCallback(sm)
-                Logx.i(LogTags.SIGNAL, "car_signal 管理器就绪", "class" to sm.javaClass.name)
+                Logx.i(LogTags.SIGNAL, "car_signal 管理器就绪", "class" to sm.javaClass.name, "doorSts2" to hasDoorSts2Enum)
             }
         }
         if (phevManager == null) {
@@ -446,7 +469,9 @@ object EcarxSignals {
         runCatching {
             val filterCls = Class.forName("ecarx.car.hardware.signal.SignalFilter")
             val filter = filterCls.getConstructor().newInstance()
-            val add = filterCls.getMethod("add", Integer.TYPE)
+            // E03 ecarx.car.jar 中 SignalFilter.add 接受装箱 Integer；旧版可能为原始 int
+            val add = runCatching { filterCls.getMethod("add", Integer::class.javaObjectType) }.getOrNull()
+                ?: filterCls.getMethod("add", Integer.TYPE)
             for (id in intArrayOf(
                 SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
                 SIG_HOOD, SIG_TRUNK, SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY,
@@ -458,7 +483,13 @@ object EcarxSignals {
             val proxy = Proxy.newProxyInstance(cbCls.classLoader, arrayOf(cbCls)) { proxyObj, method, args ->
                 when (method.name) {
                     "onChangeEvent" -> {
-                        Logx.d(LogTags.SIGNAL, "car_signal 变化回调")
+                        val propId = extractEventPropertyId(args)
+                        if (propId == null || propId in BODY_SIGNAL_IDS) {
+                            Logx.d(LogTags.SIGNAL, "car_signal 车身变化回调", "propId" to propId)
+                            onBodySignalChanged?.invoke()
+                        } else {
+                            Logx.dThrottled(LogTags.SIGNAL, "car-sig-cb-$propId", 10_000L, "car_signal 变化回调", "propId" to propId)
+                        }
                         // 收到变化就 publishBodyState()
                         // 我们桌面据此立刻刷新车况卡，不等下一秒的轮询。
                         onSignalChanged?.invoke()
@@ -536,7 +567,8 @@ object EcarxSignals {
      */
     fun gear(): Char? {
         val sm = signalManager ?: return null
-        val raw = readInt(sm, SIG_GEAR) ?: return null
+        // SIG_GEAR(29693 / 0x73FD) 在 E03 上对应的无参 getter 为 getDrvrDesDir()
+        val raw = invokeNoArgInt(sm, "getDrvrDesDir") ?: readInt(sm, SIG_GEAR) ?: return null
         val gear = CarSignalMath.gearFromSignal(raw)
         if (gear == null) {
             Logx.dThrottled(
@@ -595,7 +627,9 @@ object EcarxSignals {
             // 3. E03 ECarXCarPhevManager 真实方法：getPA_TS_DTEIndicated() / getPA_TS_DTEHVBattIndicated() → PA_IntBase.getData() (km)。
             for (name in arrayOf("getPA_TS_DTEIndicated", "getPA_TS_DTEHVBattIndicated")) {
                 val pa = runCatching { pm.javaClass.getMethod(name).invoke(pm) }.getOrNull() ?: continue
+                val avail = invokeNoArgInt(pa, "getAvailability")
                 val data = invokeNoArgInt(pa, "getData") ?: continue
+                if (avail != null && avail != 1) continue
                 CarSignalMath.rangeKm(data.toFloat())?.let { km ->
                     rangeFailNextTryAt = 0L
                     return km
@@ -682,17 +716,34 @@ object EcarxSignals {
     private fun readDoorGetter(sm: Any, names: Array<String>): Boolean? {
         for (name in names) {
             val v = invokeNoArgInt(sm, name) ?: continue
-            val closed = BodyState.interpretDoorSignal(v)
+            // E03 ecarx.car.jar 使用 DoorSts2 枚举：0=Ukwn(未知), 1=Opend(开), 2=Clsd(关)；
+            // 其余旧固件沿用 BodyState.interpretDoorSignal：0=关, 1=开。
+            val closed = if (hasDoorSts2Enum) {
+                BodyState.interpretDoorSts2(v)
+            } else {
+                BodyState.interpretDoorSignal(v)
+            }
             if (closed != null) return closed
-            // 值解释不出来（既不是 0 也不是 1）→ 换另一种拼写再试
-            Logx.d(
-                LogTags.SIGNAL,
+            // 值解释不出来 → 换另一种拼写再试
+            Logx.dThrottled(
+                LogTags.SIGNAL, "ecarx-door-unmapped-$name", 30_000L,
                 "车门 getter 值无法解释",
-                "name" to name,
-                "raw" to v,
+                "name" to name, "raw" to v, "doorSts2" to hasDoorSts2Enum,
             )
         }
         return null
+    }
+
+    /** 从 `CarSignalEventCallback.onChangeEvent` 的回调参数中提取 signal/propertyId（提取不到返回 null）。 */
+    private fun extractEventPropertyId(args: Array<out Any?>?): Int? {
+        val first = args?.firstOrNull() ?: return null
+        if (first is Int) return first
+        return runCatching {
+            val m = first.javaClass.methods.firstOrNull {
+                (it.name == "getPropertyId" || it.name == "getSignalId") && it.parameterCount == 0
+            }
+            (m?.invoke(first) as? Number)?.toInt()
+        }.getOrNull()
     }
 
     fun lastError(): String? = lastError

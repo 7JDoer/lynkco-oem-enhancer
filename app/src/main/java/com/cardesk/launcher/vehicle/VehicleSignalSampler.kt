@@ -99,8 +99,25 @@ object VehicleSignalSampler {
     @Volatile
     private var appContext: Context? = null
 
+    /** 快照内容变化时的推送监听（后台线程回调，供 UI 层立刻刷新车门/车况卡）。 */
+    @Volatile
+    var onSnapshotUpdated: ((VehicleInfo) -> Unit)? = null
+
     /** 采样任务（后台线程上跑）。 */
     private var task: Runnable? = null
+
+    /** 事件驱动的立即快采任务（去抖合并 60ms 内连续信号）。 */
+    private val immediateTask = Runnable { readOnce() }
+
+    /**
+     * 事件驱动触发一次后台立即采样（如 `car_signal` 车门/后备箱开合回调）。
+     * 60ms 合并防抖，不阻塞回调线程。
+     */
+    fun requestImmediateRefresh() {
+        val h = handler ?: return
+        h.removeCallbacks(immediateTask)
+        h.postDelayed(immediateTask, 60L)
+    }
 
     /**
      * 起采样（幂等）。
@@ -151,6 +168,8 @@ object VehicleSignalSampler {
                 }
             }
         }
+        // 订阅车身开合实时回调：车门 / 机盖 / 后备箱变化时立即在后台快采一次，不等 2 秒轮询
+        EcarxSignals.onBodySignalChanged = { requestImmediateRefresh() }
         // 立刻采一轮（不等 1 秒）—— 冷启动时桌面马上就有真实信号
         h.post(r)
         Logx.i(LogTags.SIGNAL, "车控信号采样已启动（后台线程）", "periodMs" to PERIOD_MS)
@@ -160,9 +179,13 @@ object VehicleSignalSampler {
     @Synchronized
     fun stop() {
         AdaptapiSensors.onIgnitionChanged = null
+        EcarxSignals.onBodySignalChanged = null
         val h = handler
         val r = task
-        if (h != null && r != null) h.removeCallbacks(r)
+        if (h != null && r != null) {
+            h.removeCallbacks(r)
+            h.removeCallbacks(immediateTask)
+        }
         handler = null
         task = null
         thread?.quitSafely()
@@ -184,11 +207,15 @@ object VehicleSignalSampler {
             return
         }
         val cost = SystemClock.elapsedRealtime() - t0
+        val prev = snapshot
         snapshot = info
         snapshotAt = SystemClock.elapsedRealtime()
         readCount++
         lastCostMs = cost
         if (cost > maxCostMs) maxCostMs = cost
+        if (prev == null || !info.sameContentAs(prev)) {
+            runCatching { onSnapshotUpdated?.invoke(info) }
+        }
         // 后台持续评估自动任务（日夜态在这里一并喂进去，见下面的 isNight），
         // 确保高德导航等应用在前台时，熄火 / 离车锁车 / 日夜切换等状态变化依然能够及时触发。
         appContext?.let { ctx ->

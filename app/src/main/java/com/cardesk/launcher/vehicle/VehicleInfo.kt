@@ -282,7 +282,9 @@ fun currentVehicleInfo(): VehicleInfo {
             // 4. ITripData IDrivingInfo (PA_TS_DTEIndicated / PA_TS_DTEHVBattIndicated)
             val sensorRange = gw.rangeKm()
             val ecarxRange = if (sensorRange == null && signalsReady) EcarxSignals.rangeKm() else null
-            val vhalRange = if (sensorRange == null && ecarxRange == null) CarBodySignals.readRangeRemainingKm() else null
+            val vhalRange = if (sensorRange == null && ecarxRange == null) {
+                CarBodySignals.readRangeRemainingKm() ?: CarBodySignals.readE03RangeKmViaProperty()
+            } else null
             val trip = TripDataReader.stats()
             val tripDteRange = if (sensorRange == null && ecarxRange == null && vhalRange == null) {
                 trip.dteFuelKm ?: trip.dteEleKm
@@ -337,8 +339,7 @@ fun currentVehicleInfo(): VehicleInfo {
             // 单位确定是公里（值域 0..2,000,000），不用再猜米/公里。
             // 属性通道退成兜底 —— 万一将来它在别的车型上能用。
             val odoSensor = AdaptapiSensors.odometerKm().takeIf { it > 0 }
-            val odoProperty = CarBodySignals.readOdometerKm()
-            val odometer = odoSensor ?: odoProperty ?: -1
+            val odometer = odoSensor ?: CarBodySignals.readOdometerKm() ?: -1
             val battVoltage = BatteryVoltageProbe.readVoltage(ctx, signalsReady)
             val battEnergyLevel = BatteryVoltageProbe.readEnergyLevel()
                 ?: battVoltage?.takeIf { it > 0f }?.let { v ->
