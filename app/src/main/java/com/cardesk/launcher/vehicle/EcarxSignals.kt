@@ -52,9 +52,23 @@ object EcarxSignals {
 
     private var car: Any? = null
     private var signalManager: Any? = null
+    /** 当前 `signalManager` 是否来自已绑定的 `ECarXCar.getCarManager("car_signal")`。 */
+    private var signalManagerFromCar = false
     private var phevManager: Any? = null
+    private var airqlyManager: Any? = null
     private var connected = false
     private var lastError: String? = null
+
+    /**
+     * 车机是否使用 E03/CMA `DoorSts2` 枚举（`0=Ukwn, 1=Opend, 2=Clsd`）。
+     * 通过检查 `ecarx.car.hardware.annotation.DoorSts2` 是否存在于运行时类路径动态判定。
+     */
+    private val hasDoorSts2Enum: Boolean by lazy {
+        runCatching { Class.forName("ecarx.car.hardware.annotation.DoorSts2") }.isSuccess
+    }
+
+    /** 当前运行环境是否为 E03/CMA `DoorSts2` 平台（供车身/VHAL 保护分支判定）。 */
+    fun isDoorSts2Platform(): Boolean = hasDoorSts2Enum
 
     /**
      * `car_signal` 信号变化回调（车门 / 引擎盖 / 后备箱 / 续航那几个 id）。
@@ -65,6 +79,13 @@ object EcarxSignals {
      */
     @Volatile
     var onSignalChanged: (() -> Unit)? = null
+
+    /**
+     * 仅在车身开闭（四门 / 前机盖 / 后备箱）信号变化时触发的实时回调。
+     * 用于唤醒后台采样线程做一次轻量快采（避免被高频电瓶电压抖动刷屏）。
+     */
+    @Volatile
+    var onBodySignalChanged: (() -> Unit)? = null
 
     /**
      * 挡位信号变化回调（`car_signal` 通道的 [SIG_GEAR]）。
@@ -85,6 +106,11 @@ object EcarxSignals {
     const val SIG_TRUNK = 29268
     const val SIG_DST_TO_EMPTY = 29524
     const val SIG_SCR_DST_TO_EMPTY = 29720
+
+    private val BODY_SIGNAL_IDS = setOf(
+        SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
+        SIG_HOOD, SIG_TRUNK,
+    )
 
     /** 电瓶电压信号 id = 29386（`car_signal` 通道，单位 V）。 */
     const val SIG_BATTERY_VOLTAGE = 29386
@@ -276,6 +302,7 @@ object EcarxSignals {
                     override fun onServiceDisconnected(name: ComponentName?) {
                         Logx.w(LogTags.SIGNAL, "ECarXCar 服务已断开", "pkg" to (name?.packageName ?: ""))
                         signalManager = null
+                        signalManagerFromCar = false
                         phevManager = null
                         connected = false
                     }
@@ -367,7 +394,7 @@ object EcarxSignals {
                 runCatching { m1.invoke(null, context) }.getOrNull()?.let { return it }
             }
         }
-        for (params in listOf(arrayOf<Any>(), arrayOf<Any>(context))) {
+        for (params in listOf(arrayOf<Any>(context))) {
             val types = params.map { if (it is Context) ctx else Any::class.java }.toTypedArray()
             val ctor = runCatching { cls.getConstructor(*types) }.getOrNull() ?: continue
             val inst = runCatching { ctor.newInstance(*params) }.getOrNull() ?: continue
@@ -410,27 +437,39 @@ object EcarxSignals {
      */
     private fun resolveManagers(cls: Class<*>) {
         val instance = car ?: return
-        if (signalManager == null || !isUsableSignalManager(signalManager!!)) {
+        if (signalManager == null || !signalManagerFromCar || !isUsableSignalManager(signalManager!!)) {
             val sm = runCatching {
                 cls.getMethod("getCarManager", String::class.java).invoke(instance, "car_signal")
             }.getOrNull()
             if (sm != null && isUsableSignalManager(sm)) {
                 signalManager = sm
+                signalManagerFromCar = true
                 registerSignalCallback(sm)
-                Logx.i(LogTags.SIGNAL, "car_signal 管理器就绪", "class" to sm.javaClass.name)
+                Logx.i(LogTags.SIGNAL, "car_signal 管理器就绪", "class" to sm.javaClass.name, "doorSts2" to hasDoorSts2Enum)
             }
         }
-        if (phevManager == null) {
-            val pm = runCatching {
-                val carManager = cls.getMethod("getCarManager", String::class.java)
+        if (phevManager == null || airqlyManager == null) {
+            val pubAttr = runCatching {
+                cls.getMethod("getCarManager", String::class.java)
                     .invoke(instance, "car_publicattribute")
-                carManager?.javaClass
-                    ?.getMethod("getECarXCarPhevManager")
-                    ?.invoke(carManager)
             }.getOrNull()
-            if (pm != null) {
-                phevManager = pm
-                Logx.i(LogTags.SIGNAL, "phev 管理器就绪")
+            if (phevManager == null && pubAttr != null) {
+                val pm = runCatching {
+                    pubAttr.javaClass.getMethod("getECarXCarPhevManager").invoke(pubAttr)
+                }.getOrNull()
+                if (pm != null) {
+                    phevManager = pm
+                    Logx.i(LogTags.SIGNAL, "phev 管理器就绪")
+                }
+            }
+            if (airqlyManager == null && pubAttr != null) {
+                val am = runCatching {
+                    pubAttr.javaClass.getMethod("getECarXCarAirqlyandfragraManager").invoke(pubAttr)
+                }.getOrNull()
+                if (am != null) {
+                    airqlyManager = am
+                    Logx.i(LogTags.SIGNAL, "airqly 管理器就绪")
+                }
             }
         }
         connected = signalManager != null
@@ -446,7 +485,9 @@ object EcarxSignals {
         runCatching {
             val filterCls = Class.forName("ecarx.car.hardware.signal.SignalFilter")
             val filter = filterCls.getConstructor().newInstance()
-            val add = filterCls.getMethod("add", Integer.TYPE)
+            // E03 ecarx.car.jar 中 SignalFilter.add 接受装箱 Integer；旧版可能为原始 int
+            val add = runCatching { filterCls.getMethod("add", Integer::class.javaObjectType) }.getOrNull()
+                ?: filterCls.getMethod("add", Integer.TYPE)
             for (id in intArrayOf(
                 SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
                 SIG_HOOD, SIG_TRUNK, SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY,
@@ -458,7 +499,13 @@ object EcarxSignals {
             val proxy = Proxy.newProxyInstance(cbCls.classLoader, arrayOf(cbCls)) { proxyObj, method, args ->
                 when (method.name) {
                     "onChangeEvent" -> {
-                        Logx.d(LogTags.SIGNAL, "car_signal 变化回调")
+                        val propId = extractEventPropertyId(args)
+                        if (propId == null || propId in BODY_SIGNAL_IDS) {
+                            Logx.d(LogTags.SIGNAL, "car_signal 车身变化回调", "propId" to propId)
+                            onBodySignalChanged?.invoke()
+                        } else {
+                            Logx.dThrottled(LogTags.SIGNAL, "car-sig-cb-$propId", 10_000L, "car_signal 变化回调", "propId" to propId)
+                        }
                         // 收到变化就 publishBodyState()
                         // 我们桌面据此立刻刷新车况卡，不等下一秒的轮询。
                         onSignalChanged?.invoke()
@@ -536,7 +583,8 @@ object EcarxSignals {
      */
     fun gear(): Char? {
         val sm = signalManager ?: return null
-        val raw = readInt(sm, SIG_GEAR) ?: return null
+        // SIG_GEAR(29693 / 0x73FD) 在 E03 上对应的无参 getter 为 getDrvrDesDir()
+        val raw = invokeNoArgInt(sm, "getDrvrDesDir") ?: readInt(sm, SIG_GEAR) ?: return null
         val gear = CarSignalMath.gearFromSignal(raw)
         if (gear == null) {
             Logx.dThrottled(
@@ -557,7 +605,9 @@ object EcarxSignals {
     fun disconnect() {
         connected = false
         signalManager = null
+        signalManagerFromCar = false
         phevManager = null
+        airqlyManager = null
         car = null
         // 通道断开后旧的挡位记忆就失效了：重连后第一次读到的值要能重新通知出去。
         lastGearSignal = null
@@ -575,8 +625,12 @@ object EcarxSignals {
         if (sm != null) {
             // 1. E03 CarSignalManager 真实暴露的是无参 getter（getDstToEmpty / getScrDstToEmpty），
             // 没有 getSignalValue(int) 重载；0 视为未就绪占位值，跳过继续降级。
-            for (name in arrayOf("getDstToEmpty", "getScrDstToEmpty")) {
-                val raw = invokeNoArgInt(sm, name) ?: continue
+            for (getter in arrayOf("getDstToEmpty", "getScrDstToEmpty")) {
+                val raw = invokeNoArgInt(sm, getter) ?: continue
+                Logx.dThrottled(
+                    LogTags.SIGNAL, "ecarx-range-$getter", 30_000L,
+                    "car_signal 续航原始值", "getter" to getter, "raw" to raw,
+                )
                 CarSignalMath.rangeKm(raw.toFloat())?.let { km ->
                     rangeFailNextTryAt = 0L
                     return km
@@ -592,13 +646,20 @@ object EcarxSignals {
             }
         }
         phevManager?.let { pm ->
-            // 3. E03 ECarXCarPhevManager 真实方法：getPA_TS_DTEIndicated() / getPA_TS_DTEHVBattIndicated() → PA_IntBase.getData() (km)。
+            // 3. E03 ECarXCarPhevManager 真实方法：getPA_TS_DTEIndicated() / getPA_TS_DTEHVBattIndicated() → PATypes$PA_IntBase。
             for (name in arrayOf("getPA_TS_DTEIndicated", "getPA_TS_DTEHVBattIndicated")) {
-                val pa = runCatching { pm.javaClass.getMethod(name).invoke(pm) }.getOrNull() ?: continue
-                val data = invokeNoArgInt(pa, "getData") ?: continue
-                CarSignalMath.rangeKm(data.toFloat())?.let { km ->
-                    rangeFailNextTryAt = 0L
-                    return km
+                val paObj = runCatching { pm.javaClass.getMethod(name).invoke(pm) }.getOrNull() ?: continue
+                val avail = readPaIntFieldOrGetter(paObj, "getAvailability", "availability")
+                val data = readPaIntFieldOrGetter(paObj, "getData", "data")
+                Logx.dThrottled(
+                    LogTags.SIGNAL, "ecarx-phev-$name", 30_000L,
+                    "phev 续航原始值", "method" to name, "availability" to avail, "data" to data,
+                )
+                if ((avail == null || avail == 1) && data != null) {
+                    CarSignalMath.rangeKm(data.toFloat())?.let { km ->
+                        rangeFailNextTryAt = 0L
+                        return km
+                    }
                 }
             }
             for (name in listOf("getDte", "getPhevDte", "getRemainDistance", "getEndurance")) {
@@ -622,10 +683,112 @@ object EcarxSignals {
         return readFloat(sm, SIG_BATTERY_VOLTAGE)
     }
 
-    /** 电瓶电压（V）：`car_signal` 通道 [SIG_BATTERY_VOLTAGE]（29386 / `getVehBattUSysU()`）。 */
+    /** 电瓶电压（V）：优先 `CarSignalManager.getVehBattUSysU()`，再回落按 ID [SIG_BATTERY_VOLTAGE]（29386）。 */
     fun batteryVoltage(): Float? {
-        val raw = batteryVoltageRaw() ?: return null
-        return BatteryVoltageProbe.normalizeVoltage(raw)
+        val sm = signalManager ?: return null
+        val getterRaw = invokeNoArgFloat(sm, "getVehBattUSysU")
+        val qf = invokeNoArgInt(sm, "getVehBattUSysUQf")
+        val raw = getterRaw ?: readFloat(sm, SIG_BATTERY_VOLTAGE) ?: return null
+        val norm = BatteryVoltageProbe.normalizeVoltage(raw)
+        Logx.dThrottled(
+            LogTags.SIGNAL, "ecarx-batt-u", 30_000L,
+            "car_signal 蓄电池电压原始值",
+            "raw" to raw, "qf" to qf, "norm" to norm, "via" to if (getterRaw != null) "getVehBattUSysU" else "id",
+        )
+        return norm
+    }
+
+    /**
+     * E03 车内 PM2.5 兜底读取（`ECarXCarAirqlyandfragraManager.getPA_PM25_IntPm25Vlu`
+     * → `CarSignalManager.getAirQlyMeasInValAirMtrlSnsrConcMeasd`）。
+     * 同时按 60s 限频输出原始值与状态，便于实车确认该车型是否选装 PM2.5 传感器。
+     */
+    fun pm25Indoor(): Int? {
+        var paAvail: Int? = null
+        var paData: Int? = null
+        airqlyManager?.let { am ->
+            val paObj = runCatching { am.javaClass.getMethod("getPA_PM25_IntPm25Vlu").invoke(am) }.getOrNull()
+            if (paObj != null) {
+                paAvail = readPaIntFieldOrGetter(paObj, "getAvailability", "availability")
+                paData = readPaIntFieldOrGetter(paObj, "getData", "data")
+            }
+        }
+        val sm = signalManager
+        val sigSts = sm?.let { invokeNoArgInt(it, "getAirQlyMeasInValSnsrAirQlySts") }
+        val sigConc = sm?.let { invokeNoArgInt(it, "getAirQlyMeasInValAirMtrlSnsrConcMeasd") }
+        val sigIdx = sm?.let { invokeNoArgInt(it, "getAirQlyMeasInValAirMtrlSnsrAirQlyIdx") }
+        Logx.dThrottled(
+            LogTags.SIGNAL, "ecarx-airqly-probe", 60_000L,
+            "E03 空气质量原始探针",
+            "paAvail" to paAvail, "paPm25" to paData,
+            "sigSts" to sigSts, "sigConc" to sigConc, "sigIdx" to sigIdx,
+        )
+        if ((paAvail == null || paAvail == 1) && paData != null && paData in 1..999) {
+            return paData
+        }
+        if (sigSts == 1 && sigConc != null && sigConc in 1..999) {
+            return sigConc
+        }
+        return null
+    }
+
+    /** E03 车内 AQI 兜底读取（`CarSignalManager.getAirQlyMeasInValAirMtrlSnsrAirQlyIdx`，仅在 `sts==1` 有效）。 */
+    fun aqiIndoor(): Int? {
+        val sm = signalManager ?: return null
+        val sigSts = invokeNoArgInt(sm, "getAirQlyMeasInValSnsrAirQlySts")
+        val sigIdx = invokeNoArgInt(sm, "getAirQlyMeasInValAirMtrlSnsrAirQlyIdx")
+        if (sigSts == 1 && sigIdx != null && sigIdx in 1..999) {
+            return sigIdx
+        }
+        return null
+    }
+
+    /**
+     * E03 车外温度原始信号只读诊断探针（`getAmbTIndcd` / `Qf` / `Unit`，60s 限频）。
+     * 用于实车确认 `AmbTIndcd` 在 VHAL 稳定后的真实原始编码。
+     */
+    fun probeAmbientTempRaw() {
+        val sm = signalManager ?: return
+        val raw = invokeNoArgInt(sm, "getAmbTIndcd") ?: return
+        val qf = invokeNoArgInt(sm, "getAmbTIndcdQf")
+        val unit = invokeNoArgInt(sm, "getAmbTIndcdUnit")
+        Logx.dThrottled(
+            LogTags.SIGNAL, "ecarx-amb-temp-raw", 60_000L,
+            "car_signal 车外温度原始值",
+            "raw" to raw, "qf" to qf, "unit" to unit,
+        )
+    }
+
+    /** 从 `CarSignalEventCallback.onChangeEvent` 的回调参数中提取 signal/propertyId（提取不到返回 null）。 */
+    private fun extractEventPropertyId(args: Array<out Any?>?): Int? {
+        val first = args?.firstOrNull() ?: return null
+        if (first is Int) return first
+        return runCatching {
+            val m = first.javaClass.methods.firstOrNull {
+                (it.name == "getPropertyId" || it.name == "getSignalId") && it.parameterCount == 0
+            }
+            (m?.invoke(first) as? Number)?.toInt()
+        }.getOrNull()
+    }
+
+    /** 读取 `PATypes$PA_IntBase` 对象的 int 字段或 getter。 */
+    private fun readPaIntFieldOrGetter(obj: Any, getterName: String, fieldName: String): Int? {
+        runCatching {
+            val m = obj.javaClass.methods.firstOrNull { it.name == getterName && it.parameterCount == 0 }
+            (m?.invoke(obj) as? Number)?.toInt()
+        }.getOrNull()?.let { return it }
+        return runCatching {
+            var cls: Class<*>? = obj.javaClass
+            while (cls != null) {
+                val f = cls.declaredFields.firstOrNull { it.name == fieldName }
+                if (f != null) {
+                    f.isAccessible = true
+                    return@runCatching (f.get(obj) as? Number)?.toInt()
+                }
+                cls = cls.superclass
+            }
+            null
+        }.getOrNull()
     }
 
     /**
@@ -682,15 +845,18 @@ object EcarxSignals {
     private fun readDoorGetter(sm: Any, names: Array<String>): Boolean? {
         for (name in names) {
             val v = invokeNoArgInt(sm, name) ?: continue
-            val closed = BodyState.interpretDoorSignal(v)
-            if (closed != null) return closed
-            // 值解释不出来（既不是 0 也不是 1）→ 换另一种拼写再试
-            Logx.d(
-                LogTags.SIGNAL,
-                "车门 getter 值无法解释",
-                "name" to name,
-                "raw" to v,
+            // E03 ecarx.car.jar 使用 DoorSts2 枚举：0=Ukwn(未知), 1=Opend(开), 2=Clsd(关)；
+            // 其余旧固件沿用 BodyState.interpretDoorSignal：0=关, 1=开。
+            val closed = if (hasDoorSts2Enum) {
+                BodyState.interpretDoorSts2(v)
+            } else {
+                BodyState.interpretDoorSignal(v)
+            }
+            Logx.dThrottled(
+                LogTags.SIGNAL, "ecarx-door-$name", 30_000L,
+                "car_signal 车门原始值", "name" to name, "raw" to v, "closed" to closed, "doorSts2" to hasDoorSts2Enum,
             )
+            if (closed != null) return closed
         }
         return null
     }

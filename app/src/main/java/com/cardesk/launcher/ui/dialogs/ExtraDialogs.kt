@@ -408,7 +408,7 @@ class UpdateDialog(
         content.addView(line("当前版本：${AppUpdate.versionLabel(context)}"), Ui.linear(-1, -2))
         content.addView(
             line(
-                "更新源：Cloudflare R2 · ${AppUpdate.R2_HOST}" +
+                "更新源：${AppUpdate.R2_HOST}" +
                     "（${AppUpdate.channelLabel(channel)}）",
             ),
             Ui.linear(-1, -2),

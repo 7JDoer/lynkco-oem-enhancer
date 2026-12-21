@@ -8,10 +8,9 @@
 
 ## 已有目标
 
-| Target ID | 车型 / 系统 | R2 正式版清单 | R2 开发版清单 | 状态 |
+| Target ID | 车型 / 系统 | 正式版清单 | 开发版清单 | 状态 |
 |---|---|---|---|---|
-| `820a` | 领克 820A（AAOS 9） | `oem-enhancer/latest.json` | `oem-enhancer/preview/latest.json` | ✅ 已上线 |
-| `e03` | 领克 E03 | `oem-enhancer/e03/latest.json` | `oem-enhancer/e03/preview/latest.json` | 🟡 通道已预留 |
+| `e03` | 领克 E03（512/691） | `oem-enhancer/e03/latest.json` | `oem-enhancer/e03/preview/latest.json` | ✅ 主力适配 |
 
 ## 快速接入新车型（以 E03 为例）
 

@@ -352,10 +352,14 @@ class OemVehicleStateWidgetCard(
         tireRr.bind(tires.getOrNull(3) ?: Float.NaN, p)
 
         val d = info.doorsClosed
-        doorLfRow.bind(d?.getOrNull(0) ?: info.doorsAllClosed, p)
-        doorRfRow.bind(d?.getOrNull(1) ?: info.doorsAllClosed, p)
-        doorLrRow.bind(d?.getOrNull(2) ?: info.doorsAllClosed, p)
-        doorRrRow.bind(d?.getOrNull(3) ?: info.doorsAllClosed, p)
+        // 仅在整体全关或完全没有逐门明细时才回落 doorsAllClosed；
+        // 避免单门（如主驾门）打开导致 doorsAllClosed=false 时把未知（null）的其余门位也误标为未关。
+        val hasAnyPerDoor = d?.any { it != null } == true
+        val doorFallback = if (info.doorsAllClosed == true || !hasAnyPerDoor) info.doorsAllClosed else null
+        doorLfRow.bind(d?.getOrNull(0) ?: doorFallback, p)
+        doorRfRow.bind(d?.getOrNull(1) ?: doorFallback, p)
+        doorLrRow.bind(d?.getOrNull(2) ?: doorFallback, p)
+        doorRrRow.bind(d?.getOrNull(3) ?: doorFallback, p)
         doorHoodRow.bind(info.hoodClosed, p)
         doorTrunkRow.bind(info.trunkClosed, p)
 
@@ -376,17 +380,17 @@ class OemVehicleStateWidgetCard(
             p,
             alert = false,
         )
+        val battVoltageOk = info.batteryVoltage != null && info.batteryVoltage > 0f
         sensorBattery.bind(
             when {
-                info.batteryVoltage != null && info.batteryVoltage > 0f ->
-                    String.format(Locale.US, "%.1fV", info.batteryVoltage)
+                battVoltageOk -> String.format(Locale.US, "%.1fV", info.batteryVoltage)
                 info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> "正常"
                 info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW -> "偏低"
                 else -> "--"
             },
             when {
-                info.batteryVoltage != null && info.batteryVoltage > 0f -> {
-                    val ok = info.batteryVoltage >= 11.8f && info.batteryEnergyLevel != BatteryVoltageProbe.ENERGY_LEVEL_LOW
+                battVoltageOk -> {
+                    val ok = info.batteryVoltage!! >= 11.8f && info.batteryEnergyLevel != BatteryVoltageProbe.ENERGY_LEVEL_LOW
                     if (ok) p.accent else p.warm
                 }
                 info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> p.accent
@@ -395,7 +399,7 @@ class OemVehicleStateWidgetCard(
             },
             p,
             alert = info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW ||
-                (info.batteryVoltage != null && info.batteryVoltage > 0f && info.batteryVoltage < 11.8f),
+                (battVoltageOk && info.batteryVoltage!! < 11.8f),
         )
         sensorOil.bind(
             AdaptapiSensors.oilLevelLabel(info.oilLevelEvent),

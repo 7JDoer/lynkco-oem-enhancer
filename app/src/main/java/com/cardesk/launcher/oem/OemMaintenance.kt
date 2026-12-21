@@ -22,16 +22,15 @@ import com.cardesk.launcher.ui.SettingsOverlay
 import java.io.File
 
 /**
- * 原厂桌面增强维护工具：
+ * 领克 E03 原厂桌面增强维护工具：
  * 1. 统计与清理增强桌面自身的缓存与配置数据（严格保留原车 `launcher.db` 布局数据库与原厂 prefs）；
- * 2. 一键卸载增强桌面与全部配套插件（RRO 透明底栏、修改版 `XCSystemUIPlugin`），
+ * 2. 一键卸载增强桌面与全部 E03 配套插件（RRO 透明底栏、修改版媒体中心、修改版小咔 AI 语音），
  *    并复原方控、按键增强、原车最近任务、系统栏与通知监听等全部系统改动。
  */
 object OemMaintenance {
 
-    private const val SYSTEMUI_PLUGIN_PKG = "com.ecarx.systemui.plugin"
     private const val MEDIACENTER_PKG = "ecarx.xsf.mediacenter"
-    private const val XIAOKA_PKG = "com.ecarx.xiaoka"
+    private const val XIAOKAGUI_PKG = "com.ecarx.xiaokagui"
     private val KNOWN_RRO_PKGS = listOf(
         "com.cardesk.oemdock.glass.overlay",
         "com.cardesk.oemdock.glass.overlay.e03",
@@ -178,7 +177,7 @@ object OemMaintenance {
     }
 
     /**
-     * 仅卸载增强插件（RRO 透明底栏、修改版 `XCSystemUIPlugin`、修改版 `ecarx.xsf.mediacenter`），
+     * 仅卸载 E03 增强插件（RRO 透明底栏、修改版 `ecarx.xsf.mediacenter`、修改版 `com.ecarx.xiaokagui`），
      * 保留增强桌面本身与现有配置。
      */
     fun uninstallPluginsOnly(
@@ -222,21 +221,15 @@ object OemMaintenance {
             }
         }
 
-        if (isUpdatedSystemApp(appCtx, SYSTEMUI_PLUGIN_PKG)) {
-            report("正在恢复原厂系统 Dock 插件（XCSystemUIPlugin）…")
-            if (SystemOps.uninstallPackage(appCtx, SYSTEMUI_PLUGIN_PKG)) removed++
-            Thread.sleep(600L)
-        }
-
         if (isUpdatedSystemApp(appCtx, MEDIACENTER_PKG)) {
             report("正在恢复原厂媒体中心（ecarx.xsf.mediacenter）…")
             if (SystemOps.uninstallPackage(appCtx, MEDIACENTER_PKG)) removed++
             Thread.sleep(600L)
         }
 
-        if (isUpdatedSystemApp(appCtx, XIAOKA_PKG)) {
-            report("正在恢复原厂语音助手（$XIAOKA_PKG）…")
-            if (SystemOps.uninstallPackage(appCtx, XIAOKA_PKG)) removed++
+        if (isUpdatedSystemApp(appCtx, XIAOKAGUI_PKG)) {
+            report("正在恢复原厂小咔语音助手（$XIAOKAGUI_PKG）…")
+            if (SystemOps.uninstallPackage(appCtx, XIAOKAGUI_PKG)) removed++
             Thread.sleep(600L)
         }
         return removed
@@ -257,14 +250,11 @@ object OemMaintenance {
                 found += "透明 Dock 插件（$rro）"
             }
         }
-        if (isUpdatedSystemApp(context, SYSTEMUI_PLUGIN_PKG)) {
-            found += "修改版系统 Dock 插件（$SYSTEMUI_PLUGIN_PKG）"
-        }
         if (isUpdatedSystemApp(context, MEDIACENTER_PKG)) {
             found += "修改版媒体中心（$MEDIACENTER_PKG）"
         }
-        if (isUpdatedSystemApp(context, XIAOKA_PKG)) {
-            found += "修改版语音助手（$XIAOKA_PKG）"
+        if (isUpdatedSystemApp(context, XIAOKAGUI_PKG)) {
+            found += "修改版小咔语音助手（$XIAOKAGUI_PKG）"
         }
         return if (found.isEmpty()) "未检测到额外增强插件" else found.joinToString("、")
     }

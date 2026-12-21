@@ -62,6 +62,21 @@ object ApkStore {
     /** 域名根（清单里写相对 key 时按它拼开）。 */
     const val ROOT_URL = "https://$HOST/"
 
+    /**
+     * 判断云端应用条目是否适配领克 E03，严格过滤 820A / 753 专用包：
+     * - 排除含 `820a`、`753`、`xcsystemuiplugin`、`aixiaokagui`、`mediacenter_v1f` 的条目；
+     * - 对 `mediacenter` 补丁包仅放行明确标注 `e03` 的版本；
+     * - 通用第三方车机 App（如高德、音乐、视频等）正常放行。
+     */
+    fun isCompatibleWithE03(entry: ApkEntry): Boolean {
+        val hay = "${entry.file} ${entry.name} ${entry.url}".lowercase(java.util.Locale.ROOT)
+        if (hay.contains("820a") || hay.contains("753")) return false
+        if (hay.contains("xcsystemuiplugin") || hay.contains("aixiaokagui")) return false
+        if (hay.contains("mediacenter_v1f")) return false
+        if (hay.contains("mediacenter") && !hay.contains("e03")) return false
+        return true
+    }
+
     /** 拉清单的结果。 */
     sealed interface FetchResult {
         /** 拉到了。 */

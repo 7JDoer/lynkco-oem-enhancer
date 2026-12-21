@@ -36,6 +36,12 @@ object BatteryVoltageProbe {
     /** `GeelyVehicleProperty.Shutdown_Popup`（1 = 低电关机提示 `SP_LOWBATT`）。 */
     const val PROP_SHUTDOWN_POPUP = 0x21704304
 
+    /** E03 VHAL 12V 蓄电池系统电压（`VehBattUSysU`，INT32，area=0）。 */
+    const val PROP_VEH_BATT_U_SYS_U = 0x214072CA
+
+    /** E03 VHAL 12V 蓄电池电压质量标志（`VehBattUSysUQf`，INT32，area=0）。 */
+    const val PROP_VEH_BATT_U_SYS_U_QF = 0x214072CB
+
     /** `Vehicle_Energy_Level` 枚举值：电量正常。 */
     const val ENERGY_LEVEL_HIGH = 1
 
@@ -59,6 +65,12 @@ object BatteryVoltageProbe {
     private var lastCanbusProbeAt = 0L
 
     @Volatile
+    private var cachedPropVoltage: Float? = null
+
+    @Volatile
+    private var lastPropProbeAt = 0L
+
+    @Volatile
     private var cachedEnergyLevel: Int? = null
 
     @Volatile
@@ -69,6 +81,7 @@ object BatteryVoltageProbe {
      *
      * - `5..30`：本身就是伏特（如 `12.6` / `14.2`）
      * - `50..300`：十分之一伏（如 `126` → `12.6 V`）
+     * - `500..3000`：百分之一伏（如 `1260` → `12.6 V`）
      * - `5000..30000`：毫伏（如 OBD2 / BatteryManager 的 `12600 mV` → `12.6 V`）
      * - 其余一律判为无效（过滤 0 / 负值 / 3.7V~4.2V 锂电模拟值 / 异常极大值）
      */
@@ -77,6 +90,7 @@ object BatteryVoltageProbe {
         return when {
             raw in 5f..30f -> raw
             raw in 50f..300f -> raw / 10f
+            raw in 500f..3000f -> raw / 100f
             raw in 5000f..30000f -> raw / 1000f
             else -> null
         }
@@ -89,9 +103,32 @@ object BatteryVoltageProbe {
         if (signalsReady) {
             EcarxSignals.batteryVoltage()?.let { return it }
         }
+        readCarPropVoltageCached()?.let { return it }
         readObdVoltageCached()?.let { return it }
         readCanbusVoltageCached()?.let { return it }
         return null
+    }
+
+    /** 读取 E03 VHAL `VehBattUSysU`（`0x214072CA`，带 5s 缓存）。 */
+    private fun readCarPropVoltageCached(): Float? {
+        val now = System.currentTimeMillis()
+        if (now - lastPropProbeAt < CACHE_TTL_MS) return cachedPropVoltage
+        lastPropProbeAt = now
+        if (!CarProperties.isAvailable()) {
+            cachedPropVoltage = null
+            return null
+        }
+        val raw = runCatching { CarProperties.readNumber(PROP_VEH_BATT_U_SYS_U, 0)?.toFloat() }.getOrNull()
+        val qf = runCatching { CarProperties.readNumber(PROP_VEH_BATT_U_SYS_U_QF, 0)?.toInt() }.getOrNull()
+        val norm = raw?.let(::normalizeVoltage)
+        if (raw != null) {
+            Logx.dThrottled(
+                LogTags.SIGNAL, "vhal-batt-u", 30_000L,
+                "VHAL 蓄电池电压原始值", "prop" to "0x214072CA", "raw" to raw, "qf" to qf, "norm" to norm,
+            )
+        }
+        cachedPropVoltage = norm
+        return norm
     }
 
     /**
@@ -236,7 +273,10 @@ object BatteryVoltageProbe {
             ecarxRaw != null -> "原始=$ecarxRaw(未归一化)"
             else -> "不可用"
         }
-        lines += "电瓶电压探测：ECarXCar=$ecarxDesc | OBD2(${obd.status}) | CANBus(${canbus.status})"
+        val vhalRaw = runCatching { CarProperties.readNumber(PROP_VEH_BATT_U_SYS_U, 0)?.toFloat() }.getOrNull()
+        val vhalQf = runCatching { CarProperties.readNumber(PROP_VEH_BATT_U_SYS_U_QF, 0)?.toInt() }.getOrNull()
+        val vhalNorm = vhalRaw?.let(::normalizeVoltage)
+        lines += "电瓶电压探测：ECarXCar=$ecarxDesc | VHAL_0x214072CA(raw=$vhalRaw,qf=$vhalQf,norm=$vhalNorm) | OBD2(${obd.status}) | CANBus(${canbus.status})"
         if (obd.detail.isNotEmpty()) {
             lines += "OBD2 LiveFrame 原始：${obd.detail}"
         }

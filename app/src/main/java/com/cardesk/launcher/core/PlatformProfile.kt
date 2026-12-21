@@ -6,13 +6,10 @@ import android.view.WindowManager
 import com.cardesk.launcher.vehicle.VehicleGateway
 
 /**
- * 平台/机型识别：用「密度 + 屏幕长边」区分 E03 与 820A 两套车机平台
- * （：dpi<=160 && max(w,h)>=1800 → 820A），
- * 并据此切换 360 视角顺序、布局画布尺寸等。这里把同一套判断集中到一处。
+ * 领克 E03 平台配置与运行时信息。
  */
 enum class CarPlatform(val label: String) {
-    E03("E03（吉利/领克主流车机）"),
-    E820A("820A（高通 820A 平台）"),
+    E03("E03（领克 E03 车机）"),
     UNKNOWN("未识别平台"),
 }
 
@@ -48,25 +45,12 @@ data class PlatformProfile(
 
 object Platforms {
 
-    /**
-     * 相同的平台判定规则；[override] 允许设置页强制指定平台（0 自动 / 1 E03 / 2 820A），
-     * 用于在单一台架/真机上验证另一套平台的布局与 360 视角顺序。
-     */
-    fun detect(context: Context, override: Int = 0): PlatformProfile {
+    /** 采集 E03 车机运行环境信息（统一归属 [CarPlatform.E03]）。 */
+    fun detect(context: Context, @Suppress("UNUSED_PARAMETER") override: Int = 0): PlatformProfile {
         val metrics = screenMetrics(context)
         val dpi = metrics.densityDpi
-        val longest = maxOf(metrics.widthPixels, metrics.heightPixels)
-        val detected = when {
-            dpi <= 160 && longest >= 1800 -> CarPlatform.E820A
-            dpi in 161..260 -> CarPlatform.E03
-            else -> if (longest >= 1800) CarPlatform.E820A else CarPlatform.E03
-        }
-        val platform = when (override) {
-            1 -> CarPlatform.E03
-            2 -> CarPlatform.E820A
-            else -> detected
-        }
-        val overridden = override == 1 || override == 2
+        val platform = CarPlatform.E03
+        val overridden = false
         val notificationAccess = runCatching {
             val enabled = android.provider.Settings.Secure.getString(
                 context.contentResolver,
@@ -109,10 +93,7 @@ object Platforms {
         resolved?.activityInfo?.packageName == context.packageName
     }.getOrDefault(false)
 
-    /** 车控通道优先级：平台相关的首选/兜底顺序。 */
-    fun gatewayPriority(platform: CarPlatform): List<String> = when (platform) {
-        CarPlatform.E820A -> listOf(VehicleGateway.CHANNEL_ADAPTAPI, VehicleGateway.CHANNEL_CARLIB, VehicleGateway.CHANNEL_ECARX, VehicleGateway.CHANNEL_MOCK)
-        CarPlatform.E03 -> listOf(VehicleGateway.CHANNEL_ADAPTAPI, VehicleGateway.CHANNEL_ECARX, VehicleGateway.CHANNEL_CARLIB, VehicleGateway.CHANNEL_MOCK)
-        CarPlatform.UNKNOWN -> listOf(VehicleGateway.CHANNEL_ADAPTAPI, VehicleGateway.CHANNEL_ECARX, VehicleGateway.CHANNEL_CARLIB, VehicleGateway.CHANNEL_MOCK)
-    }
+    /** E03 车控通道优先级：AdaptAPI → ECarXCar → CarLib → Mock。 */
+    fun gatewayPriority(@Suppress("UNUSED_PARAMETER") platform: CarPlatform): List<String> =
+        listOf(VehicleGateway.CHANNEL_ADAPTAPI, VehicleGateway.CHANNEL_ECARX, VehicleGateway.CHANNEL_CARLIB, VehicleGateway.CHANNEL_MOCK)
 }

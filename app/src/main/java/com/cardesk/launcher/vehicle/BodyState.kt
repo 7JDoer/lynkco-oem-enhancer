@@ -120,6 +120,18 @@ object BodyState {
     }
 
     /**
+     * E03 / CMA `ecarx.car.hardware.annotation.DoorSts2` 枚举归一化：
+     * `0` = Ukwn（未知 / 总线未就绪）、`1` = Opend（开）、`2` = Clsd（关）。
+     *
+     * @return true = 关；false = 开；null = 未知或无效值
+     */
+    fun interpretDoorSts2(raw: Int): Boolean? = when (raw) {
+        1 -> false
+        2 -> true
+        else -> null
+    }
+
+    /**
      * 聚合
      *
      * - 只要有**一项**能解释就算「有效」；
@@ -225,43 +237,41 @@ object BodyState {
         // —— 源3：BCM_DOOR_POS（AdaptAPI 属性通道）——
         val adapt = AdaptapiBody.readDoors(gw)
 
-        // —— 源4：DOOR_POS 属性（propertyId 373295872）——
-        val prop = CarBodySignals.readDoorsViaProperty()
-        val hoodTrunk = CarBodySignals.readHoodTrunkViaProperty()
+        // —— 源4：E03 MCU 日志流(PA_McuLog_Panic) 与 E03 独立 VHAL 信号属性（0x214072xx）——
+        // 当 car_signal 已就绪时，E03 独立 VHAL 属性与它读的是同一组 CAN 信号，避免重复跨进程；
+        // E03 严禁触碰会引发 vendor VHAL SIGSEGV 崩溃的 AOSP DOOR_POS 与不存在的 820A MC 属性。
+        val e03Mcu = CarBodySignals.readE03McuBodyOverlay()
+        val e03Prop = if (!signalsReady) CarBodySignals.readE03BodyViaProperty() else null
 
-        // 源5：MC / Geely 事件属性——
-        val mc = McDoorSignals.read()
-
-        // —— 明细：逐门跨来源合并（源1 → 源2 → 源3 → 源4 → 源5）——
+        // —— 明细：逐门跨来源合并（car_signal → E03 MCU 流 → IDoorAndWindow → E03 VHAL → BCM_DOOR_POS）——
         val doors = mergeItems(
             doorItemsFromSignal(items),
+            e03Mcu?.subList(0, DOOR_COUNT),
             oem,
+            e03Prop?.subList(0, DOOR_COUNT),
             adapt.eachClosed,
-            prop,
-            mc?.doors,
         )
 
-        // 引擎盖：car_signal → Adapt 的 DOOR_HOOD 区域 → DOOR_POS 的 HOOD 区域
-        // （MC 那一组没有引擎盖；IDoorAndWindow 也没有）
+        // 引擎盖：car_signal → E03 MCU 流(HoodSts) → E03 VHAL(HoodSts) → Adapt 的 DOOR_HOOD 区域
         val hood = mergeItems(
             listOfNotNull(items.getOrNull(HOOD_INDEX)),
+            listOfNotNull(e03Mcu?.getOrNull(HOOD_INDEX)),
+            listOfNotNull(e03Prop?.getOrNull(HOOD_INDEX)),
             listOfNotNull(adapt.hood),
-            listOfNotNull(hoodTrunk?.first),
         )?.getOrNull(0)
-        // 后备箱：car_signal → Adapt 的 DOOR_REAR 区域 → DOOR_POS 的 TRUNK 区域 → MC 的 560993304
+        // 后备箱：car_signal → E03 VHAL(TrSts) → Adapt 的 DOOR_REAR 区域
         val trunk = mergeItems(
             listOfNotNull(items.getOrNull(TRUNK_INDEX)),
+            listOfNotNull(e03Prop?.getOrNull(TRUNK_INDEX)),
             listOfNotNull(adapt.trunk),
-            listOfNotNull(hoodTrunk?.second),
-            listOfNotNull(mc?.trunk),
         )?.getOrNull(0)
 
         // 整体「全关」：按顺序取第一个非空
+        val allClosedFromE03Prop = e03Prop?.let { aggregateAllClosed(it) }
         val chained = allClosedFromSignal
             ?: allClosedFromOem
+            ?: allClosedFromE03Prop
             ?: adapt.allClosed
-            ?: aggregateProperty(prop, hoodTrunk?.first, hoodTrunk?.second)
-            ?: aggregateAllClosed(listOfNotNull(mc?.trunk))
 
         // 明细里只要有一扇明确是「开」，整体就不能算全关
         // （机盖 / 后备箱同样算 —— 把这条规则从「四门」推广到「全部开口」）
@@ -276,9 +286,9 @@ object BodyState {
         val source = when {
             allClosedFromSignal != null -> SOURCE_CAR_SIGNAL
             allClosedFromOem != null -> SOURCE_OEM
+            allClosedFromE03Prop != null -> "E03_VHAL"
             adapt.allClosed != null -> SOURCE_ADAPTAPI
-            chained != null -> SOURCE_PROPERTY
-            mc?.readable == true -> SOURCE_MC
+            e03Mcu != null -> "E03_MCU"
             else -> "无"
         }
 

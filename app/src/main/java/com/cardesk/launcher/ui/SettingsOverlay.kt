@@ -794,21 +794,17 @@ class SettingsOverlay(
      * 把它们连同 `tabView` / `paintTab` 一起删掉。
      */
     private fun findPatchedXiaoka(): Pair<String, Long>? {
-        val pkgs = arrayOf("com.ecarx.xiaokagui", "com.ecarx.xiaoka")
-        for (pkg in pkgs) {
-            try {
-                val pi = context.packageManager.getPackageInfo(pkg, 0)
-                val vc = if (android.os.Build.VERSION.SDK_INT >= 28) {
-                    pi.longVersionCode
-                } else {
-                    @Suppress("DEPRECATION")
-                    pi.versionCode.toLong()
-                }
-                if (vc >= 20990101L) return pkg to vc
-            } catch (_: Throwable) {
+        val pkg = "com.ecarx.xiaokagui"
+        return runCatching {
+            val pi = context.packageManager.getPackageInfo(pkg, 0)
+            val vc = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                pi.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pi.versionCode.toLong()
             }
-        }
-        return null
+            if (vc >= 20990101L) pkg to vc else null
+        }.getOrNull()
     }
 
     private fun isPatchedXiaokaInstalled(): Boolean = findPatchedXiaoka() != null
@@ -5868,14 +5864,12 @@ class SettingsOverlay(
         hairline()
     }
 
-    /** 小咔 AI 语音配置入口（仅检测到安装修改版 com.ecarx.xiaoka versionCode>=20990101 时显示）。 */
+    /** 小咔 AI 语音配置入口（仅检测到安装 E03 修改版 com.ecarx.xiaokagui versionCode>=20990101 时显示）。 */
     private fun pageXiaokaAi() {
         section("小咔 AI 语音（增强版）")
         val detected = findPatchedXiaoka()
-        val isE03Pkg = detected?.first == "com.ecarx.xiaokagui"
         val vcText = if (detected != null) {
-            val plat = if (isE03Pkg) "E03" else "820A"
-            "已安装 $plat 增强版（versionCode=${detected.second}）"
+            "已安装 E03 增强版（versionCode=${detected.second}）"
         } else {
             "未检测到增强版"
         }
@@ -5885,23 +5879,14 @@ class SettingsOverlay(
         section("模型与唤醒词配置")
         actionButton("打开小咔 AI 配置面板（含手机扫码配 Key）", primary = true, full = true) {
             try {
-                if (isE03Pkg) {
-                    val svc = android.content.Intent().setClassName(
-                        "com.ecarx.xiaokagui",
-                        "com.ecarx.xiaoka.GUIForegroundService",
-                    )
-                    if (android.os.Build.VERSION.SDK_INT >= 26) {
-                        context.startForegroundService(svc)
-                    } else {
-                        context.startService(svc)
-                    }
+                val svc = android.content.Intent().setClassName(
+                    "com.ecarx.xiaokagui",
+                    "com.ecarx.xiaoka.GUIForegroundService",
+                )
+                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    context.startForegroundService(svc)
                 } else {
-                    context.startService(
-                        android.content.Intent().setClassName(
-                            "com.ecarx.xiaoka",
-                            "com.ecarx.xiaoka.service.voice.XKVoiceService",
-                        ),
-                    )
+                    context.startService(svc)
                 }
             } catch (_: Throwable) {
             }
@@ -5920,10 +5905,9 @@ class SettingsOverlay(
         }
         actionButton("打开原厂小咔语音设置", primary = false, full = true) {
             try {
-                val magicPkg = if (isE03Pkg) "com.ecarx.magicbook" else "com.ecarx.xiaoka"
                 context.startActivity(
                     android.content.Intent().apply {
-                        setClassName(magicPkg, "com.ecarx.magicbook.ui.MagicActivity")
+                        setClassName("com.ecarx.magicbook", "com.ecarx.magicbook.ui.MagicActivity")
                         putExtra("notificationAction", "VODS_SETTING")
                         addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                     },
@@ -5944,15 +5928,8 @@ class SettingsOverlay(
         kvRow("屏幕", "${metrics.widthPixels}×${metrics.heightPixels} · ${metrics.densityDpi} dpi", true)
         section("平台识别")
         val profile = com.cardesk.launcher.vehicle.VehicleController.platformProfile
-            ?: com.cardesk.launcher.core.Platforms.detect(context, prefs.platformOverride)
+            ?: com.cardesk.launcher.core.Platforms.detect(context)
         note(profile.summary())
-        chipRow("平台判定", listOf("自动识别", "强制 E03", "强制 820A"), prefs.platformOverride) { idx ->
-            val from = prefs.platformOverride
-            prefs.platformOverride = idx
-            logSetting("platform_override", "平台判定", from, idx)
-            com.cardesk.launcher.vehicle.VehicleController.reconnect(context, prefs)
-            select(selectedKey)
-        }
         section("车控通道状态")
         val vc = com.cardesk.launcher.vehicle.VehicleController
         val gw = if (vc.initialized) runCatching { vc.gateway }.getOrNull() else null
@@ -6785,15 +6762,7 @@ class SettingsOverlay(
                     if (!alive) return@post
                     when (result) {
                         is ApkStore.FetchResult.Ok -> {
-                            val targetId = com.cardesk.launcher.oem.OemTargetProfile.targetId.lowercase(java.util.Locale.ROOT)
-                            val filtered = result.index.items.filter { entry ->
-                                val hay = "${entry.file} ${entry.name} ${entry.url}".lowercase(java.util.Locale.ROOT)
-                                if (targetId == "e03") {
-                                    !hay.contains("820a") && !hay.contains("753") && !hay.contains("mediacenter_v1f")
-                                } else {
-                                    !hay.contains("e03") && !hay.contains("oem-dock-glass-overlay")
-                                }
-                            }
+                            val filtered = result.index.items.filter { ApkStore.isCompatibleWithE03(it) }
                             val count = filtered.size
                             val when0 = result.index.updatedAt.take(10)
                             status.text = if (count == 0) {
@@ -7648,7 +7617,7 @@ class SettingsOverlay(
         }
         hostCol.addView(uninstallStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8 })
         note(
-            "「仅卸载增强插件」将卸载透明 Dock 插件（RRO）、修改版系统插件（XCSystemUIPlugin）、修改版媒体中心（ecarx.xsf.mediacenter）及修改版语音助手（com.ecarx.xiaoka），并保留增强桌面；\n" +
+            "「仅卸载增强插件」将卸载透明 Dock 插件（RRO）、修改版媒体中心（ecarx.xsf.mediacenter）及修改版小咔语音助手（com.ecarx.xiaokagui），并保留增强桌面；\n" +
                 "「一键卸载并恢复原厂桌面」将同时复原方控/按键增强、清理增强桌面数据，并卸载增强桌面恢复原厂默认版本。",
         )
 
@@ -7660,7 +7629,7 @@ class SettingsOverlay(
         uninstallPluginsBtn.setOnClickListener {
             android.app.AlertDialog.Builder(context)
                 .setTitle("确认仅卸载增强插件？")
-                .setMessage("将卸载透明 Dock 插件、修改版系统插件、修改版媒体中心及修改版语音助手并恢复原厂组件，增强桌面与现有设置将保留。确定继续吗？")
+                .setMessage("将卸载透明 Dock 插件、修改版媒体中心及修改版小咔语音助手并恢复原厂组件，增强桌面与现有设置将保留。确定继续吗？")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("确认卸载插件") { _, _ ->
                     uninstallPluginsBtn.isEnabled = false

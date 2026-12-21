@@ -591,16 +591,21 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
                 else -> pal.textFaint
             },
         )
+        val battLowByVoltage = info.batteryVoltage?.takeIf { it > 0f }?.let { it < 11.8f }
         bindSensorPill(
             sensorBatteryPill,
-            when (info.batteryEnergyLevel) {
-                BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> "正常"
-                BatteryVoltageProbe.ENERGY_LEVEL_LOW -> "电量偏低"
+            when {
+                info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> "正常"
+                info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW -> "电量偏低"
+                battLowByVoltage == false -> "正常"
+                battLowByVoltage == true -> "电量偏低"
                 else -> "--"
             },
-            when (info.batteryEnergyLevel) {
-                BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> pal.ok
-                BatteryVoltageProbe.ENERGY_LEVEL_LOW -> pal.warn
+            when {
+                info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_HIGH -> pal.ok
+                info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW -> pal.warn
+                battLowByVoltage == false -> pal.ok
+                battLowByVoltage == true -> pal.warn
                 else -> pal.textFaint
             },
         )

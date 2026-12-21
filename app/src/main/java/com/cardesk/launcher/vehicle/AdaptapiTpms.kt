@@ -184,10 +184,8 @@ object AdaptapiTpms {
      * 「平台判定」手动覆盖（`prefs.platformOverride`）。
      */
     private fun resolveRawUnit(context: Context): RawUnit {
-        val override = runCatching { Prefs(context).platformOverride }.getOrDefault(0)
-        val platform = runCatching { Platforms.detect(context, override).platform }.getOrNull()
+        val platform = runCatching { Platforms.detect(context).platform }.getOrNull()
         val unit = when (platform) {
-            CarPlatform.E820A -> RawUnit.KPA
             CarPlatform.E03 -> RawUnit.BAR
             else -> RawUnit.UNKNOWN
         }
@@ -195,7 +193,6 @@ object AdaptapiTpms {
             LogTags.SIGNAL,
             "胎压单位按机型判定",
             "platform" to (platform?.label ?: "未识别"),
-            "override" to override,
             "unit" to unit.name,
         )
         return unit

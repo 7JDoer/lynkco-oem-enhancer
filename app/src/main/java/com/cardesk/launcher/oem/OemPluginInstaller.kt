@@ -24,16 +24,15 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 车机配套修改插件云端一键安装器：
+ * 领克 E03 配套修改插件云端一键安装器：
  * - 不将大体积插件打进桌面安装包（保持桌面包轻量）；
- * - 从云端应用库（`https://file.chuxi.bid/cardesk/apks.json`）按当前目标机型（820A / E03）
- *   自动匹配对应版本插件，经 [ApkStore.download] 下载并校验大小与 SHA-256 后静默安装并安全重载生效；
+ * - 从云端应用库（`https://file.chuxi.bid/cardesk/apks.json`）精准匹配 E03 适配包，
+ *   经 [ApkStore.download] 下载并校验大小与 SHA-256 后静默安装并安全重载生效；
  * - 极轻量（~8KB）的 E03 透明底栏 RRO 支持云端优先 + 本地 8KB 资产兜底。
  */
 object OemPluginInstaller {
 
     enum class PluginType {
-        SYSTEMUI_DOCK_PLUGIN,
         DOCK_RRO_OVERLAY,
         MEDIACENTER_PATCH,
         XIAOKA_AI_PATCH,
@@ -64,7 +63,6 @@ object OemPluginInstaller {
         val isUpToDate: Boolean
             get() = when (spec.type) {
                 PluginType.DOCK_RRO_OVERLAY -> installedVersion >= spec.targetVersion && rroEnabled
-                PluginType.SYSTEMUI_DOCK_PLUGIN,
                 PluginType.MEDIACENTER_PATCH,
                 PluginType.XIAOKA_AI_PATCH ->
                     installedVersion >= spec.targetVersion && isUpdatedSystemApp
@@ -105,21 +103,10 @@ object OemPluginInstaller {
 
     fun isBusy(): Boolean = busy
 
-    /** 按当前编译目标（820A / E03）返回对应的配套修改插件定义。 */
+    /** 返回领克 E03 配套修改插件定义。 */
     fun specsForCurrentTarget(): List<PluginSpec> {
         val list = mutableListOf<PluginSpec>()
-        if (OemTargetProfile.usesNativeSystemUiPlugin) {
-            list += PluginSpec(
-                id = "systemui_dock",
-                type = PluginType.SYSTEMUI_DOCK_PLUGIN,
-                title = "系统 Dock 栏修改插件（XCSystemUIPlugin）",
-                description = "原生透明/磨砂底栏、左侧 [Home | 抽屉] 按键、第三方应用 Dock 解锁与空调中轴对齐（820A 专用）",
-                pkg = OemTargetProfile.systemUiPluginPkg,
-                fallbackAssetName = OemTargetProfile.systemUiPluginAsset,
-                targetVersion = OemTargetProfile.systemUiPluginVersion,
-                reloadProcessPkg = "com.android.systemui",
-            )
-        } else if (OemTargetProfile.dockRroPkg.isNotBlank()) {
+        if (OemTargetProfile.dockRroPkg.isNotBlank()) {
             list += PluginSpec(
                 id = "dock_rro",
                 type = PluginType.DOCK_RRO_OVERLAY,
@@ -143,29 +130,16 @@ object OemPluginInstaller {
                 reloadProcessPkg = OemTargetProfile.mediaCenterPkg,
             )
         }
-        if (OemTargetProfile.targetId == "820a") {
-            list += PluginSpec(
-                id = "xiaoka_ai",
-                type = PluginType.XIAOKA_AI_PATCH,
-                title = "小咔 AI 语音增强插件（AIXiaokaGUI）",
-                description = "支持自定义唤醒词、云端大模型连续对话、硅基流动模板与手机扫码配置（820A 专用）",
-                pkg = "com.ecarx.xiaoka",
-                fallbackAssetName = "",
-                targetVersion = 20990101,
-                reloadProcessPkg = "com.ecarx.xiaoka",
-            )
-        } else if (OemTargetProfile.targetId == "e03") {
-            list += PluginSpec(
-                id = "xiaoka_ai",
-                type = PluginType.XIAOKA_AI_PATCH,
-                title = "小咔 AI 语音增强插件（GKAIServiceUI）",
-                description = "支持自定义唤醒词、云端大模型连续对话、硅基流动模板与手机扫码配置（E03 专用）",
-                pkg = "com.ecarx.xiaokagui",
-                fallbackAssetName = "",
-                targetVersion = 20990101,
-                reloadProcessPkg = "com.ecarx.xiaokagui",
-            )
-        }
+        list += PluginSpec(
+            id = "xiaoka_ai",
+            type = PluginType.XIAOKA_AI_PATCH,
+            title = "小咔 AI 语音增强插件（GKAIServiceUI）",
+            description = "支持自定义唤醒词、云端大模型连续对话、硅基流动模板与手机扫码配置（E03 专用）",
+            pkg = "com.ecarx.xiaokagui",
+            fallbackAssetName = "",
+            targetVersion = 20990101,
+            reloadProcessPkg = "com.ecarx.xiaokagui",
+        )
         return list
     }
 
@@ -188,9 +162,8 @@ object OemPluginInstaller {
             is ApkStore.FetchResult.Failed -> emptyList()
         }
         val cloudErr = (fetched as? ApkStore.FetchResult.Failed)?.reason
-        val targetId = OemTargetProfile.targetId.lowercase(Locale.ROOT)
         val statuses = specsForCurrentTarget().map { spec ->
-            val matched = matchCloudEntry(spec, targetId, cloudItems)
+            val matched = matchCloudEntry(spec, cloudItems)
             val fallbackAsset = hasAsset(appCtx, spec.fallbackAssetName)
             val ver = installedVersionCode(appCtx, spec.pkg)
             val updated = isUpdatedSystemApp(appCtx, spec.pkg)
@@ -211,51 +184,19 @@ object OemPluginInstaller {
         return InspectResult(statuses = statuses, cloudError = cloudErr)
     }
 
-    /** 按车型与插件类型从云端应用库条目中精准匹配最新适配包（严格隔离 820A / E03）。 */
-    private fun matchCloudEntry(spec: PluginSpec, targetId: String, items: List<ApkEntry>): ApkEntry? {
+    /** 从云端应用库条目中精准匹配最新 E03 适配包（过滤全部 820A/753 包）。 */
+    private fun matchCloudEntry(spec: PluginSpec, items: List<ApkEntry>): ApkEntry? {
         if (items.isEmpty()) return null
-        val isE03 = targetId == "e03"
         val candidates = items.filter { entry ->
+            if (!ApkStore.isCompatibleWithE03(entry)) return@filter false
             val hay = "${entry.file} ${entry.name} ${entry.url}".lowercase(Locale.ROOT)
             when (spec.type) {
-                PluginType.SYSTEMUI_DOCK_PLUGIN -> {
-                    val isDockPlugin = hay.contains("xcsystemuiplugin") ||
-                        (hay.contains("systemui") && hay.contains("dock"))
-                    if (!isDockPlugin) {
-                        false
-                    } else if (isE03) {
-                        hay.contains("e03")
-                    } else {
-                        !hay.contains("e03") && (hay.contains("820a") || hay.contains("753"))
-                    }
-                }
-                PluginType.DOCK_RRO_OVERLAY -> {
-                    val isRro = hay.contains("oem-dock-glass-overlay") || hay.contains("oemdock")
-                    if (!isRro) {
-                        false
-                    } else if (isE03) {
-                        !hay.contains("820a")
-                    } else {
-                        hay.contains("820a")
-                    }
-                }
-                PluginType.MEDIACENTER_PATCH -> {
-                    val isMc = hay.contains("mediacenter")
-                    if (!isMc) {
-                        false
-                    } else if (isE03) {
-                        hay.contains("e03")
-                    } else {
-                        !hay.contains("e03")
-                    }
-                }
-                PluginType.XIAOKA_AI_PATCH -> {
-                    if (isE03) {
-                        hay.contains("gkaiserviceui") || (hay.contains("e03") && (hay.contains("xiaoka") || hay.contains("gkai")))
-                    } else {
-                        !hay.contains("e03") && hay.contains("xiaoka")
-                    }
-                }
+                PluginType.DOCK_RRO_OVERLAY ->
+                    hay.contains("oem-dock-glass-overlay") || hay.contains("oemdock")
+                PluginType.MEDIACENTER_PATCH ->
+                    hay.contains("mediacenter") && hay.contains("e03")
+                PluginType.XIAOKA_AI_PATCH ->
+                    hay.contains("gkaiserviceui") || (hay.contains("e03") && (hay.contains("xiaoka") || hay.contains("gkai")))
             }
         }
         if (candidates.isEmpty()) return null
@@ -399,12 +340,6 @@ object OemPluginInstaller {
                             report("$prefix：正在启用透明底栏覆盖层…")
                             setOverlayEnabled(spec.pkg, true)
                             OemCardEnhancer.refreshDockOverlayState(appCtx)
-                        }
-                        PluginType.SYSTEMUI_DOCK_PLUGIN -> {
-                            report("$prefix：正在清理旧版 RRO 并安全重载底栏…")
-                            cleanupLegacyRro(appCtx)
-                            OemCardEnhancer.refreshDockOverlayState(appCtx)
-                            spec.reloadProcessPkg?.let { killAppProcessSafely(appCtx, it) }
                         }
                         PluginType.MEDIACENTER_PATCH -> {
                             report("$prefix：正在重载媒体中心服务使补丁立即生效…")
@@ -563,14 +498,7 @@ object OemPluginInstaller {
         ).invoke(om, pkg, enabled, 0) as? Boolean) ?: true
     }.getOrDefault(false)
 
-    private fun cleanupLegacyRro(appCtx: Context) {
-        val legacyPkg = "com.cardesk.oemdock.glass.overlay"
-        if (installedVersionCode(appCtx, legacyPkg) <= 0) return
-        setOverlayEnabled(legacyPkg, false)
-        runCatching { SystemOps.uninstallPackage(appCtx, legacyPkg) }
-    }
-
-    /** 通过 AMS `killApplicationProcess` 以信号安全重载目标系统进程（不触发 PluginExceptionHandler）。 */
+    /** 通过 AMS `killApplicationProcess` 以信号安全重载目标系统进程。 */
     private fun killAppProcessSafely(appCtx: Context, pkg: String): Boolean = runCatching {
         val uid = appCtx.packageManager.getApplicationInfo(pkg, 0).uid
         val amCls = Class.forName("android.app.ActivityManager")

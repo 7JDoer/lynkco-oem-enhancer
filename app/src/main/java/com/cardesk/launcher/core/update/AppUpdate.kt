@@ -46,8 +46,8 @@ import java.net.URL
  */
 object AppUpdate {
 
-    /** 更新源的域名（自定义域，走 Cloudflare CDN）。 */
-    const val R2_HOST = "file.chuxi.bid"
+    /** 更新源域名（由 `targets/<target>.env` 的 `OEM_UPDATE_HOST` 注入，默认 `file.chuxi.bid`）。 */
+    val R2_HOST: String = BuildConfig.OEM_UPDATE_HOST.trim().ifEmpty { "file.chuxi.bid" }
 
     /** 更新清单的路径（R2 对象 key，按车型 target 隔离，默认 `oem-enhancer/latest.json`）。 */
     val MANIFEST_PATH: String = "${BuildConfig.OEM_UPDATE_PREFIX.trim('/').ifEmpty { "oem-enhancer" }}/latest.json"
@@ -95,7 +95,7 @@ object AppUpdate {
     fun manifestUrl(raw: String?): String = "https://$R2_HOST/${manifestPath(raw)}"
 
     /** 域名根（清单里写相对地址时按它拼开）。 */
-    const val R2_ROOT_URL = "https://$R2_HOST/"
+    val R2_ROOT_URL: String = "https://$R2_HOST/"
 
     /** 公共目录下的子目录名（诊断包、下载的更新包都放这儿）。 */
     const val PUBLIC_DIR_NAME = "CarDesk"
@@ -103,9 +103,9 @@ object AppUpdate {
     /** APK Manifest `<meta-data>` 中的车机目标机型键名（用于安装前防混装强校验）。 */
     const val META_OEM_TARGET = "com.cardesk.oem.target"
 
-    /** 当前安装包编译目标机型（小写，如 `820a` / `e03`）。 */
+    /** 当前安装包编译目标机型（固定小写，默认 `e03`）。 */
     fun currentTarget(): String =
-        BuildConfig.OEM_TARGET.trim().lowercase().ifEmpty { "820a" }
+        BuildConfig.OEM_TARGET.trim().lowercase().ifEmpty { "e03" }
 
     // ------------------------------------------------------------------ 检查结果
 
@@ -208,17 +208,16 @@ object AppUpdate {
     /**
      * 更新清单的机型防混装校验（纯函数）。
      *
-     * - 清单声明了 `target` 且与本机编译目标不一致：一律拦截；
-     * - 非默认 820A 目标（如 E03）若清单缺失 `target`：也拦截，防止误装未标记旧清单。
+     * - 清单缺失 `target` 或与本机编译目标（`e03`）不一致：一律拦截，防止误装。
      */
     internal fun manifestTargetRejection(remoteTarget: String, ownTarget: String): String? {
-        val own = ownTarget.trim().lowercase().ifEmpty { "820a" }
+        val own = ownTarget.trim().lowercase().ifEmpty { "e03" }
         val remote = remoteTarget.trim().lowercase()
         return when {
-            remote.isNotEmpty() && remote != own ->
-                "更新包机型不匹配（本机 ${own.uppercase()}，远端 ${remote.uppercase()}），已拦截以防混装"
-            remote.isEmpty() && own != "820a" ->
+            remote.isEmpty() ->
                 "更新清单缺少机型标识（本机 ${own.uppercase()}），已拦截以防混装"
+            remote != own ->
+                "更新包机型不匹配（本机 ${own.uppercase()}，远端 ${remote.uppercase()}），已拦截以防混装"
             else -> null
         }
     }
@@ -494,7 +493,7 @@ object AppUpdate {
         ownTarget: String,
         requireOwnPackage: Boolean,
     ): String? {
-        val expected = ownTarget.trim().lowercase().ifEmpty { "820a" }
+        val expected = ownTarget.trim().lowercase().ifEmpty { "e03" }
         val actual = archiveTarget?.trim()?.lowercase().orEmpty()
         return when {
             archivePkg.isNullOrBlank() -> "安装包无法解析（文件不完整或不是 APK）"

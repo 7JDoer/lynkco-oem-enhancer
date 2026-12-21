@@ -278,11 +278,13 @@ fun currentVehicleInfo(): VehicleInfo {
             // 续航多级降级：
             // 1. AdaptAPI ISensor (1050624)
             // 2. ECarXCar CarSignalManager (getDstToEmpty / getScrDstToEmpty) & PHEV (PA_TS_DTEIndicated)
-            // 3. 标准 VHAL CarPropertyManager (RANGE_REMAINING = 0x11600308，E03 car_service 已注册)
+            // 3. 标准 VHAL RANGE_REMAINING (0x11600308) → E03 VHAL DstToEmpty 属性兜底
             // 4. ITripData IDrivingInfo (PA_TS_DTEIndicated / PA_TS_DTEHVBattIndicated)
             val sensorRange = gw.rangeKm()
             val ecarxRange = if (sensorRange == null && signalsReady) EcarxSignals.rangeKm() else null
-            val vhalRange = if (sensorRange == null && ecarxRange == null) CarBodySignals.readRangeRemainingKm() else null
+            val vhalRange = if (sensorRange == null && ecarxRange == null) {
+                CarBodySignals.readRangeRemainingKm() ?: CarBodySignals.readE03RangeKmViaProperty()
+            } else null
             val trip = TripDataReader.stats()
             val tripDteRange = if (sensorRange == null && ecarxRange == null && vhalRange == null) {
                 trip.dteFuelKm ?: trip.dteEleKm
@@ -337,8 +339,8 @@ fun currentVehicleInfo(): VehicleInfo {
             // 单位确定是公里（值域 0..2,000,000），不用再猜米/公里。
             // 属性通道退成兜底 —— 万一将来它在别的车型上能用。
             val odoSensor = AdaptapiSensors.odometerKm().takeIf { it > 0 }
-            val odoProperty = CarBodySignals.readOdometerKm()
-            val odometer = odoSensor ?: odoProperty ?: -1
+            val odometer = odoSensor ?: CarBodySignals.readOdometerKm() ?: -1
+            if (signalsReady) EcarxSignals.probeAmbientTempRaw()
             val battVoltage = BatteryVoltageProbe.readVoltage(ctx, signalsReady)
             val battEnergyLevel = BatteryVoltageProbe.readEnergyLevel()
                 ?: battVoltage?.takeIf { it > 0f }?.let { v ->
@@ -372,8 +374,10 @@ fun currentVehicleInfo(): VehicleInfo {
                 avgFuelConsumption = trip.avgFuelConsumption ?: trip.avgFuelConsumptionFromTrip,
                 batteryVoltage = battVoltage,
                 batteryEnergyLevel = battEnergyLevel,
-                aqiIndoor = AdaptapiSensors.aqiIndoor().takeIf { it >= 0 },
-                pm25Indoor = AdaptapiSensors.pm25Indoor().takeIf { it >= 0 },
+                aqiIndoor = AdaptapiSensors.aqiIndoor().takeIf { it > 0 }
+                    ?: (if (signalsReady) EcarxSignals.aqiIndoor() else null),
+                pm25Indoor = AdaptapiSensors.pm25Indoor().takeIf { it > 0 }
+                    ?: (if (signalsReady) EcarxSignals.pm25Indoor() else null),
                 maintenanceKm = AdaptapiSensors.maintenanceKm().takeIf { it > 0 },
                 ignitionState = AdaptapiSensors.ignitionEvent().takeIf { it > 0 },
                 oilLevelEvent = AdaptapiSensors.oilLevelEvent().takeIf { it > 0 },

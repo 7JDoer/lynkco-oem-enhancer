@@ -274,7 +274,7 @@ def load_target_prefix(target):
 
 def main():
     ap = argparse.ArgumentParser(description="上传 LynkScape OEM 增强版 APK 与清单到 Cloudflare R2")
-    ap.add_argument("--target", default="820a", help="车机目标（对应 targets/<target>.env，如 820a / e03）")
+    ap.add_argument("--target", default="e03", help="车机目标（对应 targets/<target>.env，默认 e03）")
     ap.add_argument("--account-id", default="889bd2a63b8928674c13e38148873176")
     ap.add_argument("--bucket", default="file")
     ap.add_argument("--apk", required=True, help="要上传的 APK")

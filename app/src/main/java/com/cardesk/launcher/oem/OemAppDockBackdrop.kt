@@ -63,8 +63,6 @@ internal class OemAppDockBackdrop {
     private var attached = false
     private var wantShown = false
     private var navHidden = false
-    /** 底栏可见性与 Home 键层级回调（复用同一次 dumpsys，零额外开销）。 */
-    var onNavBarSnapshot: ((navVisible: Boolean, homeAboveNav: Boolean) -> Unit)? = null
     /** null = 尚未校验；true = 已确认位于底栏之下；false = 底栏重排后仍不满足。 */
     @Volatile
     private var zOrderSafe: Boolean? = null
@@ -183,7 +181,6 @@ internal class OemAppDockBackdrop {
         lastVerifyMs = android.os.SystemClock.uptimeMillis()
         worker.execute {
             var navVisible = true
-            var homeAboveNav = true
             val safe = runCatching {
                 val p = Runtime.getRuntime().exec(arrayOf("/system/bin/dumpsys", "window", "windows"))
                 try {
@@ -193,7 +190,6 @@ internal class OemAppDockBackdrop {
                     p.waitFor()
                     var mine = -1
                     var nav = -1
-                    var homeBtn = -1
                     var curIsNav = false
                     lines.forEach { line ->
                         val t = line.trim()
@@ -202,7 +198,6 @@ internal class OemAppDockBackdrop {
                             curIsNav = t.contains("CarNavigationBar")
                             if (mine < 0 && t.contains(WINDOW_TITLE)) mine = idx
                             if (nav < 0 && curIsNav) nav = idx
-                            if (homeBtn < 0 && t.contains(OemDockHomeButton.WINDOW_TITLE)) homeBtn = idx
                             return@forEach
                         }
                         // 底栏窗口自己的可见态：0 = VISIBLE，其余（GONE/INVISIBLE）都算「底栏不在屏上」。
@@ -214,9 +209,8 @@ internal class OemAppDockBackdrop {
                                 .let { it == "0" || it == "0x0" }
                         }
                     }
-                    Log.i(TAG, "zorder check mine=$mine nav=$nav homeBtn=$homeBtn navVisible=$navVisible lines=${lines.size}")
+                    Log.i(TAG, "zorder check mine=$mine nav=$nav navVisible=$navVisible lines=${lines.size}")
                     if (nav < 0) navVisible = false
-                    homeAboveNav = homeBtn >= 0 && (nav < 0 || homeBtn < nav)
                     mine >= 0 && nav >= 0 && mine > nav
                 } finally {
                     runCatching { p.destroy() }
@@ -226,7 +220,6 @@ internal class OemAppDockBackdrop {
             }.getOrDefault(false)
             main.post {
                 verifying = false
-                onNavBarSnapshot?.invoke(navVisible, homeAboveNav)
                 if (navVisible != !navHidden) {
                     navHidden = !navVisible
                     Log.i(TAG, "navbar visibility changed hidden=$navHidden")
@@ -259,12 +252,8 @@ internal class OemAppDockBackdrop {
         }
     }
 
-    /** 让底栏重排：仅在非 820A 目标使用；820A 上 `am crash` 会触发 SystemUI PluginManagerImpl 崩溃保护导致 XCSystemUIPlugin/360 图标消失，严禁调用。 */
+    /** 触发 SystemUI 重排，使 `CarNavigationBar` 落回本毛玻璃底板之上。 */
     private fun restartSystemUi() {
-        if (OemTargetProfile.targetId == "820a") {
-            Log.i(TAG, "skip am crash SystemUI on 820a to protect XCSystemUIPlugin / 360 icon")
-            return
-        }
         worker.execute {
             runCatching {
                 val p = Runtime.getRuntime().exec(arrayOf("/system/bin/am", "crash", "com.android.systemui"))

@@ -23,7 +23,7 @@ export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$ROOT_DIR/.gradle-home}"
 GRADLE="${CARDESK_GRADLE:-$TOOLCHAIN/gradle-8.7/bin/gradle}"
 BUILD_TOOLS="$TOOLCHAIN/sdk/build-tools/34.0.0"
 
-TARGET="820a"
+TARGET="e03"
 OEM_APK_ARG=""
 CARDESK_APK=""
 OUT_APK=""
@@ -51,24 +51,18 @@ source "$TARGET_ENV"
 
 OEM_APK="${OEM_APK_ARG:-${OEM_APK:-$OEM_APK_DEFAULT}}"
 OEM_PACKAGE="${OEM_PACKAGE:-ecarx.launcher3}"
-OEM_HOOK_PROFILE="${OEM_HOOK_PROFILE:-820a_launcher3}"
-OEM_UPDATE_PREFIX="${OEM_UPDATE_PREFIX:-oem-enhancer}"
-OEM_DOCK_HEIGHT_DP="${OEM_DOCK_HEIGHT_DP:-112}"
+OEM_HOOK_PROFILE="${OEM_HOOK_PROFILE:-e03_launcher}"
+OEM_UPDATE_HOST="${OEM_UPDATE_HOST:-ota.jdoer.com}"
+OEM_UPDATE_PREFIX="${OEM_UPDATE_PREFIX:-oem-enhancer/e03}"
+OEM_DOCK_HEIGHT_DP="${OEM_DOCK_HEIGHT_DP:-91}"
 OEM_DOCK_RRO_ASSET="${OEM_DOCK_RRO_ASSET:-}"
 OEM_DOCK_RRO_PKG="${OEM_DOCK_RRO_PKG:-}"
 OEM_DOCK_RRO_VERSION="${OEM_DOCK_RRO_VERSION:-0}"
-OEM_SYSTEMUI_PLUGIN_ASSET="${OEM_SYSTEMUI_PLUGIN_ASSET:-}"
-OEM_SYSTEMUI_PLUGIN_PKG="${OEM_SYSTEMUI_PLUGIN_PKG:-}"
-OEM_SYSTEMUI_PLUGIN_VERSION="${OEM_SYSTEMUI_PLUGIN_VERSION:-0}"
 OEM_MEDIACENTER_ASSET="${OEM_MEDIACENTER_ASSET:-}"
 OEM_MEDIACENTER_PKG="${OEM_MEDIACENTER_PKG:-}"
 OEM_MEDIACENTER_VERSION="${OEM_MEDIACENTER_VERSION:-0}"
 if [[ -z "$OUT_APK" ]]; then
-  if [[ "$TARGET" == "820a" ]]; then
-    OUT_APK="$CARDESK_DIR/dist/ecarx.launcher3-oem-enhanced.apk"
-  else
-    OUT_APK="$CARDESK_DIR/dist/${OEM_PACKAGE}-${TARGET}-oem-enhanced.apk"
-  fi
+  OUT_APK="$CARDESK_DIR/dist/${OEM_PACKAGE}-${TARGET}-oem-enhanced.apk"
 fi
 
 [[ -f "$OEM_APK" ]] || { echo "ERROR: OEM APK not found for target '$TARGET': $OEM_APK (pass --oem-apk <path> or place it at OEM_APK_DEFAULT)" >&2; exit 1; }
@@ -78,18 +72,16 @@ PLATFORM_KEY="$CARDESK_DIR/platform-key/platform.pk8"
 PLATFORM_CERT="$CARDESK_DIR/platform-key/platform.x509.pem"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "==> [1/6] Building engine classes (target=$TARGET, package=$OEM_PACKAGE, r2=$OEM_UPDATE_PREFIX)..."
+  echo "==> [1/6] Building engine classes (target=$TARGET, package=$OEM_PACKAGE, update=https://$OEM_UPDATE_HOST/$OEM_UPDATE_PREFIX)..."
   (cd "$CARDESK_DIR" && "$GRADLE" assembleSystem \
     -PoemPackage="$OEM_PACKAGE" \
     -PoemTarget="$TARGET" \
+    -PoemUpdateHost="$OEM_UPDATE_HOST" \
     -PoemUpdatePrefix="$OEM_UPDATE_PREFIX" \
     -PoemDockHeightDp="$OEM_DOCK_HEIGHT_DP" \
     -PoemDockRroAsset="$OEM_DOCK_RRO_ASSET" \
     -PoemDockRroPkg="$OEM_DOCK_RRO_PKG" \
     -PoemDockRroVersion="$OEM_DOCK_RRO_VERSION" \
-    -PoemSystemUiPluginAsset="$OEM_SYSTEMUI_PLUGIN_ASSET" \
-    -PoemSystemUiPluginPkg="$OEM_SYSTEMUI_PLUGIN_PKG" \
-    -PoemSystemUiPluginVersion="$OEM_SYSTEMUI_PLUGIN_VERSION" \
     -PoemMediaCenterAsset="$OEM_MEDIACENTER_ASSET" \
     -PoemMediaCenterPkg="$OEM_MEDIACENTER_PKG" \
     -PoemMediaCenterVersion="$OEM_MEDIACENTER_VERSION" \
@@ -123,15 +115,7 @@ if [[ -d "$CARDESK_DIR/app/src/main/assets" ]]; then
   (cd "$CARDESK_DIR/app/src/main/assets" && tar --exclude='.gitignore' -cf - .) | (cd "$WORK/oem/assets" && tar -xf -)
 fi
 if [[ -z "$OEM_DOCK_RRO_ASSET" ]]; then
-  rm -f "$WORK/oem/assets/oem-dock-glass-overlay.apk" "$WORK/oem/assets/oem-dock-glass-overlay-820a.apk"
-elif [[ "$OEM_DOCK_RRO_ASSET" == "oem-dock-glass-overlay.apk" ]]; then
-  rm -f "$WORK/oem/assets/oem-dock-glass-overlay-820a.apk"
-fi
-if [[ -n "$OEM_SYSTEMUI_PLUGIN_ASSET" && "$TARGET" == "820a" ]]; then
-  echo "==> [3b/6] Building native 820A XCSystemUIPlugin (versionCode=$OEM_SYSTEMUI_PLUGIN_VERSION)..."
-  bash "$SCRIPT_DIR/build-820a-systemui-plugin.sh" \
-    --version-code "$OEM_SYSTEMUI_PLUGIN_VERSION" \
-    --out "$WORK/oem/assets/$OEM_SYSTEMUI_PLUGIN_ASSET"
+  rm -f "$WORK/oem/assets/oem-dock-glass-overlay.apk"
 fi
 if [[ -n "$OEM_MEDIACENTER_ASSET" ]]; then
   MC_SRC="$CARDESK_DIR/oem-base/$OEM_MEDIACENTER_ASSET"
@@ -209,18 +193,10 @@ if generated == 0:
             '</resources>\n'
         )
 
-# 原厂页面指示器按底栏高度贴底定位：
-# - 820A 将 112dp 收窄到 96dp 时下移 16dp；
-# - E03 原厂 sw720dp 为 96dp，指示点位于 y=914..924px 与卡片底边（y=913px）紧贴叠加，
-#   下移 10dp（15px@240dpi）至 y=929..939px，与卡片底边留出 16px 间距且仍在 Dock 顶边（943px）之上。
-oem_target = os.environ.get("OEM_TARGET", "820a")
-dock_dp = float(os.environ.get("OEM_DOCK_HEIGHT_DP", "112"))
-if oem_target == "820a":
-    delta = 112.0 - dock_dp
-elif oem_target == "e03":
-    delta = 10.0
-else:
-    delta = 0.0
+# E03 原厂页面指示器 sw720dp 为 96dp，指示点位于 y=914..924px 与卡片底边（y=913px）紧贴叠加，
+# 下移 10dp（15px@240dpi）至 y=929..939px，与卡片底边留出 16px 间距且仍在 Dock 顶边（943px）之上。
+dock_dp = float(os.environ.get("OEM_DOCK_HEIGHT_DP", "91"))
+delta = 10.0
 if abs(delta) > 1e-6:
     pi_re = re.compile(r'(<dimen name="page_indicator_margin_bottom">)([0-9.]+)dp(</dimen>)')
     for entry in sorted(os.listdir(res_dir)):
@@ -304,7 +280,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 oem_dir, ver_code, ver_name, hook_profile, oem_target = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-if hook_profile not in ("820a_launcher3", "e03_launcher"):
+if hook_profile != "e03_launcher":
     raise SystemExit(f"Unsupported OEM_HOOK_PROFILE: {hook_profile}")
 
 # --- 1. Manifest 追加车控增强所需权限与方控广播 ---
@@ -738,28 +714,22 @@ extra_methods = resume_method + stop_method + """
 with open(launcher_smali, "w", encoding="utf-8") as f:
     f.write(l_text.rstrip() + "\n" + extra_methods)
 
-# --- 3. 注入 bindAppWidget 回调 Runnable（820A: LauncherImpl$32.smali / E03: oO00OOo0.smali） ---
+# --- 3. 注入 E03 bindAppWidget 回调 Runnable（如 oO00OOo0.smali） ---
 smali_dir = os.path.join(oem_dir, "smali", "ecarx", "launcher3")
 target_runnable = None
 for fname in os.listdir(smali_dir):
     if not fname.endswith(".smali"):
-        continue
-    if hook_profile == "820a_launcher3" and not fname.startswith("LauncherImpl$"):
         continue
     fpath = os.path.join(smali_dir, fname)
     with open(fpath, "r", encoding="utf-8") as f:
         txt = f.read()
     if "add widget id=" not in txt:
         continue
-    if hook_profile == "820a_launcher3" and "val$item:Lecarx/launcher3/LauncherAppWidgetInfo;" in txt:
-        target_runnable = (fpath, fname, txt, "this$0:Lecarx/launcher3/LauncherImpl;", "val$item:Lecarx/launcher3/LauncherAppWidgetInfo;")
+    m_item = re.search(r"\.field final synthetic (OooO00o:Lecarx/launcher3/[^;]+;)", txt)
+    m_impl = re.search(r"\.field final synthetic (OooO0Oo:Lecarx/launcher3/[^;]+;)", txt)
+    if m_item and m_impl:
+        target_runnable = (fpath, fname, txt, m_impl.group(1), m_item.group(1))
         break
-    if hook_profile == "e03_launcher":
-        m_item = re.search(r"\.field final synthetic (OooO00o:Lecarx/launcher3/[^;]+;)", txt)
-        m_impl = re.search(r"\.field final synthetic (OooO0Oo:Lecarx/launcher3/[^;]+;)", txt)
-        if m_item and m_impl:
-            target_runnable = (fpath, fname, txt, m_impl.group(1), m_item.group(1))
-            break
 
 assert target_runnable is not None, f"Could not locate bindAppWidget Runnable smali for {hook_profile}"
 r_path, r_name, r_text, impl_field, item_field = target_runnable
@@ -822,31 +792,19 @@ workspace_smali = os.path.join(smali_dir, "Workspace.smali")
 with open(workspace_smali, "r", encoding="utf-8") as f:
     ws_text = f.read()
 
-if hook_profile == "820a_launcher3":
-    edit_iface = "Lecarx/launcher3/Workspace$IAllItemsOperator;"
-    edit_method_re = re.compile(
-        r"(\.method updateEditMode\(\)V\s+\.locals )6(.*?"
-        r"invoke-virtual \{v2, v4\}, Lecarx/launcher3/ShortcutAndWidgetContainer;->getChildAt\(I\)Landroid/view/View;\s+"
-        r"move-result-object v5\s+)"
-        r"(check-cast v5, Lecarx/launcher3/Workspace\$IAllItemsOperator;\s+"
-        r"invoke-interface \{v5, v0\}, Lecarx/launcher3/Workspace\$IAllItemsOperator;->setEditMode\(Z\)V)"
-        r"(.*?:cond_1\s+)(return-void)",
-        re.S,
-    )
-else:
-    m_iface = re.search(r"invoke-interface \{v5, v0\}, (Lecarx/launcher3/[^;]+;)->setEditMode\(Z\)V", ws_text)
-    assert m_iface, "setEditMode interface not found in E03 Workspace.smali"
-    edit_iface = m_iface.group(1)
-    edit_iface_esc = re.escape(edit_iface)
-    edit_method_re = re.compile(
-        r"(\.method [A-Za-z0-9_$]+\(\)V\s+\.locals )6(.*?"
-        r"invoke-virtual \{v2, v4\}, Landroid/view/ViewGroup;->getChildAt\(I\)Landroid/view/View;\s+"
-        r"move-result-object v5\s+)"
-        rf"(check-cast v5, {edit_iface_esc}\s+"
-        rf"invoke-interface \{{v5, v0\}}, {edit_iface_esc}->setEditMode\(Z\)V)"
-        r"(.*?:cond_1\s+)(return-void)",
-        re.S,
-    )
+m_iface = re.search(r"invoke-interface \{v5, v0\}, (Lecarx/launcher3/[^;]+;)->setEditMode\(Z\)V", ws_text)
+assert m_iface, "setEditMode interface not found in E03 Workspace.smali"
+edit_iface = m_iface.group(1)
+edit_iface_esc = re.escape(edit_iface)
+edit_method_re = re.compile(
+    r"(\.method [A-Za-z0-9_$]+\(\)V\s+\.locals )6(.*?"
+    r"invoke-virtual \{v2, v4\}, Landroid/view/ViewGroup;->getChildAt\(I\)Landroid/view/View;\s+"
+    r"move-result-object v5\s+)"
+    rf"(check-cast v5, {edit_iface_esc}\s+"
+    rf"invoke-interface \{{v5, v0\}}, {edit_iface_esc}->setEditMode\(Z\)V)"
+    r"(.*?:cond_1\s+)(return-void)",
+    re.S,
+)
 
 assert edit_method_re.search(ws_text), f"updateEditMode cast not found in Workspace.smali ({hook_profile})"
 ws_text = edit_method_re.sub(
@@ -864,45 +822,26 @@ ws_text = edit_method_re.sub(
 with open(workspace_smali, "w", encoding="utf-8") as f:
     f.write(ws_text)
 
-# --- 3e. 注入 completeAddAppWidget() 钩子，使从原车「+ 添加卡片」新增的卡片立刻挂载实时视图 ---
-if hook_profile == "820a_launcher3":
-    launcher_impl_smali = os.path.join(smali_dir, "LauncherImpl.smali")
-    with open(launcher_impl_smali, "r", encoding="utf-8") as f:
-        li_text = f.read()
+# --- 3e. 注入 E03 completeAddAppWidget() 钩子，使从原车「+ 添加卡片」新增的卡片立刻挂载实时视图 ---
+impl_cls_name = impl_field.split(":", 1)[1].removeprefix("Lecarx/launcher3/").removesuffix(";")
+item_cls_desc = item_field.split(":", 1)[1]
+launcher_impl_smali = os.path.join(smali_dir, f"{impl_cls_name}.smali")
+with open(launcher_impl_smali, "r", encoding="utf-8") as f:
+    li_text = f.read()
 
-    add_widget_hook_re = re.compile(
-        r"(\.method completeAddAppWidget\(IJJLandroid/appwidget/AppWidgetHostView;Lecarx/launcher3/LauncherAppWidgetProviderInfo;\)V[\s\S]*?"
-        r"invoke-virtual \{v0, v1, v3\}, Lecarx/launcher3/LauncherImpl;->addWidgetToAutoAdvanceIfNeeded\(Landroid/view/View;Landroid/appwidget/AppWidgetProviderInfo;\)V\s+)"
-        r"(\.line \d+\s+iget-object v1, v0, Lecarx/launcher3/LauncherImpl;->mWorkspace:Lecarx/launcher3/Workspace;\s+invoke-virtual \{v1\}, Lecarx/launcher3/Workspace;->addWidgetPlus\(\)V)",
-    )
-    assert add_widget_hook_re.search(li_text), "completeAddAppWidget addWidgetPlus anchor not found in LauncherImpl.smali"
-    li_text = add_widget_hook_re.sub(
-        r"\1invoke-static {v0, v13}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->onBindAppWidget(Ljava/lang/Object;Ljava/lang/Object;)V\n\n    \2",
-        li_text,
-        count=1,
-    )
-    with open(launcher_impl_smali, "w", encoding="utf-8") as f:
-        f.write(li_text)
-else:
-    impl_cls_name = impl_field.split(":", 1)[1].removeprefix("Lecarx/launcher3/").removesuffix(";")
-    item_cls_desc = item_field.split(":", 1)[1]
-    launcher_impl_smali = os.path.join(smali_dir, f"{impl_cls_name}.smali")
-    with open(launcher_impl_smali, "r", encoding="utf-8") as f:
-        li_text = f.read()
-
-    e03_add_re = re.compile(
-        r'(const-string v2, "desktop_widget_module_add_click"[\s\S]*?'
-        r'invoke-virtual \{v2\}, Lecarx/launcher3/Workspace;->o0000O0\(\)V\s+)'
-        rf'(\.line \d+\s+iget-object v1, v1, {re.escape(item_cls_desc)}->OooOo0O:Landroid/appwidget/AppWidgetHostView;)'
-    )
-    assert e03_add_re.search(li_text), f"completeAddAppWidget anchor not found in E03 {impl_cls_name}.smali"
-    li_text = e03_add_re.sub(
-        r"\1invoke-static {v0, v1}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->onBindAppWidget(Ljava/lang/Object;Ljava/lang/Object;)V\n\n    \2",
-        li_text,
-        count=1,
-    )
-    with open(launcher_impl_smali, "w", encoding="utf-8") as f:
-        f.write(li_text)
+e03_add_re = re.compile(
+    r'(const-string v2, "desktop_widget_module_add_click"[\s\S]*?'
+    r'invoke-virtual \{v2\}, Lecarx/launcher3/Workspace;->o0000O0\(\)V\s+)'
+    rf'(\.line \d+\s+iget-object v1, v1, {re.escape(item_cls_desc)}->OooOo0O:Landroid/appwidget/AppWidgetHostView;)'
+)
+assert e03_add_re.search(li_text), f"completeAddAppWidget anchor not found in E03 {impl_cls_name}.smali"
+li_text = e03_add_re.sub(
+    r"\1invoke-static {v0, v1}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->onBindAppWidget(Ljava/lang/Object;Ljava/lang/Object;)V\n\n    \2",
+    li_text,
+    count=1,
+)
+with open(launcher_impl_smali, "w", encoding="utf-8") as f:
+    f.write(li_text)
 
 # --- 3f. 若原厂存在 LauncherModel.WIDGET_PACKAGE_WHITE_LIST，则放行 ecarx.launcher3 自研卡片 ---
 launcher_model_smali = os.path.join(smali_dir, "LauncherModel.smali")
@@ -925,8 +864,6 @@ if wl_anchor in lm_text:
     )
     with open(launcher_model_smali, "w", encoding="utf-8") as f:
         f.write(lm_text)
-elif hook_profile == "820a_launcher3":
-    raise AssertionError("WIDGET_PACKAGE_WHITE_LIST anchor not found in LauncherModel.smali")
 
 # --- 3g. 注入 updateWorkspaceScreenOrder() 过滤钩子 ---
 # 原车每次写 `workspaceScreens` 表，都会把 `Workspace.mScreenOrder` 原样落库，
@@ -939,8 +876,21 @@ screen_order_m = re.search(
     lm_text,
     re.S,
 )
+screen_order_name = "updateWorkspaceScreenOrder"
+if not screen_order_m:
+    # E03（521/691）原厂 LauncherModel.smali 经过混淆（如 o00000O），通过明文日志锚点定位
+    for m_cand in re.finditer(
+        r"\.method public ([A-Za-z0-9_$]+)\(Landroid/content/Context;Ljava/util/ArrayList;[^\)]*\)V(.*?)\.end method",
+        lm_text,
+        re.S,
+    ):
+        if '"updateWorkspaceScreenOrder screens = "' in m_cand.group(2):
+            screen_order_m = m_cand
+            screen_order_name = m_cand.group(1)
+            break
 if screen_order_m:
-    body = screen_order_m.group(1)
+    body_idx = 2 if screen_order_m.lastindex and screen_order_m.lastindex >= 2 else 1
+    body = screen_order_m.group(body_idx)
     arr_reg_m = re.search(r"invoke-virtual \{(p\d)\}, Ljava/util/ArrayList;->size\(\)I", body)
     if arr_reg_m:
         arr_reg = arr_reg_m.group(1)
@@ -950,12 +900,12 @@ if screen_order_m:
             body,
             count=1,
         )
-        lm_text = lm_text[: screen_order_m.start(1)] + new_body + lm_text[screen_order_m.end(1) :]
+        lm_text = lm_text[: screen_order_m.start(body_idx)] + new_body + lm_text[screen_order_m.end(body_idx) :]
         with open(launcher_model_smali, "w", encoding="utf-8") as f:
             f.write(lm_text)
-        print(f"    Hooked LauncherModel.updateWorkspaceScreenOrder (virtual screen ids filtered, reg={arr_reg})")
+        print(f"    Hooked LauncherModel.{screen_order_name} (virtual screen ids filtered, reg={arr_reg})")
     else:
-        print("    WARN: updateWorkspaceScreenOrder: ArrayList register not found, virtual screen ids may leak into OEM DB")
+        print(f"    WARN: {screen_order_name}: ArrayList register not found, virtual screen ids may leak into OEM DB")
 else:
     print("    WARN: updateWorkspaceScreenOrder not found in LauncherModel.smali, virtual screen ids may leak into OEM DB")
 

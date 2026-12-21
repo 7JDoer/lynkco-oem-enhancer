@@ -73,7 +73,7 @@ def load_target_prefix(target):
 
 def main():
     ap = argparse.ArgumentParser(description="生成 LynkScape OEM 增强版 R2 更新清单")
-    ap.add_argument("--target", default="820a", help="车机目标（对应 targets/<target>.env，如 820a / e03）")
+    ap.add_argument("--target", default="e03", help="车机目标（对应 targets/<target>.env，默认 e03）")
     ap.add_argument("--apk", required=True, help="APK 路径")
     ap.add_argument("--version", required=True, help="版本号，如 2.0.5-preview")
     ap.add_argument("--code", type=int, required=True, help="versionCode，如 4391")

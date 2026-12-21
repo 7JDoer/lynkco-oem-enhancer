@@ -23,16 +23,14 @@ val defaultVersionName = versionProps.getProperty("versionName")?.trim().orEmpty
 val versionCodeOverride = (project.findProperty("oemVersionCode") as String?)?.toIntOrNull() ?: defaultVersionCode
 val versionNameOverride = (project.findProperty("oemVersionName") as String?)?.trim().orEmpty().ifEmpty { defaultVersionName }
 
-// 多车机目标配置（由 targets/<target>.env 通过 build-oem-enhanced-launcher.sh 传入）
-val oemTarget = (project.findProperty("oemTarget") as String?)?.trim().orEmpty().ifEmpty { "820a" }
-val oemUpdatePrefix = (project.findProperty("oemUpdatePrefix") as String?)?.trim()?.trim('/').orEmpty().ifEmpty { "oem-enhancer" }
-val oemDockHeightDp = (project.findProperty("oemDockHeightDp") as String?)?.toIntOrNull() ?: 112
+// E03 车机目标配置（由 targets/e03.env 通过 build-oem-enhanced-launcher.sh 传入）
+val oemTarget = (project.findProperty("oemTarget") as String?)?.trim().orEmpty().ifEmpty { "e03" }
+val oemUpdateHost = (project.findProperty("oemUpdateHost") as String?)?.trim().orEmpty().ifEmpty { "ota.jdoer.com" }
+val oemUpdatePrefix = (project.findProperty("oemUpdatePrefix") as String?)?.trim()?.trim('/').orEmpty().ifEmpty { "oem-enhancer/e03" }
+val oemDockHeightDp = (project.findProperty("oemDockHeightDp") as String?)?.toIntOrNull() ?: 91
 val oemDockRroAsset = (project.findProperty("oemDockRroAsset") as String?)?.trim() ?: "oem-dock-glass-overlay.apk"
 val oemDockRroPkg = (project.findProperty("oemDockRroPkg") as String?)?.trim() ?: "com.cardesk.oemdock.glass.overlay"
-val oemDockRroVersion = (project.findProperty("oemDockRroVersion") as String?)?.toIntOrNull() ?: 3
-val oemSystemUiPluginAsset = (project.findProperty("oemSystemUiPluginAsset") as String?)?.trim().orEmpty()
-val oemSystemUiPluginPkg = (project.findProperty("oemSystemUiPluginPkg") as String?)?.trim().orEmpty()
-val oemSystemUiPluginVersion = (project.findProperty("oemSystemUiPluginVersion") as String?)?.toIntOrNull() ?: 0
+val oemDockRroVersion = (project.findProperty("oemDockRroVersion") as String?)?.toIntOrNull() ?: 7
 val oemMediaCenterAsset = (project.findProperty("oemMediaCenterAsset") as String?)?.trim().orEmpty()
 val oemMediaCenterPkg = (project.findProperty("oemMediaCenterPkg") as String?)?.trim().orEmpty()
 val oemMediaCenterVersion = (project.findProperty("oemMediaCenterVersion") as String?)?.toIntOrNull() ?: 0
@@ -50,14 +48,12 @@ android {
         versionName = versionNameOverride.ifEmpty { "2.0.0" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "OEM_TARGET", "\"$oemTarget\"")
+        buildConfigField("String", "OEM_UPDATE_HOST", "\"$oemUpdateHost\"")
         buildConfigField("String", "OEM_UPDATE_PREFIX", "\"$oemUpdatePrefix\"")
         buildConfigField("int", "OEM_DOCK_HEIGHT_DP", "$oemDockHeightDp")
         buildConfigField("String", "OEM_DOCK_RRO_ASSET", "\"$oemDockRroAsset\"")
         buildConfigField("String", "OEM_DOCK_RRO_PKG", "\"$oemDockRroPkg\"")
         buildConfigField("int", "OEM_DOCK_RRO_VERSION", "$oemDockRroVersion")
-        buildConfigField("String", "OEM_SYSTEMUI_PLUGIN_ASSET", "\"$oemSystemUiPluginAsset\"")
-        buildConfigField("String", "OEM_SYSTEMUI_PLUGIN_PKG", "\"$oemSystemUiPluginPkg\"")
-        buildConfigField("int", "OEM_SYSTEMUI_PLUGIN_VERSION", "$oemSystemUiPluginVersion")
         buildConfigField("String", "OEM_MEDIACENTER_ASSET", "\"$oemMediaCenterAsset\"")
         buildConfigField("String", "OEM_MEDIACENTER_PKG", "\"$oemMediaCenterPkg\"")
         buildConfigField("int", "OEM_MEDIACENTER_VERSION", "$oemMediaCenterVersion")

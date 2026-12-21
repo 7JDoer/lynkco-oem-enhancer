@@ -57,6 +57,50 @@ object CarBodySignals {
 
     private var attached = false
 
+    /** E03 VHAL 独立车门/机盖/后备箱属性 ID（顺序：FL/FR/RL/RR/Hood/Trunk，DoorSts2: 1=开 2=关）。 */
+    private val E03_BODY_PROPS = intArrayOf(
+        0x21407217, // DoorDrvrSts
+        0x2140721B, // DoorPassSts
+        0x21407216, // DoorDrvrReSts
+        0x2140721A, // DoorPassReSts
+        0x21407226, // HoodSts
+        0x21407254, // TrSts
+    )
+
+    /** E03 VHAL 续航属性 ID（DstToEmpty / ScrDstToEmpty，INT32，area=0）。 */
+    private val E03_RANGE_PROPS = intArrayOf(
+        0x21407354, // DstToEmpty
+        0x21407418, // ScrDstToEmpty
+    )
+
+    /**
+     * E03 MCU 调试日志流属性 ID（`PA_McuLog_Panic`，BYTES）。
+     * 实车实锤：E03 MCU 固件只把主驾门 (`DoorDrvrSts`) 与后备箱 (`TrSts`) 转发给 `CarSignalManager`，
+     * 但同时把全部四门 (`VPAVM_Byte5/6/7/8=1|2`) 与前机盖 (`VF:DBG:HoodSts:1|2`) 实时输出到本属性流中。
+     */
+    private const val PROP_E03_MCU_LOG_PANIC = 0x21708302
+
+    private val MCU_DOOR_PATTERN = Regex("""(?:VPAVM_Byte([5678])=|HoodSts:)([12])""")
+
+    /** E03 MCU 事件流解析出的车身开闭状态（下标 0..4 = FL/FR/RL/RR/Hood，true=关 / false=开 / null=未上报）。 */
+    private val e03McuBodyLock = Any()
+    private val e03McuBodyState = arrayOfNulls<Boolean>(5)
+    @Volatile
+    private var e03McuSubscribedGen = -1
+    @Volatile
+    private var e03McuNextTryAt = 0L
+
+    // E03 独立 VHAL 车身状态缓存
+    private var e03BodyCache: List<Boolean?>? = null
+    private var e03BodyCacheAt = 0L
+    private var e03BodyNextTryAt = 0L
+    private var lastLoggedE03BodyRaw: String? = null
+
+    // E03 VHAL 续航缓存
+    private var e03RangeCache: Int? = null
+    private var e03RangeCacheAt = 0L
+    private var e03RangeNextTryAt = 0L
+
     // 门 / 窗缓存
     private var windowCache: List<Boolean?>? = null
     private var windowCacheAt = 0L
@@ -130,6 +174,17 @@ object CarBodySignals {
         outsideTempCache = null
         outsideTempCacheAt = 0L
         outsideTempNextTryAt = 0L
+        e03BodyCache = null
+        e03BodyCacheAt = 0L
+        e03BodyNextTryAt = 0L
+        e03RangeCache = null
+        e03RangeCacheAt = 0L
+        e03RangeNextTryAt = 0L
+        e03McuSubscribedGen = -1
+        e03McuNextTryAt = 0L
+        synchronized(e03McuBodyLock) {
+            e03McuBodyState.fill(null)
+        }
     }
 
     // ------------------------------------------------------------ 车窗
@@ -152,133 +207,153 @@ object CarBodySignals {
      * 走 `WINDOW_POS` 属性；区域号先翻译成角色（见 [VehicleStats.areaRoles]），
      * 拿不到再退回 AOSP 的固定顺序（`0/1/2/3`）。
      */
-    fun readWindowsEach(): List<Boolean?>? {
-        val now = System.currentTimeMillis()
-        windowCache?.let { if (now - windowCacheAt < CACHE_MS) return it }
-        if (now < windowNextTryAt) return null
-        // 属性号：这台车机上 AOSP 标准号与 ECARX 自己那份不一样，
-        // 拿属性清单核对一下，用真正注册的那个（见 [CarProperties.resolvePropertyId]）。
-        val propId = CarProperties.resolvePropertyId(VehicleIds.WINDOW_POS_CANDIDATES)
-        val roles = VehicleStats.areaRoles(
-            areasOf(propId, VehicleIds.WINDOW_AREAS),
-            VehicleStats.WINDOW_AREA_MASKS,
-        )
-        val values = DoubleArray(4) { Double.NaN }
-        var any = false
-        for (i in 0 until 4) {
-            val area = roles[i]
-            if (area < 0) continue
-            val v = CarProperties.readNumber(propId, area)
-            if (v != null) {
-                values[i] = v
-                any = true
-            }
-        }
-        if (!any) {
-            windowNextTryAt = now + UNSUPPORTED_RETRY_MS
-            Logx.d(LogTags.SIGNAL, "车窗位置读不到", "prop" to "0x%08X".format(propId))
-            return null
-        }
-        val flags = VehicleStats.windowOpenFlagsEach(values)
-        if (flags == null) {
-            windowNextTryAt = now + UNSUPPORTED_RETRY_MS
-            return null
-        }
-        windowCache = flags
-        windowCacheAt = now
-        return flags
-    }
+    /**
+     * E03 固件的 vendor VHAL 对 AOSP WINDOW_POS(0x13400BC0) 执行 get() 会空指针 SIGSEGV 崩溃；
+     * E03 车窗已由 AdaptAPI BCM_FUNC_WINDOW_POS 稳定提供，此处直接禁用该 AOSP 属性。
+     */
+    fun readWindowsEach(): List<Boolean?>? = null
 
     // ------------------------------------------------------------ 车门
 
     /**
-     * 车门位置（**true = 关**），顺序 FL/FR/RL/RR。
-     *
-     * 走 `DOOR_POS` 属性，是降级链里的**第三档**
-     * `BCM_DOOR_POS`（`ICarFunction`）→ **`DOOR_POS`（属性）**。
-     *
-     * ## 逐门独立
-     *
-     * 之前是「四扇门**全都**读得到才算数」，少一个就整组作废 ——
-     * 一台车只注册了三个门位区域时，连另外三扇门的正确状态一起丢掉。
-     * 现在**每一扇独立**：读不到的那一扇是 null，其余照常。
-     * （口径与另一个 一致：五个属性各自维护，谁变了就整包发布。）
-     *
-     * @return 每项 null = 这一扇读不到；整组 null = 一扇都读不到
+     * E03 固件的 vendor VHAL 对 AOSP DOOR_POS(0x16400B00) 执行 get() 会空指针 SIGSEGV 崩溃
+     * （并连带杀掉 avm_daemon），E03 车门走 CarSignalManager / PA_McuLog_Panic / E03 独立 VHAL 属性。
      */
-    fun readDoorsViaProperty(): List<Boolean?>? {
+    fun readDoorsViaProperty(): List<Boolean?>? = null
+
+    /** 同 [readDoorsViaProperty]：E03 禁止对 AOSP DOOR_POS(0x16400B00) 调用 get()。 */
+    fun readHoodTrunkViaProperty(): Pair<Boolean?, Boolean?>? = null
+
+    /**
+     * 读取 E03 `car_service` 注册的 6 项独立车身开闭属性（顺序：FL/FR/RL/RR/Hood/Trunk，true = 关）。
+     * 仅在 `CarProperties` 已注册对应属性时尝试，820A 机型会安静返回 null 并退避 30s。
+     */
+    fun readE03BodyViaProperty(): List<Boolean?>? {
         val now = System.currentTimeMillis()
-        doorCache?.let { if (now - doorCacheAt < CACHE_MS) return it }
-        if (now < doorNextTryAt) return null
-        val propId = CarProperties.resolvePropertyId(VehicleIds.DOOR_POS_CANDIDATES)
-        val roles = VehicleStats.areaRoles(
-            areasOf(propId, VehicleIds.DOOR_AREAS),
-            VehicleStats.DOOR_AREA_MASKS,
-        )
-        val out = MutableList<Boolean?>(4) { null }
+        e03BodyCache?.let { if (now - e03BodyCacheAt < CACHE_MS) return it }
+        if (now < e03BodyNextTryAt) return null
+        if (!CarProperties.isAvailable()) return null
+        val out = ArrayList<Boolean?>(E03_BODY_PROPS.size)
+        val rawVals = ArrayList<String>(E03_BODY_PROPS.size)
         var any = false
-        for (i in 0 until 4) {
-            val area = roles[i]
-            if (area < 0) continue
-            val v = CarProperties.readNumber(propId, area)
-            val closed = VehicleStats.interpretDoorClosed(v) ?: continue
-            out[i] = closed
-            any = true
+        for (propId in E03_BODY_PROPS) {
+            val raw = CarProperties.readInt(propId, 0)
+            rawVals.add(raw?.toString() ?: "-")
+            val closed = raw?.let { BodyState.interpretDoorSts2(it) }
+            if (closed != null) any = true
+            out.add(closed)
+        }
+        val rawSummary = rawVals.joinToString(",")
+        if (rawSummary != lastLoggedE03BodyRaw && rawVals.any { it != "-" }) {
+            lastLoggedE03BodyRaw = rawSummary
+            Logx.i(LogTags.SIGNAL, "E03 VHAL 车身原始值", "rawFL_FR_RL_RR_H_T" to rawSummary)
         }
         if (!any) {
-            doorNextTryAt = now + UNSUPPORTED_RETRY_MS
-            Logx.d(LogTags.SIGNAL, "车门位置读不到", "prop" to "0x%08X".format(propId))
+            e03BodyNextTryAt = now + UNSUPPORTED_RETRY_MS
             return null
         }
-        doorCache = out
-        doorCacheAt = now
-        val summary = out.joinToString(",") { c -> c?.let { if (it) "关" else "开" } ?: "?" }
-        if (summary != lastLoggedDoorSummary) {
-            lastLoggedDoorSummary = summary
-            Logx.d(LogTags.SIGNAL, "车门位置", "closed" to summary)
-        }
+        e03BodyCache = out
+        e03BodyCacheAt = now
         return out
     }
 
     /**
-     * 引擎盖与后备箱（**true = 关**）；读不到返回 null。
-     *
-     * 走 `DOOR_POS` 属性里对应「引擎盖 / 后备箱」的两个区域
-     * （AOSP： = 32、 = 64）。
-     *
-     * 车机若只注册了四个门位区域（没有盖），这里返回 null。
+     * E03 MCU 日志流车身开闭覆盖层（下标 0..4 = 主驾/副驾/左后/右后/前机盖，true=关 / false=开 / null=未上报）。
+     * 订阅 `PA_McuLog_Panic (0x21708302)` 并实时缓存最新车身位。
      */
-    fun readHoodTrunkViaProperty(): Pair<Boolean?, Boolean?>? {
+    fun readE03McuBodyOverlay(): List<Boolean?>? {
+        ensureE03McuDoorSubscribed()
+        return synchronized(e03McuBodyLock) {
+            if (e03McuBodyState.all { it == null }) null else e03McuBodyState.toList()
+        }
+    }
+
+    private fun ensureE03McuDoorSubscribed() {
+        val gen = CarProperties.managerAGeneration()
+        if (e03McuSubscribedGen == gen) return
+        if (!CarProperties.hasManagerA()) return
         val now = System.currentTimeMillis()
-        hoodTrunkCache?.let { if (now - hoodTrunkCacheAt < CACHE_MS) return it }
-        if (now < hoodTrunkNextTryAt) return null
-        val propId = CarProperties.resolvePropertyId(VehicleIds.DOOR_POS_CANDIDATES)
-        val roles = VehicleStats.areaRoles(
-            areasOf(propId, VehicleIds.DOOR_AREAS),
-            VehicleStats.DOOR_AREA_MASKS,
-        )
-        val hoodArea = roles.getOrNull(4)?.takeIf { it >= 0 }
-        val trunkArea = roles.getOrNull(5)?.takeIf { it >= 0 }
-        if (hoodArea == null && trunkArea == null) {
-            hoodTrunkNextTryAt = now + UNSUPPORTED_RETRY_MS
-            Logx.d(LogTags.SIGNAL, "引擎盖/后备箱区域不可用", "areas" to areasOf(propId, VehicleIds.DOOR_AREAS).joinToString(","))
-            return null
+        if (now < e03McuNextTryAt) return
+        val ok = CarProperties.registerPropertyCallback(PROP_E03_MCU_LOG_PANIC, 0f) { raw ->
+            parseE03McuLogPayload(raw)
         }
-        val hood = hoodArea?.let { VehicleStats.interpretDoorClosed(CarProperties.readNumber(propId, it)) }
-        val trunk = trunkArea?.let { VehicleStats.interpretDoorClosed(CarProperties.readNumber(propId, it)) }
-        if (hood == null && trunk == null) {
-            hoodTrunkNextTryAt = now + UNSUPPORTED_RETRY_MS
-            Logx.d(LogTags.SIGNAL, "引擎盖/后备箱读不到")
-            return null
+        if (ok) {
+            e03McuSubscribedGen = gen
+        } else {
+            e03McuNextTryAt = now + UNSUPPORTED_RETRY_MS
         }
-        val pair = hood to trunk
-        hoodTrunkCache = pair
-        hoodTrunkCacheAt = now
-        if (pair != lastLoggedHoodTrunk) {
-            lastLoggedHoodTrunk = pair
-            Logx.d(LogTags.SIGNAL, "引擎盖/后备箱", "hood" to hood, "trunk" to trunk)
+    }
+
+    private fun parseE03McuLogPayload(raw: Any?) {
+        val text = when (raw) {
+            is ByteArray -> String(raw, Charsets.ISO_8859_1)
+            is String -> raw
+            else -> return
         }
-        return pair
+        // 快速过滤：99% 的 MCU 心跳日志不含门/机盖关键字，避免正则开销
+        if (!text.contains("VPAVM_Byte") && !text.contains("HoodSts:")) return
+        var changed = false
+        for (match in MCU_DOOR_PATTERN.findAll(text)) {
+            val byteNum = match.groupValues[1]
+            val valStr = match.groupValues[2]
+            val closed = (valStr == "2")
+            // 实车绕车一周验证映射：Byte6=主驾(FL), Byte8=副驾(FR), Byte5=左后(RL), Byte7=右后(RR), HoodSts=前机盖
+            val idx = when (byteNum) {
+                "6" -> 0
+                "8" -> 1
+                "5" -> 2
+                "7" -> 3
+                "" -> 4
+                else -> continue
+            }
+            val label = when (idx) {
+                0 -> "主驾门"
+                1 -> "副驾门"
+                2 -> "左后门"
+                3 -> "右后门"
+                else -> "前机盖"
+            }
+            var slotChanged = false
+            synchronized(e03McuBodyLock) {
+                if (e03McuBodyState[idx] != closed) {
+                    e03McuBodyState[idx] = closed
+                    slotChanged = true
+                }
+            }
+            if (slotChanged) {
+                changed = true
+                Logx.i(LogTags.SIGNAL, "E03 MCU 车身开闭事件", "item" to label, "closed" to closed, "raw" to valStr)
+            }
+        }
+        if (changed) {
+            VehicleSignalSampler.requestImmediateRefresh()
+        }
+    }
+
+    /**
+     * 读取 E03 `car_service` 续航里程属性（`0x21407354` `DstToEmpty` / `0x21407418` `ScrDstToEmpty`，单位 km）。
+     */
+    fun readE03RangeKmViaProperty(): Int? {
+        val now = System.currentTimeMillis()
+        e03RangeCache?.let { if (now - e03RangeCacheAt < ODOMETER_CACHE_MS) return it }
+        if (now < e03RangeNextTryAt) return null
+        if (!CarProperties.isAvailable()) return null
+        for (propId in E03_RANGE_PROPS) {
+            val raw = CarProperties.readInt(propId, 0)
+            if (raw != null) {
+                Logx.dThrottled(
+                    LogTags.SIGNAL, "vhal-range-$propId", 30_000L,
+                    "E03 VHAL 续航原始值", "prop" to "0x%08X".format(propId), "raw" to raw,
+                )
+                if (raw in 1..2000) {
+                    e03RangeCache = raw
+                    e03RangeCacheAt = now
+                    return raw
+                }
+            }
+        }
+        e03RangeNextTryAt = now + UNSUPPORTED_RETRY_MS
+        return null
     }
 
     // ------------------------------------------------------------ 总里程
@@ -367,38 +442,11 @@ object CarBodySignals {
      * 所以只接受 [OUTSIDE_TEMP_RANGE] 内的值：0.1℃（235 = 23.5℃）或开尔文之类的口径
      * 会被判成「读不到」—— 宁可退到天气温度，也不能拿一个看不懂的数去联动座椅加热。
      */
-    fun readOutsideTempC(): Float? {
-        val now = System.currentTimeMillis()
-        outsideTempCache?.let { if (now - outsideTempCacheAt < OUTSIDE_TEMP_CACHE_MS) return it }
-        if (now < outsideTempNextTryAt) return null
-        if (!CarProperties.isAvailable()) {
-            outsideTempNextTryAt = now + OUTSIDE_TEMP_RETRY_MS
-            return null
-        }
-        val propId = VehicleIds.ENV_OUTSIDE_TEMPERATURE
-        val raw = CarProperties.readNumber(propId, 0)
-            ?: CarProperties.availableAreas(propId)?.firstOrNull()?.let {
-                CarProperties.readNumber(propId, it)
-            }
-        val temp = raw?.toFloat()?.takeIf { !it.isNaN() && it in OUTSIDE_TEMP_RANGE }
-        if (temp == null) {
-            outsideTempNextTryAt = now + OUTSIDE_TEMP_RETRY_MS
-            Logx.d(
-                LogTags.SIGNAL,
-                "车外温度读不到",
-                "prop" to "0x%08X".format(propId),
-                "raw" to raw,
-            )
-            return null
-        }
-        outsideTempCache = temp
-        outsideTempCacheAt = now
-        if (temp != lastLoggedOutsideTemp) {
-            lastLoggedOutsideTemp = temp
-            Logx.i(LogTags.SIGNAL, "车外温度", "c" to temp, "raw" to raw)
-        }
-        return temp
-    }
+    /**
+     * E03 固件的 AOSP ENV_OUTSIDE_TEMPERATURE(0x11600703) 恒定返回 timestamp=0 的模拟默认值 25.0°C，
+     * 不能当作真实车外温度显示，直接禁用。
+     */
+    fun readOutsideTempC(): Float? = null
 
     // ------------------------------------------------------------ 区域
 
