@@ -292,11 +292,15 @@ object BodyState {
             else -> "无"
         }
 
+        // 引擎盖：E03 上 PA_McuLog_Panic 仅在机盖开关动作时上报 VF:DBG:HoodSts，
+        // 未收到开启信号且车身通道有效时默认按「已关」显示，避免常态显示 `--`；一旦上报开盖立即告警。
+        val effectiveHood = hood ?: if (allClosed != null || e03Mcu != null) true else null
+
         val result = Result(
             valid = allClosed != null,
             allClosed = allClosed == true,
             doors = doors,
-            hood = hood,
+            hood = effectiveHood,
             trunk = trunk,
             source = source,
         )

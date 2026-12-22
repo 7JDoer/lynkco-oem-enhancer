@@ -198,8 +198,8 @@ class AmapDesktopGuide(context: Context, private val listener: Listener) {
      * 把它打进 logcat（不落盘），我们 `Logx.i` 是**落盘**的，直接照抄会把车机存储吃满。
      * 所以：指纹变了（或隔了 30 秒）记 INFO，重复的降 DEBUG。
      */
-    private var lastInvalidKey: String? = null
-    private var lastInvalidAt = 0L
+    /** 按 `keyType|icon|seg` 独立记录上次记日志时间，避免 12205/10001 交替乒乓击穿节流。 */
+    private val invalidLogAtByKey = LinkedHashMap<String, Long>()
 
     /** 上一次记过 INFO 的「有效引导」时间（心跳节流）。 */
     private var lastValidAt = 0L
@@ -481,30 +481,23 @@ class AmapDesktopGuide(context: Context, private val listener: Listener) {
             lanes = intent.getStringExtra(EXTRA_DRIVE_WAY).orEmpty(),
         )
         if (!NavGuideText.isValidGuide(guide.icon, guide.segmentMeters, guide.currentRoad, guide.nextRoad)) {
-            // 高德空闲时**每秒**推一帧无效引导（icon=-1 seg=-1），
-            // 每次都记 INFO 会把落盘日志刷爆（实测 35 分钟 1600+ 行）。
-            // 指纹变了 / 隔了 30 秒才记 INFO，重复的降 DEBUG。
+            // 高德 9.5 巡航时每秒交替发送 12205 与空 10001 帧；按 key 独立 60s 节流并降级为 DEBUG，避免刷屏。
             val key = "$type|${guide.icon}|${guide.segmentMeters}"
             val now = System.currentTimeMillis()
-            if (key != lastInvalidKey || now - lastInvalidAt > INVALID_LOG_WINDOW_MS) {
-                lastInvalidKey = key
-                lastInvalidAt = now
+            val prevAt = invalidLogAtByKey[key] ?: 0L
+            if (now - prevAt > INVALID_LOG_WINDOW_MS * 2L) {
+                if (invalidLogAtByKey.size >= 16) {
+                    invalidLogAtByKey.entries.firstOrNull()?.let { invalidLogAtByKey.remove(it.key) }
+                }
+                invalidLogAtByKey[key] = now
                 val keys = intent.extras?.keySet()?.sorted()?.joinToString(",").orEmpty()
-                Logx.i(
+                Logx.d(
                     LogTags.NAV_UI,
                     "丢弃无效的导航引导数据",
                     "keyType" to type,
                     "icon" to guide.icon,
                     "seg" to guide.segmentMeters,
                     "keys" to keys,
-                )
-            } else {
-                Logx.d(
-                    LogTags.NAV_UI,
-                    "丢弃无效的导航引导数据（重复）",
-                    "keyType" to type,
-                    "icon" to guide.icon,
-                    "seg" to guide.segmentMeters,
                 )
             }
             return

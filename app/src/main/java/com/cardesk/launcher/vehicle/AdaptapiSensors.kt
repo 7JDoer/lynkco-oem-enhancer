@@ -314,12 +314,13 @@ object AdaptapiSensors {
         SENSOR_GEAR,
     )
 
+    /**
+     * 订阅的传感器清单：已移除 20Hz 高频推送的车速（SENSOR_CAR_SPEED）与本车无硬件的 PM2.5 / AQI，
+     * 避免行车期间每秒 20 次跨进程 Binder 唤醒。
+     */
     val LISTENED_SENSORS: IntArray = intArrayOf(
         SENSOR_FUEL_LEVEL,
         SENSOR_ODOMETER_KM,
-        SENSOR_CAR_SPEED,
-        SENSOR_PM25_INDOOR,
-        SENSOR_AQI_INDOOR,
         SENSOR_MAINTENANCE_KM,
     ) + RANGE_SENSORS + EVENT_SENSORS
 
@@ -393,6 +394,9 @@ object AdaptapiSensors {
 
     /** 挡位传感器事件值（`ISensorEvent.GEAR_*`）；-1 = 不可读。 */
     private val gearEvent = AtomicInteger(-1)
+
+    /** 各传感器上次 `onSensorSupportChanged` 的状态串，用于过滤重复同态回调。 */
+    private val lastSupportBySensor = java.util.concurrent.ConcurrentHashMap<Int, String>()
 
     /** 挡位传感器变化回调（`D` / `R` / `N` / `P`）。 */
     @Volatile
@@ -502,6 +506,7 @@ object AdaptapiSensors {
         fuelLowWarnEvent.set(-1)
         dayNightEvent.set(-1)
         gearEvent.set(-1)
+        lastSupportBySensor.clear()
         ambientC.set(Int.MIN_VALUE)
         lastFuelRaw = Float.NaN
         fuelCapacityCache = 0f
@@ -552,9 +557,14 @@ object AdaptapiSensors {
                     null
                 }
                 "onSensorSupportChanged" -> {
-                    // 支持状态变了 → 重新拉一次最新值/事件
+                    // E03 SensorListener 每次 20Hz 车速推送也会反复带 FunctionStatus.active 回调此处；
+                    // 仅在支持状态真正发生变化时才重新拉取，避免每秒额外 20 次跨进程 Binder 读取与刷屏。
                     val id = args?.getOrNull(0) as? Int ?: return@newProxyInstance null
-                    probeOne(id)
+                    val statusKey = args.getOrNull(1)?.toString().orEmpty()
+                    val prevStatus = lastSupportBySensor.put(id, statusKey)
+                    if (prevStatus != statusKey) {
+                        probeOne(id)
+                    }
                     null
                 }
                 "hashCode" -> System.identityHashCode(proxyObj)
@@ -622,17 +632,18 @@ object AdaptapiSensors {
         var got = false
         for (id in RANGE_SENSORS) {
             val raw = readLatest(s, id) ?: continue
-            if (reason == "slow") {
-                Logx.d(
+            if (reason == "attach") {
+                Logx.i(
                     LogTags.SIGNAL,
-                    "续航慢速探针",
+                    "续航探针",
                     "id" to id,
                     "name" to sensorName(id),
                     "raw" to raw,
                     "support" to supportLabel(s, id),
+                    "reason" to reason,
                 )
             } else {
-                Logx.i(
+                Logx.d(
                     LogTags.SIGNAL,
                     "续航探针",
                     "id" to id,
@@ -659,7 +670,8 @@ object AdaptapiSensors {
         // 只探一次就永远停在「读不到」。
         probeOdometer(reason)
         probeExtraSensors()
-        if (got || rangeKm.get() > 0) {
+        // E03 平台真实续航来自 ECarXCar.getDstToEmpty()，若该通道已拿到续航则无需每 2.5s 继续快速重试 ISensor。
+        if (got || rangeKm.get() > 0 || (EcarxSignals.isAvailable() && EcarxSignals.rangeKm() != null)) {
             // 已经有续航了 → 停掉快速重试，转成慢速复查
             main.removeCallbacks(rangeRetry)
             main.removeCallbacks(rangeSlowRetry)
@@ -726,7 +738,9 @@ object AdaptapiSensors {
             return
         }
         val v = readLatest(s, id) ?: return
-        Logx.d(LogTags.SIGNAL, "读取传感器最新值", "id" to id, "name" to sensorName(id), "raw" to v)
+        if (id != SENSOR_CAR_SPEED) {
+            Logx.d(LogTags.SIGNAL, "读取传感器最新值", "id" to id, "name" to sensorName(id), "raw" to v)
+        }
         dispatch(id, v)
     }
 
@@ -827,15 +841,16 @@ object AdaptapiSensors {
             if (!lastFuelRaw.isNaN()) publishFuel(lastFuelRaw)
             return
         }
-        if (reason == "slow") {
-            Logx.d(
+        if (reason == "attach") {
+            Logx.i(
                 LogTags.SIGNAL,
-                "油量慢速探针",
+                "油量探针",
                 "raw" to raw,
                 "support" to supportLabel(s, SENSOR_FUEL_LEVEL),
+                "reason" to reason,
             )
         } else {
-            Logx.i(
+            Logx.d(
                 LogTags.SIGNAL,
                 "油量探针",
                 "raw" to raw,
@@ -859,15 +874,16 @@ object AdaptapiSensors {
             Logx.d(LogTags.SIGNAL, "总里程探针读不到最新值", "id" to SENSOR_ODOMETER_KM, "reason" to reason)
             return
         }
-        if (reason == "slow") {
-            Logx.d(
+        if (reason == "attach") {
+            Logx.i(
                 LogTags.SIGNAL,
-                "总里程慢速探针",
+                "总里程探针",
                 "raw" to raw,
                 "support" to supportLabel(s, SENSOR_ODOMETER_KM),
+                "reason" to reason,
             )
         } else {
-            Logx.i(
+            Logx.d(
                 LogTags.SIGNAL,
                 "总里程探针",
                 "raw" to raw,

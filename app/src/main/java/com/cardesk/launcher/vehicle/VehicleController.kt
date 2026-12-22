@@ -186,25 +186,18 @@ object VehicleController {
         }
         platformProfile = com.cardesk.launcher.core.Platforms.detect(context, prefs.platformOverride)
         val profile = platformProfile!!
-        val wantReal = when (prefs.vehicleSource) {
-            2 -> true
-            1 -> false
-            else -> true
-        }
-        val candidates = if (wantReal) {
-            val order = com.cardesk.launcher.core.Platforms.gatewayPriority(profile.platform)
-            order.mapNotNull { channel ->
-                when (channel) {
-                    VehicleGateway.CHANNEL_ADAPTAPI ->
-                        if (AdaptapiGateway.probe()) AdaptapiGateway(context) else null
-                    VehicleGateway.CHANNEL_CARLIB ->
-                        if (CarLibGateway.probe()) CarLibGateway(context) else null
-                    VehicleGateway.CHANNEL_MOCK -> MockVehicleGateway()
-                    else -> null
-                }
+        // 纯 E03 实车版：底层固定走真车通道（已移除无用的「车辆数据源」设置切换），
+        // 仅在无车机 HAL 的开发机/测试环境下才兜底 MockVehicleGateway 防止崩溃。
+        val order = com.cardesk.launcher.core.Platforms.gatewayPriority(profile.platform)
+        val candidates = order.mapNotNull { channel ->
+            when (channel) {
+                VehicleGateway.CHANNEL_ADAPTAPI ->
+                    if (AdaptapiGateway.probe()) AdaptapiGateway(context) else null
+                VehicleGateway.CHANNEL_CARLIB ->
+                    if (CarLibGateway.probe()) CarLibGateway(context) else null
+                VehicleGateway.CHANNEL_MOCK -> MockVehicleGateway()
+                else -> null
             }
-        } else {
-            listOf(MockVehicleGateway())
         }
         val list = if (candidates.isEmpty()) listOf(MockVehicleGateway()) else candidates
         // 排障场景：要能回答「这台车机上到底选了哪条通道、按什么顺序试的」。
@@ -212,9 +205,7 @@ object VehicleController {
             LogTags.VEHICLE,
             "初始化车控",
             "platform" to profile.platform.label,
-            "wantReal" to wantReal,
             "candidates" to list.joinToString(",") { it.id },
-            "vehicleSourcePref" to prefs.vehicleSource,
         )
         tryNext(list, 0)
     }
@@ -272,10 +263,9 @@ object VehicleController {
         }
     }
 
-    /** 运行时切换数据源：断开旧通道后按 prefs 重新探测/连接。 */
+    /** 重新探测并连接真车通道。 */
     fun reconnect(context: Context, prefs: Prefs) {
-        // 排障场景：用户改设置里的「车控数据源」后要重连，日志里要能看到这次切换。
-        Logx.i(LogTags.VEHICLE, "重连车控通道", "vehicleSourcePref" to prefs.vehicleSource)
+        Logx.i(LogTags.VEHICLE, "重连车控通道", "platform" to (platformProfile?.platform?.label ?: "unknown"))
         if (::gateway.isInitialized) {
             try {
                 gateway.disconnect()
@@ -472,86 +462,6 @@ object VehicleController {
     internal fun resetSupportedDriveModesCache() {
         supportedDriveModesRaw = null
         supportedDriveModesAt = 0L
-    }
-
-    /**
-     * 写发动机启停（ISS）。
-     *
-     * 功能号 `537002240`（`0x20020100`，
-     * `IVehicle.SETTING_FUNC_ENGINE_STOP_START`），见 [IssControl]。
-     *
-     * 写完**回读确认**：厂商的读侧在信号缺失时返回默认值 `1`，
-     * 所以只有读到 `0` 才算「确凿关闭」（见 [IssControl.State.isOn]）。
-     * 回读确认不了时**如实说「已下发但没确认」**，不谎报成功。
-     *
-     * 写车是同步 binder，放后台线程；结果回主线程。
-     *
-     * @param onResult `(ok, message)`，message 可直接展示给用户
-     */
-    fun setIssEnabled(on: Boolean, onResult: (Boolean, String) -> Unit) {
-        if (!initialized || !::gateway.isInitialized) {
-            Logx.w(LogTags.VEHICLE, "切换启停被忽略（车控未初始化）", "target" to on)
-            onResult(false, "车控还没连接好，稍后再试")
-            return
-        }
-        val gw = gateway
-        val mock = gw.id == "mock"
-        Thread {
-            val written = IssControl.write(gw, on)
-            val reason = runCatching { gw.lastError() }.getOrNull()
-            // 模拟通道没有真值：写入即视为生效（回读校验必然失败）。
-            var confirmed = mock && written
-            if (written && !mock) {
-                confirmed = verifyIss(gw, on)
-            }
-            Logx.i(
-                LogTags.VEHICLE,
-                if (written) "启停写入已下发" else "启停写入失败",
-                "target" to if (on) "开启" else "关闭",
-                "written" to written,
-                "confirmed" to confirmed,
-                "channel" to runCatching { gw.id }.getOrDefault("?"),
-                "reason" to reason,
-            )
-            main.post {
-                when {
-                    written && confirmed -> onResult(true, if (on) "已开启启停" else "已关闭启停")
-                    written -> onResult(
-                        true,
-                        "已下发启停指令，但这台车机回读没确认（回读不可信或还没应用）",
-                    )
-                    else -> onResult(
-                        false,
-                        "这台车机不接受桌面写启停（${reason ?: "文档口径的写入接口不可用"}）",
-                    )
-                }
-            }
-        }.start()
-    }
-
-    /**
-     * 写完后回读启停状态，最多等 1.2 秒确认真的变了。
-     *
-     * 只有读到**目标值**才算确认：关 = 读到 `0`；开 = 读到 `1`
-     * **且**固件确认有这条信号（否则读到的是信号缺失时的默认值 1）。
-     */
-    private fun verifyIss(gw: VehicleGateway, want: Boolean): Boolean {
-        repeat(6) {
-            Thread.sleep(200)
-            val state = IssControl.read(gw)
-            if (state.isOn == want) return true
-        }
-        return false
-    }
-
-    /**
-     * 读一次启停状态（给设置页显示用）。
-     *
-     * 读不到返回 null；**读得到也不一定是准的**（见 [IssControl.State.isOn]）。
-     */
-    fun readIssState(): IssControl.State? {
-        if (!initialized || !::gateway.isInitialized) return null
-        return runCatching { IssControl.read(gateway) }.getOrNull()
     }
 
     /**
@@ -976,7 +886,8 @@ object VehicleController {
         // **单位也标对了**。
         // `getAvgFuelConsumption()` 是 L/100km；`getTripFuelConsumption()` 是 **L**（总升数）。
         // 之前这行把行程油耗也打成「L/100km」，属于单位标错。
-        lines += "平均油耗：${trip.avgFuelConsumption?.let { String.format(java.util.Locale.US, "%.2f L/100km", it) } ?: "读不到"}"
+        lines += "仪表盘平均油耗信号：${EcarxSignals.avgFuelDebugSnapshot()}"
+        lines += "平均油耗（ITripData 回调）：${trip.avgFuelConsumption?.let { String.format(java.util.Locale.US, "%.2f L/100km", it) } ?: "读不到"}"
         lines += "本行程油耗：${trip.tripFuelConsumption?.let { String.format(java.util.Locale.US, "%.2f L", it) } ?: "读不到"}"
         // 兜底用的平均油耗（由行程油耗反解，单位同样是 L/100km）
         lines += "平均油耗（行程反解）：${trip.avgFuelConsumptionFromTrip?.let { String.format(java.util.Locale.US, "%.2f L/100km", it) } ?: "读不到"}"

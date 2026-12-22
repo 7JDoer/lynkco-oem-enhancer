@@ -136,30 +136,31 @@ class BackgroundView(context: Context) : View(context) {
             )
             canvas.drawRect(0f, 0f, w, h, glowPaint)
 
-            // 右上青绿柔光
-            val teal = if (night) GLOW_TEAL_NIGHT else 0x8C
+            // 右上主题微柔光（跟随当前 4 套主题色自适应，克制大气不刺眼）
+            val accentGlowAlpha = if (night) 0x3A else 0x2E
             glowPaint.shader = RadialGradient(
-                w * 0.89f, h * 0.01f, w * 0.42f,
+                w * 0.89f, h * 0.02f, w * 0.46f,
                 intArrayOf(
-                    palette.withAlpha(GLOW_TEAL, teal),
-                    palette.withAlpha(GLOW_TEAL, (teal * 0.55f).toInt()),
-                    palette.withAlpha(GLOW_TEAL, 0),
+                    palette.withAlpha(palette.accent, accentGlowAlpha),
+                    palette.withAlpha(palette.accent, (accentGlowAlpha * 0.45f).toInt()),
+                    palette.withAlpha(palette.accent, 0),
                 ),
-                floatArrayOf(0f, 0.45f, 1f),
+                floatArrayOf(0f, 0.48f, 1f),
                 Shader.TileMode.CLAMP,
             )
             canvas.drawRect(0f, 0f, w, h, glowPaint)
 
-            // 左下蓝柔光
-            val blue = if (night) GLOW_BLUE_NIGHT else 0x3D
+            // 左下层次微光（呼应当前主题画布色阶）
+            val lowerGlowColor = palette.accent
+            val lowerAlpha = if (night) 0x1E else 0x1A
             glowPaint.shader = RadialGradient(
-                w * 0.10f, h * 0.98f, w * 0.55f,
+                w * 0.12f, h * 0.96f, w * 0.56f,
                 intArrayOf(
-                    palette.withAlpha(GLOW_BLUE, blue),
-                    palette.withAlpha(GLOW_BLUE, (blue * 0.5f).toInt()),
-                    palette.withAlpha(GLOW_BLUE, 0),
+                    palette.withAlpha(lowerGlowColor, lowerAlpha),
+                    palette.withAlpha(lowerGlowColor, (lowerAlpha * 0.45f).toInt()),
+                    palette.withAlpha(lowerGlowColor, 0),
                 ),
-                floatArrayOf(0f, 0.5f, 1f),
+                floatArrayOf(0f, 0.52f, 1f),
                 Shader.TileMode.CLAMP,
             )
             canvas.drawRect(0f, 0f, w, h, glowPaint)
@@ -457,7 +458,7 @@ class BackgroundView(context: Context) : View(context) {
     private fun refreshGlass() {
         val glass = com.cardesk.launcher.core.Glass
         val night = palette.night
-        val key = "$night:$defaultDayNight:$wallpaper:$custom:$customUsesNightAsset:${customBitmap?.let { System.identityHashCode(it) } ?: 0}:${palette.bgTop}"
+        val key = "$night:$defaultDayNight:$wallpaper:$custom:$customUsesNightAsset:${customBitmap?.let { System.identityHashCode(it) } ?: 0}:${palette.bgTop}:${palette.bgBottom}:${palette.accent}"
         if (glass.backdrop != null && key == lastGlassKey) return
         val glassStartMs = android.os.SystemClock.uptimeMillis()
         val bw = (com.cardesk.launcher.core.Design.W * com.cardesk.launcher.core.Glass.SCALE).toInt()
@@ -718,7 +719,7 @@ class BackgroundView(context: Context) : View(context) {
                 dragOffset = 0f
                 if (step != 0) {
                     defaultDayNight = false
-                    wallpaper = Wallpapers.next(wallpaper)
+                    wallpaper = if (step > 0) Wallpapers.next(wallpaper) else Wallpapers.prev(wallpaper)
                     // 排障场景：「壁纸切了但界面没变」——最终落定的壁纸落盘。
                     Logx.event(
                         LogTags.SCENE,

@@ -3,6 +3,9 @@ package com.cardesk.launcher.ui.dialogs
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.TypedValue
@@ -17,12 +20,16 @@ import android.widget.TextView
 import com.cardesk.launcher.core.OemDockPolicy
 import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.Shape
-import com.cardesk.launcher.core.Skin
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
+import com.cardesk.launcher.oem.widgets.oemCardBg
+import com.cardesk.launcher.oem.widgets.oemDp
+import com.cardesk.launcher.oem.widgets.oemPillBg
 import com.cardesk.launcher.ui.Ui
 import com.cardesk.launcher.ui.anim.Motion
-import com.cardesk.launcher.ui.pressFeedback
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /**
  * 应用选择网格。
@@ -68,6 +75,12 @@ class AppPickerDialog(
     /** 兼容旧调用：关闭时回调一次最终集合。 */
     var onPicked: ((Set<String>) -> Unit)? = null
 
+    private val main = Handler(Looper.getMainLooper())
+    private val iconExec = Executors.newSingleThreadExecutor()
+    private val iconCache = ConcurrentHashMap<String, Drawable>()
+    @Volatile
+    private var alive = true
+
     private val grid = FrameLayout(context).apply {
         layoutParams = FrameLayout.LayoutParams(CELL_PITCH_X * COLUMNS, FrameLayout.LayoutParams.WRAP_CONTENT)
     }
@@ -81,11 +94,9 @@ class AppPickerDialog(
     private lateinit var counter: TextView
 
     init {
-        // 存储集合为空 → 默认全勾；哨兵 NO_APPS 本身不参与勾选
         val rawEmpty = preselected.isEmpty()
         preselected.forEach { if (it != OemDockPolicy.NO_APPS) selected.add(it) }
         if (rawEmpty && multiSelect) allApps.forEach { selected.add(it.first) }
-        // 排障场景：打开选择器时预勾了哪些（默认全勾 / 哨兵一个都不勾）
         Logx.i(
             LogTags.SETTING,
             "应用选择器初始状态",
@@ -96,23 +107,22 @@ class AppPickerDialog(
             "noAppsSentinel" to (OemDockPolicy.NO_APPS in preselected),
         )
 
-        // 标题 38px bold）+ 右上角关闭
-        addTitle()
+        addTitle(sizePx = 34f)
         addClose()
 
-        // 搜索框 (40,92) 1000×68 圆角 18：放大镜 24 + 提示「搜索应用」22px，间距 14
+        val gp = glassPal
         val searchBox = FrameLayout(context).apply {
-            background = Ui.round(pal.surfaceSoft, 18f, 1f, Skin.NAV_STROKE)
+            background = oemCardBg(context, gp.softBg, gp.border, oemDp(context, gp.tileRadiusDp))
         }
-        val searchIcon = IconView(context, IconView.Glyph.SEARCH, 24f).apply { iconColor = pal.textFaint }
+        val searchIcon = IconView(context, IconView.Glyph.SEARCH, 24f).apply { iconColor = gp.textSub }
         searchBox.addView(searchIcon, FrameLayout.LayoutParams(24, 24, Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = 20 })
         val search = EditText(context).apply {
             setHint("搜索应用")
-            setHintTextColor(pal.textFaint)
-            setTextColor(pal.text)
+            setHintTextColor(gp.textMuted)
+            setTextColor(gp.textMain)
             setTextSize(TypedValue.COMPLEX_UNIT_PX, 22f)
             background = null
-            setPadding(0, 0, 0, 0)
+            setPadding(0, 0, 20, 0)
             gravity = Gravity.CENTER_VERTICAL
             isSingleLine = true
             addTextChangedListener(object : TextWatcher {
@@ -125,30 +135,30 @@ class AppPickerDialog(
             })
         }
         searchBox.addView(search, FrameLayout.LayoutParams(-1, -1, Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = 58 })
-        place(searchBox, 40, 92, panelWidth - 80, 68)
+        place(searchBox, 40, 96, panelWidth - 80, 66)
 
-        // 网格区 (40,190)：4 列，单元格 220 宽、190 一行
         val scroll = ScrollView(context).apply {
-            isVerticalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = true
             addView(grid)
         }
-        val footerTop = panelHeight - 104
-        place(scroll, 40, 190, CELL_PITCH_X * COLUMNS, footerTop - 190 - 6)
+        val footerTop = panelHeight - 112
+        val gridW = CELL_PITCH_X * COLUMNS
+        val gridLeft = ((panelWidth - gridW) / 2).coerceAtLeast(40)
+        place(scroll, gridLeft, 184, gridW, footerTop - 184 - 8)
 
-        // 底部说明 + 「全选 / 清空」+ 计数 + 「取消」
         place(
             Ui.text(
                 context,
                 hintText ?: if (multiSelect) {
                     "勾选后立即生效：命中的应用在前台时隐藏原车 Dock / 状态栏"
                 } else {
-                    "点一下即切换画中画承载的应用"
+                    "点一下即选定该应用"
                 },
                 19f,
-                pal.textFaint,
+                gp.textSub,
             ),
             40,
-            footerTop + 4,
+            footerTop,
         )
         val footer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -158,7 +168,6 @@ class AppPickerDialog(
             if (multiSelect) {
                 val clearing = selected.size >= allApps.size
                 if (clearing) selected.clear() else allApps.forEach { selected.add(it.first) }
-                // 排障场景：「全选 / 清空」点了没反应 —— 记下点了哪个、勾了几个
                 Logx.event(
                     LogTags.SETTING,
                     if (clearing) "应用选择器：清空" else "应用选择器：全选",
@@ -169,26 +178,25 @@ class AppPickerDialog(
                 emit()
             }
         }
-        footer.addView(toggleAll, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = 16 })
-        counter = Ui.text(context, "", 19f, pal.textFaint)
+        footer.addView(toggleAll, LinearLayout.LayoutParams(-2, 54).apply { rightMargin = 16 })
+        counter = Ui.text(context, "", 20f, gp.textSub)
         footer.addView(counter, LinearLayout.LayoutParams(0, -2, 1f))
         if (!multiSelect) {
             footer.addView(
-                Ui.text(context, "取消", 20f, pal.textDim).apply {
-                    gravity = Gravity.CENTER
-                    isClickable = true
-                    // 「取消」是纯文字按钮，没有胶囊底板 ——
-                    // 不给它按压反馈的话，它和「随便一行说明文字」按下去完全一样，
-                    // 用户会怀疑自己没点到。
-                    pressFeedback()
-                    setOnClickListener { onClose?.invoke() }
-                },
-                LinearLayout.LayoutParams(-2, -2),
+                chip("取消", sizePx = 20f, padH = 26, padV = 12) { onClose?.invoke() },
+                LinearLayout.LayoutParams(-2, 54),
             )
         }
-        place(footer, 40, footerTop + 38, panelWidth - 80, 54)
+        place(footer, 40, footerTop + 34, panelWidth - 80, 56)
 
         render()
+    }
+
+    override fun onDetachedFromWindow() {
+        alive = false
+        main.removeCallbacksAndMessages(null)
+        iconExec.shutdownNow()
+        super.onDetachedFromWindow()
     }
 
     /** 把当前选择回调出去（多选 = 即时生效；单选 = 点一下即切换）。 */
@@ -234,34 +242,36 @@ class AppPickerDialog(
         } else {
             allApps.filter { it.second.contains(query, ignoreCase = true) || it.first.contains(query, ignoreCase = true) }
         }
-        visible.forEachIndexed { index, app ->
-            val row = index / COLUMNS
-            val col = index % COLUMNS
-            // 单元格 left = 40 + c*220、top = 190 + r*190
+        if (visible.isEmpty()) {
             grid.addView(
-                cell(app),
-                FrameLayout.LayoutParams(CELL_PITCH_X, CELL_PITCH_Y, Gravity.TOP or Gravity.START).apply {
-                    leftMargin = col * CELL_PITCH_X
-                    topMargin = row * CELL_PITCH_Y
+                Ui.text(context, "没有找到匹配的应用", 22f, glassPal.textSub).apply {
+                    gravity = Gravity.CENTER
                 },
+                FrameLayout.LayoutParams(CELL_PITCH_X * COLUMNS, 180, Gravity.TOP or Gravity.START),
             )
+        } else {
+            visible.forEachIndexed { index, app ->
+                val row = index / COLUMNS
+                val col = index % COLUMNS
+                grid.addView(
+                    cell(app),
+                    FrameLayout.LayoutParams(CELL_PITCH_X, CELL_PITCH_Y, Gravity.TOP or Gravity.START).apply {
+                        leftMargin = col * CELL_PITCH_X
+                        topMargin = row * CELL_PITCH_Y
+                    },
+                )
+            }
         }
         if (multiSelect) {
-            // lambda$openDesignDockAppPicker$25：全选时按钮写「清空」，否则写「全选」
             val label = if (selected.size >= allApps.size) "清空" else "全选"
-            // 「全选 ↔ 清空」是按钮语义变了，文字直接换掉的话用户会以为点错了 ——
-            // 顶一下告诉眼睛「这里换了个说法」。
             if (toggleAll.text != label) Motion.nudge(toggleAll)
             toggleAll.text = label
-            // 计数是**数值读数**：勾了几个直接跳数字的话，
-            // 余光根本抓不到「变了」。顶一下让变化被看见。
             val count = "已选择 ${selected.size}/${allApps.size}"
             if (counter.text != count) Motion.nudge(counter)
             counter.text = count
         } else {
             toggleAll.visibility = View.GONE
-            // 单选模式：计数同样顶一下（选中的应用换了，数字也就变了）
-            val count = "已选择 ${selected.size}/${allApps.size}"
+            val count = "共 ${visible.size} 个可用应用 · 点击即选"
             if (counter.text != count) Motion.nudge(counter)
             counter.text = count
         }
@@ -270,15 +280,15 @@ class AppPickerDialog(
     private fun cell(app: Pair<String, String>): View {
         val (pkg, label) = app
         val active = pkg in selected
+        val gp = glassPal
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             isClickable = true
-            pressFeedback()
+            oemAttachTactilePress(this)
             setOnClickListener {
                 if (multiSelect) {
                     if (active) selected.remove(pkg) else selected.add(pkg)
-                    // 排障场景：用户勾了哪个 / 取消了哪个 —— 逐条留痕
                     Logx.event(
                         LogTags.SETTING,
                         if (active) "取消勾选应用" else "勾选应用",
@@ -291,71 +301,78 @@ class AppPickerDialog(
                 } else {
                     selected.clear()
                     selected.add(pkg)
-                    // 排障场景：画中画应用选成了谁
-                    Logx.event(LogTags.SETTING, "选择画中画应用", "pkg" to pkg, "label" to label)
+                    Logx.event(LogTags.SETTING, "选择应用", "pkg" to pkg, "label" to label)
                     render()
                     emit()
                 }
             }
         }
 
-        // 图标 96×96 圆角 26（surfaceSoft），应用图标居中
         val iconBox = FrameLayout(context).apply {
-            background = Ui.round(pal.surfaceSoft, 26f, if (active) 2f else 0f, if (active) pal.accent else 0)
-        }
-        val loaded = runCatching {
-            val pm = context.packageManager
-            // 有些应用取不到图标（返回 null 而不是抛异常）——
-            // 这时不能塞一个空 ImageView 进去，否则格子里是**空白方块**。
-            val drawable = pm.getApplicationIcon(pkg) ?: return@runCatching null
-            ImageView(context).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageDrawable(drawable)
-            }
-        }.getOrNull()
-        if (loaded != null) {
-            iconBox.addView(loaded, FrameLayout.LayoutParams(88, 88, Gravity.CENTER))
-        } else {
-            iconBox.addView(
-                Ui.text(context, label.take(1), 30f, pal.textDim).apply {
-                    gravity = Gravity.CENTER
-                },
-                FrameLayout.LayoutParams(-1, -1),
+            background = oemCardBg(
+                context,
+                gp.softBg,
+                if (active) gp.accent else gp.border,
+                oemDp(context, gp.cardRadiusDp),
+                strokeDp = if (active) 2 else 1,
             )
+        }
+        val iv = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val placeholder = Ui.text(context, label.take(1), 30f, gp.textSub, bold = true).apply {
+            gravity = Gravity.CENTER
+        }
+        iconBox.addView(placeholder, FrameLayout.LayoutParams(-1, -1))
+        iconBox.addView(iv, FrameLayout.LayoutParams(84, 84, Gravity.CENTER))
+
+        val cached = iconCache[pkg]
+        if (cached != null) {
+            iv.setImageDrawable(cached)
+            placeholder.visibility = View.GONE
+        } else {
+            runCatching {
+                iconExec.execute {
+                    if (!alive) return@execute
+                    val drawable = runCatching { context.packageManager.getApplicationIcon(pkg) }.getOrNull()
+                    if (drawable != null) {
+                        iconCache[pkg] = drawable
+                        main.post {
+                            if (!alive) return@post
+                            iv.setImageDrawable(drawable)
+                            placeholder.visibility = View.GONE
+                        }
+                    }
+                }
+            }
         }
         if (active) {
             iconBox.addView(
                 Ui.text(context, "✓", 22f, 0xFFFFFFFF.toInt(), bold = true).apply {
                     gravity = Gravity.CENTER
-                    background = Ui.round(pal.accent, Shape.PILL)
+                    background = oemPillBg(gp.accent, Shape.PILL)
                 },
-                FrameLayout.LayoutParams(32, 32, Gravity.BOTTOM or Gravity.END),
+                FrameLayout.LayoutParams(34, 34, Gravity.BOTTOM or Gravity.END),
             )
         }
-        column.addView(iconBox, LinearLayout.LayoutParams(96, 96))
+        column.addView(iconBox, LinearLayout.LayoutParams(98, 98))
 
-        // 名称 18px textDim，与图标间距 14
         column.addView(
-            Ui.text(context, label, 18f, pal.textDim).apply {
+            Ui.text(context, label, 20f, if (active) gp.accent else gp.textMain, bold = active).apply {
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
             },
-            LinearLayout.LayoutParams(-1, -2).apply { topMargin = 14 },
+            LinearLayout.LayoutParams(CELL_PITCH_X - 24, -2).apply { topMargin = 12 },
         )
         return column
     }
 
     companion object {
-        /** 网格列数。 */
         const val COLUMNS = 4
-
-        /** 列间距 / 行间距（设计 px）：单元格 left = 40 + c*220、top = 190 + r*190。 */
-        const val CELL_PITCH_X = 220
-        const val CELL_PITCH_Y = 190
-
-        /** 应用图标边长（设计 px）。 */
-        const val ICON = 96
+        const val CELL_PITCH_X = 250
+        const val CELL_PITCH_Y = 186
+        const val ICON = 98
     }
 
     private fun loadApps(): List<Pair<String, String>> {

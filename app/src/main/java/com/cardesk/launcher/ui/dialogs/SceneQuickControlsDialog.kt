@@ -1,6 +1,7 @@
 package com.cardesk.launcher.ui.dialogs
 
 import android.content.Context
+import android.text.TextUtils
 import android.view.Gravity
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -10,38 +11,38 @@ import android.widget.Toast
 import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SceneQuickControls
-import com.cardesk.launcher.core.Skin
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
+import com.cardesk.launcher.oem.widgets.oemCardBg
+import com.cardesk.launcher.oem.widgets.oemDp
+import com.cardesk.launcher.oem.widgets.oemPillBg
 import com.cardesk.launcher.ui.Ui
-import com.cardesk.launcher.ui.pressFeedback
 
 /**
- * 桌面「快捷车控」自定义编辑面板（双栏一页式）：
- * - 左栏：当前卡片已选槽位（1~4 个），支持 ↑ / ↓ 排序、移除与恢复默认；
- * - 右栏：按 4 大类展示全部 19 项已打通的一键车控，点一下即可勾选添加或取消移除。
+ * 桌面「快捷车控」自定义编辑面板（双栏一页式）。
  */
 class SceneQuickControlsDialog(
     context: Context,
     pal: Palette,
     private val store: SceneQuickControls.Store,
-) : DialogSheet(context, pal, 1480, 790, "自定义快捷车控", 220, 72) {
+) : DialogSheet(context, pal, 1500, 740, "自定义快捷车控", 210, 80) {
 
     var onChanged: ((List<String>) -> Unit)? = null
 
     private var slots: List<String> = SceneQuickControls.normalize(store.load())
 
-    private val leftHeader: TextView = Ui.text(context, "", 20f, pal.text, bold = true)
+    private val leftHeader: TextView = Ui.text(context, "", 22f, glassPal.textMain, bold = true)
     private val leftList: LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
     }
     private val rightList: LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
     }
-    private val resetButton: TextView = chip("恢复默认", onClick = { resetDefault() })
+    private val resetButton: TextView = chip("恢复默认", sizePx = 20f, onClick = { resetDefault() })
 
     init {
-        addTitle()
+        addTitle(sizePx = 34f)
         addClose()
 
         place(
@@ -49,38 +50,38 @@ class SceneQuickControlsDialog(
                 context,
                 "支持自定义 ${SceneQuickControls.MIN_SLOTS}~${SceneQuickControls.MAX_SLOTS} 个一键车控显示在桌面「快捷车控」卡片中。" +
                     "右侧勾选增删，左侧 ↑ / ↓ 自由排序。",
-                19f,
-                pal.textFaint,
+                20f,
+                glassPal.textSub,
             ),
             40,
             92,
             panelWidth - 80,
-            30,
+            32,
         )
 
         // 左栏：已选槽位
         val leftX = 40
-        val colTop = 144
-        val leftW = 540
-        place(leftHeader, leftX, colTop, leftW, 32)
-        place(leftList, leftX, colTop + 42, leftW, 470)
-        place(resetButton, leftX, panelHeight - 88, 176, 54)
+        val colTop = 142
+        val leftW = 550
+        place(leftHeader, leftX, colTop, leftW, 34)
+        place(leftList, leftX, colTop + 44, leftW, 444)
+        place(resetButton, leftX, panelHeight - 82, 180, 56)
 
         // 中间分隔竖线
         val divider = android.view.View(context).apply {
-            setBackgroundColor(Skin.NAV_STROKE)
+            setBackgroundColor(glassPal.divider)
         }
-        place(divider, leftX + leftW + 24, colTop, 1, panelHeight - colTop - 40)
+        place(divider, leftX + leftW + 24, colTop, 1, panelHeight - colTop - 36)
 
-        // 右栏：全部 19 项分类可选车控（可滚动）
+        // 右栏：全部分类可选车控（可滚动）
         val rightX = leftX + leftW + 48
         val rightW = panelWidth - rightX - 40
         place(
-            Ui.text(context, "全部可用一键车控（${SceneQuickControls.ALL.size} 项）", 20f, pal.text, bold = true),
+            Ui.text(context, "全部可用一键车控（${SceneQuickControls.ALL.size} 项）", 22f, glassPal.textMain, bold = true),
             rightX,
             colTop,
             rightW,
-            32,
+            34,
         )
         val scroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = true
@@ -93,7 +94,7 @@ class SceneQuickControlsDialog(
                 ),
             )
         }
-        place(scroll, rightX, colTop + 42, rightW, panelHeight - colTop - 78)
+        place(scroll, rightX, colTop + 44, rightW, panelHeight - colTop - 76)
 
         render()
     }
@@ -153,61 +154,67 @@ class SceneQuickControlsDialog(
 
     private fun renderLeftSlots() {
         leftList.removeAllViews()
+        val gp = glassPal
+        val rowR = oemDp(context, gp.tileRadiusDp)
         slots.forEachIndexed { index, id ->
             val def = SceneQuickControls.defOf(id) ?: return@forEachIndexed
             val row = FrameLayout(context).apply {
-                background = Ui.round(pal.surfaceSoft, 18f, 1f, Skin.NAV_STROKE)
+                background = oemCardBg(context, gp.softBg, gp.border, rowR)
 
-                val badge = Ui.text(context, "${index + 1}", 19f, pal.accentInk, bold = true).apply {
+                val badge = Ui.text(context, "${index + 1}", 20f, 0xFFFFFFFF.toInt(), bold = true).apply {
                     gravity = Gravity.CENTER
-                    background = Ui.round(pal.accent, 14f)
+                    background = oemPillBg(gp.accent, oemDp(context, gp.buttonRadiusDp))
                 }
                 addView(
                     badge,
-                    FrameLayout.LayoutParams(36, 36, Gravity.CENTER_VERTICAL or Gravity.START).apply {
+                    FrameLayout.LayoutParams(38, 38, Gravity.CENTER_VERTICAL or Gravity.START).apply {
                         leftMargin = 16
                     },
                 )
 
                 addView(
-                    Ui.text(context, def.label, 22f, pal.text, bold = true).apply { maxLines = 1 },
-                    FrameLayout.LayoutParams(-1, 30, Gravity.TOP or Gravity.START).apply {
-                        leftMargin = 66
-                        topMargin = 14
-                        rightMargin = 250
+                    Ui.text(context, def.label, 23f, gp.textMain, bold = true).apply {
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                    FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.START).apply {
+                        leftMargin = 68
+                        topMargin = 16
+                        rightMargin = 248
                     },
                 )
                 addView(
-                    Ui.text(context, "${def.category.title} · ${def.description}", 15f, pal.textFaint).apply {
+                    Ui.text(context, "${def.category.title} · ${def.description}", 18f, gp.textSub).apply {
                         maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
                     },
-                    FrameLayout.LayoutParams(-1, 24, Gravity.TOP or Gravity.START).apply {
-                        leftMargin = 66
-                        topMargin = 46
-                        rightMargin = 250
+                    FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.START).apply {
+                        leftMargin = 68
+                        topMargin = 50
+                        rightMargin = 248
                     },
                 )
 
                 if (index > 0) {
                     addView(
-                        chip("↑", sizePx = 21f, onClick = { moveSlot(index, index - 1) }),
-                        FrameLayout.LayoutParams(52, 48, Gravity.CENTER_VERTICAL or Gravity.END).apply {
-                            rightMargin = 184
+                        chip("↑", sizePx = 24f, padH = 0, padV = 0, onClick = { moveSlot(index, index - 1) }),
+                        FrameLayout.LayoutParams(54, 54, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                            rightMargin = 182
                         },
                     )
                 }
                 if (index < slots.size - 1) {
                     addView(
-                        chip("↓", sizePx = 21f, onClick = { moveSlot(index, index + 1) }),
-                        FrameLayout.LayoutParams(52, 48, Gravity.CENTER_VERTICAL or Gravity.END).apply {
-                            rightMargin = 124
+                        chip("↓", sizePx = 24f, padH = 0, padV = 0, onClick = { moveSlot(index, index + 1) }),
+                        FrameLayout.LayoutParams(54, 54, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                            rightMargin = 120
                         },
                     )
                 }
                 if (slots.size > SceneQuickControls.MIN_SLOTS) {
                     addView(
-                        chip("移除", sizePx = 18f, onClick = { toggleControl(id) }),
-                        FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, 48, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                        chip("移除", sizePx = 20f, padH = 18, padV = 10, onClick = { toggleControl(id) }),
+                        FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, 54, Gravity.CENTER_VERTICAL or Gravity.END).apply {
                             rightMargin = 14
                         },
                     )
@@ -215,8 +222,8 @@ class SceneQuickControlsDialog(
             }
             leftList.addView(
                 row,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 84).apply {
-                    bottomMargin = 14
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 94).apply {
+                    bottomMargin = 12
                 },
             )
         }
@@ -225,22 +232,22 @@ class SceneQuickControlsDialog(
     private fun renderCatalog() {
         rightList.removeAllViews()
         val selected = slots.toSet()
+        val gp = glassPal
         for (cat in SceneQuickControls.Category.values()) {
             val items = SceneQuickControls.ALL.filter { it.category == cat }
             if (items.isEmpty()) continue
 
             rightList.addView(
-                Ui.text(context, "${cat.title}（${items.size}）", 17f, pal.textDim, bold = true),
+                Ui.text(context, "${cat.title}（${items.size}）", 21f, gp.textSub, bold = true),
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply {
-                    topMargin = if (rightList.childCount == 0) 0 else 16
+                    topMargin = if (rightList.childCount == 0) 0 else 18
                     bottomMargin = 10
                 },
             )
 
-            // 每行 2 列均匀网格
             var i = 0
             while (i < items.size) {
                 val pairRow = LinearLayout(context).apply {
@@ -253,14 +260,14 @@ class SceneQuickControlsDialog(
                         val card = buildCatalogTile(item, on)
                         pairRow.addView(
                             card,
-                            LinearLayout.LayoutParams(0, 74, 1f).apply {
+                            LinearLayout.LayoutParams(0, 92, 1f).apply {
                                 if (col == 0) rightMargin = 12
                             },
                         )
                     } else {
                         pairRow.addView(
                             android.view.View(context),
-                            LinearLayout.LayoutParams(0, 74, 1f),
+                            LinearLayout.LayoutParams(0, 92, 1f),
                         )
                     }
                 }
@@ -270,7 +277,7 @@ class SceneQuickControlsDialog(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                     ).apply {
-                        bottomMargin = 10
+                        bottomMargin = 12
                     },
                 )
                 i += 2
@@ -279,40 +286,48 @@ class SceneQuickControlsDialog(
     }
 
     private fun buildCatalogTile(def: SceneQuickControls.ControlDef, selected: Boolean): FrameLayout {
-        val bgColor = if (selected) pal.accentSoft else pal.surfaceSoft
-        val strokeColor = if (selected) pal.accent else Skin.NAV_STROKE
+        val gp = glassPal
+        val bgColor = if (selected) gp.accentSoft else gp.softBg
+        val strokeColor = if (selected) gp.accentBorder else gp.border
+        val tileR = oemDp(context, gp.tileRadiusDp)
         return FrameLayout(context).apply {
-            background = Ui.round(bgColor, 16f, if (selected) 2f else 1f, strokeColor)
+            background = oemCardBg(context, bgColor, strokeColor, tileR, strokeDp = if (selected) 2 else 1)
             isClickable = true
-            pressFeedback()
+            oemAttachTactilePress(this)
             setOnClickListener { toggleControl(def.id) }
 
             addView(
-                Ui.text(context, def.label, 20f, pal.text, bold = true).apply { maxLines = 1 },
-                FrameLayout.LayoutParams(-1, 28, Gravity.TOP or Gravity.START).apply {
+                Ui.text(context, def.label, 22f, gp.textMain, bold = true).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.START).apply {
                     leftMargin = 18
-                    topMargin = 12
-                    rightMargin = 104
+                    topMargin = 16
+                    rightMargin = 118
                 },
             )
             addView(
-                Ui.text(context, def.description, 14f, pal.textFaint).apply { maxLines = 1 },
-                FrameLayout.LayoutParams(-1, 22, Gravity.TOP or Gravity.START).apply {
+                Ui.text(context, def.description, 18f, gp.textSub).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.START).apply {
                     leftMargin = 18
-                    topMargin = 42
-                    rightMargin = 104
+                    topMargin = 48
+                    rightMargin = 118
                 },
             )
 
             val badgeText = if (selected) "已添加" else "+ 添加"
-            val badgeBg = if (selected) pal.accent else pal.surfaceStrong
-            val badgeFg = if (selected) pal.accentInk else pal.textDim
+            val badgeBg = if (selected) gp.accent else gp.elevatedBg
+            val badgeFg = if (selected) 0xFFFFFFFF.toInt() else gp.textSub
             addView(
-                Ui.text(context, badgeText, 15f, badgeFg, bold = selected).apply {
+                Ui.text(context, badgeText, 18f, badgeFg, bold = selected).apply {
                     gravity = Gravity.CENTER
-                    background = Ui.round(badgeBg, 14f)
+                    background = oemPillBg(badgeBg, oemDp(context, gp.pillRadiusDp))
                 },
-                FrameLayout.LayoutParams(82, 34, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                FrameLayout.LayoutParams(96, 40, Gravity.CENTER_VERTICAL or Gravity.END).apply {
                     rightMargin = 14
                 },
             )

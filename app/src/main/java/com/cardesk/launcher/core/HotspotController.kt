@@ -53,6 +53,15 @@ object HotspotController {
     const val KEY_AUTO_LAST_AT = "hotspot_auto_last_at"
     const val KEY_AUTO_LAST_RESULT = "hotspot_auto_last_result"
 
+    /** 开机自动热点开关键（`hotspot_boot_auto`，沿用历史键名确保升级不丢配置）。 */
+    const val KEY_HOTSPOT_AUTO = "hotspot_boot_auto"
+
+    fun isHotspotAutoEnabled(prefs: Prefs): Boolean = prefs.flag(KEY_HOTSPOT_AUTO, false)
+
+    fun setHotspotAutoEnabled(prefs: Prefs, enabled: Boolean) {
+        prefs.setFlag(KEY_HOTSPOT_AUTO, enabled)
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     data class Result(
@@ -255,7 +264,7 @@ object HotspotController {
     fun applyAutoStart(context: Context, trigger: String) {
         val app = context.applicationContext ?: context
         val prefs = Prefs(app)
-        val enabled = ScheduledTasks.isHotspotAutoEnabled(prefs)
+        val enabled = isHotspotAutoEnabled(prefs)
         if (!enabled) {
             Logx.d(LogTags.SYS, "自动热点：开关关闭", "trigger" to trigger)
             return
@@ -306,20 +315,6 @@ object HotspotController {
             name = "hotspot-auto"
             isDaemon = true
         }.start()
-    }
-
-    /** 自动任务动作执行（`ACTION_HOTSPOT_ON` / `ACTION_HOTSPOT_OFF`）。 */
-    fun executeTaskAction(context: Context, task: ScheduledTask) {
-        val enable = task.action == ScheduledTasks.ACTION_HOTSPOT_ON
-        val app = context.applicationContext ?: context
-        setEnabledAsync(app, enable, "自动任务:${task.id}") { res ->
-            if (res.ok) {
-                Logx.i(LogTags.TASK, "自动任务热点动作成功", "id" to task.id, "enable" to enable, "method" to res.method)
-            } else {
-                Logx.w(LogTags.TASK, "自动任务热点动作失败", "id" to task.id, "enable" to enable, "reason" to res.message)
-            }
-            Toast.makeText(app, res.message, Toast.LENGTH_SHORT).show()
-        }
     }
 
     // ------------------------------------------------------------------ 内部实现

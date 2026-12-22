@@ -9,6 +9,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInstaller
 import android.os.Handler
 import android.os.Looper
+import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SystemOps
 import com.cardesk.launcher.core.apkstore.ApkEntry
 import com.cardesk.launcher.core.apkstore.ApkStore
@@ -60,6 +61,13 @@ object OemPluginInstaller {
         val canInstall: Boolean
             get() = cloudEntry != null || assetFallbackAvailable
 
+        val canUninstall: Boolean
+            get() = when (spec.type) {
+                PluginType.DOCK_RRO_OVERLAY -> installedVersion > 0
+                PluginType.MEDIACENTER_PATCH,
+                PluginType.XIAOKA_AI_PATCH -> isUpdatedSystemApp
+            }
+
         val isUpToDate: Boolean
             get() = when (spec.type) {
                 PluginType.DOCK_RRO_OVERLAY -> installedVersion >= spec.targetVersion && rroEnabled
@@ -72,7 +80,8 @@ object OemPluginInstaller {
             get() = when {
                 cloudEntry != null -> {
                     val sizeText = if (cloudEntry.size > 0L) formatSize(cloudEntry.size) else "未知大小"
-                    "云端应用库：${cloudEntry.file}（$sizeText）"
+                    val prefix = if (cloudEntry.sourceLabel == ApkStore.SOURCE_SELF) "自建源" else "上游源"
+                    "$prefix：${cloudEntry.file}（$sizeText）"
                 }
                 assetFallbackAvailable -> "内置轻量覆盖层（8 KB）"
                 else -> "云端应用库暂未匹配到适配包"
@@ -162,10 +171,12 @@ object OemPluginInstaller {
             is ApkStore.FetchResult.Failed -> emptyList()
         }
         val cloudErr = (fetched as? ApkStore.FetchResult.Failed)?.reason
-        val statuses = specsForCurrentTarget().map { spec ->
+        val statuses = specsForCurrentTarget().mapNotNull { spec ->
             val matched = matchCloudEntry(spec, cloudItems)
             val fallbackAsset = hasAsset(appCtx, spec.fallbackAssetName)
             val ver = installedVersionCode(appCtx, spec.pkg)
+            // Dock 羽化 RRO 已从默认安装移除：仅当车机仍残留安装时展示（方便用户一键卸载恢复原厂底栏）
+            if (spec.type == PluginType.DOCK_RRO_OVERLAY && ver <= 0) return@mapNotNull null
             val updated = isUpdatedSystemApp(appCtx, spec.pkg)
             val rroOn = if (spec.type == PluginType.DOCK_RRO_OVERLAY && ver > 0) {
                 isOverlayEnabled(spec.pkg)
@@ -200,8 +211,10 @@ object OemPluginInstaller {
             }
         }
         if (candidates.isEmpty()) return null
-        // 清单已按 addedAt 倒序排列，显式按 addedAt 倒序取最新条目
-        return candidates.maxByOrNull { it.addedAt }
+        // 自建源（ota.jdoer.com）严格优先于上游源（file.chuxi.bid），同源内按 addedAt 倒序取最新
+        val selfCandidates = candidates.filter { it.sourceLabel == ApkStore.SOURCE_SELF }
+        val pool = if (selfCandidates.isNotEmpty()) selfCandidates else candidates
+        return pool.maxByOrNull { it.addedAt }
     }
 
     /** 一键从云端下载并安装当前车机全部适配插件。 */
@@ -212,11 +225,12 @@ object OemPluginInstaller {
         onProgress: (String) -> Unit,
         onFinished: (Boolean, String) -> Unit,
     ) {
-        if (statuses.isEmpty()) {
+        val installable = statuses.filter { it.spec.type != PluginType.DOCK_RRO_OVERLAY }
+        if (installable.isEmpty()) {
             mainHandler.post { onFinished(false, "当前机型暂无可安装的适配插件") }
             return
         }
-        runInstallQueue(context, statuses, forceReinstall, onProgress, onFinished)
+        runInstallQueue(context, installable, forceReinstall, onProgress, onFinished)
     }
 
     /** 单独从云端下载并安装/重装某一个插件。 */
@@ -228,6 +242,91 @@ object OemPluginInstaller {
     ) {
         runInstallQueue(context, listOf(status), forceReinstall = true, onProgress = onProgress, onFinished = onFinished)
     }
+
+    /** 单独静默卸载某一个插件（系统修改补丁会退回原厂版本并安全重载对应服务）。 */
+    fun uninstallSingle(
+        context: Context,
+        status: PluginStatus,
+        onProgress: (String) -> Unit,
+        onFinished: (Boolean, String) -> Unit,
+    ) {
+        if (busy) {
+            mainHandler.post { onFinished(false, "正在执行插件任务，请稍候…") }
+            return
+        }
+        if (!status.canUninstall) {
+            mainHandler.post { onFinished(false, "当前未检测到可卸载的「${status.spec.title.substringBefore('（')}」") }
+            return
+        }
+        busy = true
+        val appCtx = context.applicationContext
+        val spec = status.spec
+        val shortName = spec.title.substringBefore('（')
+        Thread({
+            fun report(msg: String) {
+                Logx.i(LogTags.SYS, "单项插件卸载进度", "pkg" to spec.pkg, "msg" to msg)
+                mainHandler.post { onProgress(msg) }
+            }
+            try {
+                var removedAny = false
+                when (spec.type) {
+                    PluginType.DOCK_RRO_OVERLAY -> {
+                        val rroPkgs = listOf(
+                            spec.pkg,
+                            "com.cardesk.oemdock.glass.overlay",
+                            "com.cardesk.oemdock.glass.overlay.e03",
+                        ).filter { it.isNotBlank() }.distinct()
+                        report("正在关闭并卸载「$shortName」…")
+                        for (pkg in rroPkgs) {
+                            if (installedVersionCode(appCtx, pkg) > 0) {
+                                setOverlayEnabled(pkg, false)
+                                if (SystemOps.uninstallPackage(appCtx, pkg)) removedAny = true
+                            }
+                        }
+                        Thread.sleep(600L)
+                        OemCardEnhancer.refreshDockOverlayState(appCtx)
+                        // E03 CarSystemUI 仅在进程启动时读取一次 navibar_bg，卸载 RRO 后需重载 SystemUI 恢复原厂底栏背景
+                        report("正在重载系统底栏服务以恢复原厂背景…")
+                        killAppProcessSafely(appCtx, "com.android.systemui")
+                    }
+                    PluginType.MEDIACENTER_PATCH,
+                    PluginType.XIAOKA_AI_PATCH -> {
+                        report("正在将「$shortName」退回原厂版本…")
+                        if (isUpdatedSystemApp(appCtx, spec.pkg)) {
+                            removedAny = SystemOps.uninstallPackage(appCtx, spec.pkg)
+                        }
+                        if (removedAny) {
+                            Thread.sleep(700L)
+                            report("正在重载原厂服务使恢复生效…")
+                            spec.reloadProcessPkg?.let { killAppProcessSafely(appCtx, it) }
+                        }
+                    }
+                }
+                status.cloudEntry?.let { entry ->
+                    Prefs(appCtx).clearCloudInstalled(entry.sha256, entry.file)
+                }
+                if (removedAny) {
+                    val doneMsg = if (spec.type == PluginType.DOCK_RRO_OVERLAY) {
+                        "已卸载「$shortName」并恢复原厂底栏"
+                    } else {
+                        "已将「$shortName」退回原厂版本并重载生效"
+                    }
+                    mainHandler.post { onFinished(true, doneMsg) }
+                } else {
+                    mainHandler.post { onFinished(false, "卸载未完成，请确认已授予系统卸载权限") }
+                }
+            } catch (t: Throwable) {
+                Logx.e(LogTags.SYS, "单项插件卸载异常", t, "pkg" to spec.pkg)
+                mainHandler.post { onFinished(false, "卸载异常：${t.message ?: "未知错误"}") }
+            } finally {
+                busy = false
+            }
+        }, "cardesk-plugin-uninstall").start()
+    }
+
+    internal fun disableOverlay(pkg: String): Boolean = setOverlayEnabled(pkg, false)
+
+    internal fun reloadProcessSafely(appCtx: Context, pkg: String): Boolean = killAppProcessSafely(appCtx, pkg)
 
     private fun runInstallQueue(
         context: Context,

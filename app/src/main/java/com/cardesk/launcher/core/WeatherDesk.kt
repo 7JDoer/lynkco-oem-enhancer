@@ -1435,9 +1435,8 @@ class WeatherDesk(context: Context, listener: Listener) {
                     null
                 }
                 if (loc == null) {
-                    // 排障关键行：分清「provider 没有 lastKnownLocation」和
-                    // 「有但被 600s/5000m 滤掉了」—— 真机上前者占多数。
-                    Logx.i(LogTags.WEATHER, "定位 provider 无缓存位置", "provider" to provider)
+                    // 冷启动尚未拿到 GPS fix 时会逐个遍历 provider，降为 DEBUG 避免刷屏落盘。
+                    Logx.d(LogTags.WEATHER, "定位 provider 无缓存位置", "provider" to provider)
                     continue
                 }
                 pairs.add(
@@ -1449,9 +1448,8 @@ class WeatherDesk(context: Context, listener: Listener) {
                 )
             }
             if (pairs.isEmpty()) {
-                // 排障关键行：车机上拿不到位置时，这里能直接看出「有几个 provider」
-                Logx.i(
-                    LogTags.WEATHER, "没有可用定位",
+                Logx.dThrottled(
+                    LogTags.WEATHER, "weather-no-loc", 60_000L, "没有可用定位",
                     "enabledProviders" to enabled.size,
                     "allProviders" to providers.size,
                     "providers" to providers.joinToString(","),
@@ -1543,7 +1541,7 @@ class WeatherDesk(context: Context, listener: Listener) {
         if (lat.isNaN() || lon.isNaN() || time <= 0L) return null
         val age = System.currentTimeMillis() - time
         if (!WeatherLocation.isFixUsable(age, PERSISTED_FIX_MAX_AGE_MS)) {
-            Logx.i(LogTags.WEATHER, "持久化定位已过期", "ageMs" to age)
+            Logx.dThrottled(LogTags.WEATHER, "weather-stale-fix", 60_000L, "持久化定位已过期", "ageMs" to age)
             return null
         }
         Logx.i(

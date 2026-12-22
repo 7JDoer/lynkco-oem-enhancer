@@ -5,7 +5,7 @@ package com.cardesk.launcher.core
  *
  * 键
  * - `daynight_enabled`：总开关，默认 **false**
- * - `daynight_mode`：0=跟随高德 / 1=跟随时间 / 2=跟随光感
+ * - `daynight_mode`：0=日落日出（默认） / 1=固定时间 / 2=系统光感
  * - `daynight_day_start_min`：白天开始（默认 360 = 06:00）
  * - `daynight_night_start_min`：夜间开始（默认 1110 = 18:30）
  *
@@ -20,17 +20,17 @@ object DayNight {
     /** 默认值：夜间 18:30 开始。 */
     const val DEFAULT_NIGHT_START_MIN = 1110
 
-    /** （:13）= 0：跟随高德。 */
-    const val MODE_FOLLOW_AMAP = 0
+    /** = 0：日落日出（默认，按当地经纬度自动计算当日日出日落时刻；历史 0 值自动平滑迁移）。 */
+    const val MODE_FOLLOW_SUN = 0
 
-    /** （:15）= 1：跟随本地时间。 */
+    /** = 1：跟随本地固定时间。 */
     const val MODE_FOLLOW_TIME = 1
 
-    /** （:14）= 2：跟随系统光感。 */
+    /** = 2：跟随系统光感。 */
     const val MODE_FOLLOW_SENSOR = 2
 
-    /** （:95-100）：只认 1 / 2，其余都当跟随高德。 */
-    fun normalizeMode(mode: Int): Int = if (mode == MODE_FOLLOW_TIME || mode == MODE_FOLLOW_SENSOR) mode else MODE_FOLLOW_AMAP
+    /** 只认 1 / 2，其余（含历史 0 值）一律归一化为日落日出（默认）。 */
+    fun normalizeMode(mode: Int): Int = if (mode == MODE_FOLLOW_TIME || mode == MODE_FOLLOW_SENSOR) mode else MODE_FOLLOW_SUN
 
     fun clampMinute(value: Int): Int = value.coerceIn(0, 1439)
 
@@ -68,31 +68,13 @@ object DayNight {
     }
 
     /**
-     * 桌面配色该用夜间还是日间 —— 逐条（:328-399）。
+     * 桌面配色该用夜间还是日间。
      *
-     * 判定顺序
-     * 1. 总开关关闭（`daynight_enabled=false`）→ 回落到 `daynight_applied_night_ui`；
-     *    没有这个键时按 **夜间** 处理（返回 null → `true`）。
-     * 2. `mode == 1`（跟随时间）→ 按本地时段表判定。
-     * 3. `mode == 2`（跟随光感）→ 用车机光感（AdaptAPI 昼夜通道）；
-     *    取不到时依次回落到车机日间模式功能值、系统 UI 夜间态、上次应用值 / 夜间。
-     * 4. `mode == 0`（跟随高德，**默认**）→ **高德广播出来的日夜信号优先**；
-     *    没有信号时用车机光感，再依次回落到车机日间模式功能值、系统 UI 夜间态、
-     *    最后回落到上次应用值 / 夜间。
-     *
-     * 这条链与对标 App `computeDesiredNightUi`（:328-399）一致：
-     * 高德信号 → 系统明暗（AdaptAPI）→ 车机日间模式功能值 → 上次应用值。
-     *
-     * @param enabled `daynight_enabled`
-     * @param mode `daynight_mode`
-     * @param minuteOfDay 当天分钟数（跟随时间时用）
-     * @param dayStartMin 白天开始分钟
-     * @param nightStartMin 夜间开始分钟
-     * @param amapNightUi 高德广播的日夜态（null = 没收到过高德的信号）
-     * @param sensorNightUi 车机光感（AdaptAPI 昼夜通道的当前明暗；null = 读不到）
-     * @param carNightUi 车机日间模式功能值（null = 读不到）
-     * @param systemNightUi 系统 UI 的夜间态（null = 读不到）
-     * @param lastAppliedNightUi 上次实际应用的夜间态（null = 还没应用过）
+     * 判定顺序：
+     * 1. 总开关关闭（`daynight_enabled=false`）→ 回落到 `daynight_applied_night_ui`（缺省按夜间）；
+     * 2. `mode == 0`（日落日出，**默认**）→ 按当地当日日出/日落分钟段判定；
+     * 3. `mode == 1`（固定时间）→ 按用户设定时段表判定；
+     * 4. `mode == 2`（系统光感）→ 用车机光感（AdaptAPI 昼夜通道），取不到时依次回落到车机日间模式功能值、系统 UI 夜间态、上次应用值。
      */
     fun resolveNightUi(
         enabled: Boolean,
@@ -100,7 +82,8 @@ object DayNight {
         minuteOfDay: Int,
         dayStartMin: Int,
         nightStartMin: Int,
-        amapNightUi: Boolean? = null,
+        sunSunriseMin: Int = DEFAULT_DAY_START_MIN,
+        sunSunsetMin: Int = DEFAULT_NIGHT_START_MIN,
         sensorNightUi: Boolean? = null,
         carNightUi: Boolean? = null,
         systemNightUi: Boolean? = null,
@@ -110,7 +93,7 @@ object DayNight {
         return when (normalizeMode(mode)) {
             MODE_FOLLOW_TIME -> isNight(minuteOfDay, dayStartMin, nightStartMin)
             MODE_FOLLOW_SENSOR -> sensorNightUi ?: carNightUi ?: systemNightUi ?: (lastAppliedNightUi ?: true)
-            else -> amapNightUi ?: sensorNightUi ?: carNightUi ?: systemNightUi ?: (lastAppliedNightUi ?: true)
+            else -> isNight(minuteOfDay, sunSunriseMin, sunSunsetMin)
         }
     }
 }

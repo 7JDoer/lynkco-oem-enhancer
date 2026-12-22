@@ -1,30 +1,46 @@
-# `lynkco-oem-enhancer` 项目操作约定
+# `lynkco-oem-enhancer` 项目开发与运维约定（纯 E03 分支）
 
-本项目是领克原厂桌面（`ecarx.launcher3`）增强项目，同时支持 **820A** 和 **E03** 两套车机目标。
+本项目当前为 **领克 E03（`e03_high_arm64`，Android 10 / API 29，固件 `20.01.01.233740.240512 / 691`）专属分支**，基于 [Bigcaibird/lynkco-oem-enhancer](https://github.com/Bigcaibird/lynkco-oem-enhancer) 二次开发，已移除 820A 平台支持，对外名称为 **Neon**，包名保持 `ecarx.launcher3`（AOSP `platform` 证书签名覆盖原厂桌面）。
 
-## 1. 双车机验证环境（硬性要求）
+---
 
-**任何修改都必须在对应车型的车机复原 AVD 上实测验证**，只编译通过或只在单机型跑过都不算完成：
+## 1. 本地编译与发版环境
 
-| 目标 (`--target`) | 验证 AVD | 端口 | 系统 / 分辨率 | 一键启动命令 | 截图命令 |
-|---|---|---|---|---|---|
-| **`820a`**（领克 820A / 753） | `Lynkco_820A_car15_arm64` | **5572**（`emulator-5572`） | Android 9 (API 28) ARM64，1920×1080 @160dpi | `cd /Users/roy/Documents/desktopapp/Lynkco-AAOS28-820A-share-202611161049 && bash tools/car-avd-up.sh --mock-vehicle` | `adb -s emulator-5572 emu screenrecord screenshot <路径>` |
-| **`e03`**（领克 E03 / 521） | `E03_high_arm64` | **5574**（`emulator-5574`） | Android 10 (API 29) ARM64，1920×1080 @240dpi | `cd /Users/roy/Documents/desktopapp/E03-Dolphin-AAOS29-share-20261212 && bash tools/e03-up.sh` | `adb -s emulator-5574 emu screenrecord screenshot <路径>` |
+- **独立工具链**：`../toolchain/`（Temurin JDK 17、Gradle 8.7、Android SDK API 29、`build-tools 34.0.0`、`apktool 3.0.3`），通过 `source ../env.sh` 激活，不污染系统全局 JDK。
+- **原厂桌面底座**：`oem-apks/e03/base.apk`（从实车提取的 E03 691 原厂 `ecarx.launcher3`，已加入 `.gitignore`）。
+- **自建 OTA 源**（默认域配置于 `targets/e03.env` 的 `OEM_UPDATE_HOST`）：
+  - 正式版：`https://<OEM_UPDATE_HOST>/oem-enhancer/e03/latest.json`
+  - 预览版：`https://<OEM_UPDATE_HOST>/oem-enhancer/e03/preview/latest.json`
+  - 云端壁纸：`https://<OEM_UPDATE_HOST>/cardesk/wallpapers.json`
+  - 自建云应用：`https://<OEM_UPDATE_HOST>/apks/apks.json`
 
-### 验证规范
-- **820A 目标**在 `Lynkco_820A_car15_arm64`（`emulator-5572`）上验证；
-- **E03 目标**在 `E03_high_arm64`（`emulator-5574`）上验证；
-- 改动涉及公共逻辑（如首页分栏、高德画中画、卡片增强、冷启动初始化、主题/壁纸等）时，**两台 AVD 都必须构建并实测**；
-- 判定标准：**真实截图 + logcat（无 FATAL/崩溃/关键报错）+ `dumpsys`/运行状态**，两套 AVD 均固定使用 `emu screenrecord screenshot` 截图（`screencap` 不可用）。
-
-## 2. 构建与安装命令
+## 2. 常用命令
 
 ```bash
-# 构建 820A 并安装到 emulator-5572
-bash tools/build-oem-enhanced-launcher.sh --target 820a --channel preview --out dist/test-820a.apk
-adb -s emulator-5572 install -r -d -g dist/test-820a.apk
+source ../env.sh
 
-# 构建 E03 并安装到 emulator-5574
-bash tools/build-oem-enhanced-launcher.sh --target e03 --channel preview --out dist/test-e03.apk
-adb -s emulator-5574 install -r -d -g dist/test-e03.apk
+# 构建正式版 & 复打包预览版
+bash tools/build-oem-enhanced-launcher.sh --target e03 --stable
+bash tools/build-oem-enhanced-launcher.sh --target e03 --preview --skip-build
+
+# 发布到自建 OTA（若切换 WiFi 后 SSH 复用卡住，先清理 ~/.ssh/cm-* 复用套接字）
+bash tools/publish_self_hosted.sh --target e03 --channel stable --apk dist/LynkScape-OEM-E03-521-<code>-stable.apk --notes "..."
+bash tools/publish_self_hosted.sh --target e03 --channel preview --apk dist/LynkScape-OEM-E03-521-<code>-preview.apk --notes "..."
+
+# ADB 覆盖安装（务必在驻车 P 档执行）
+adb install -r -d -g dist/LynkScape-OEM-E03-521-<code>-stable.apk
+
+# 拉取车机上报的诊断日志
+bash tools/pull_diag_logs.sh
 ```
+
+## 3. 硬性开发约束
+
+1. **行车安全第一**：严禁在用户行驶中执行 `adb install`、`kill`、`input` 等变更车机状态的命令；行驶中仅允许只读采集。
+2. **严禁修改 `CellLayout` 子 View 的 String `tag`**：原厂 `Workspace.mapOverItems()` 会强转子 View 的 `tag` 为 `ItemInfo`，自定义宿主严禁设置 String tag。
+3. **E03 信号口径约束**：
+   - 车身六门/盖走 `car_signal` 通道 `DoorSts2` 枚举（`0=Ukwn, 1=Opend, 2=Clsd`），不要用死值 VHAL 覆盖；
+   - 标准 VHAL `0x11400400 (GEAR_SELECTION)` 在 E03 上常年为 `status=2 (UNAVAILABLE)` 死值，挡位必须走 `EcarxSignals` + `CarSignalMath.resolveE03Gear`（`GearIndcn + DrvrDesDir + EpbLampReq + VehSpdLgtSafe/VehMtnStSafe`）；
+   - 平均油耗优先读 DIM 仪表盘 `FuCnsAvg (0x7356)`，其次 `PA_TS_TripAverageConsumption`（`PAFloatType`, `area=0x20000000`）。
+4. **敏感凭据不入库**：`../diag-upload.secret`、`oem-apks/`、`dist/` 严禁提交或打印到日志。
+5. **分支管理与许可**：`upstream-main` 跟踪上游原仓库，本地 E03 定制开发在 `main` 分支进行；须完整保留根目录 [LICENSE](LICENSE) 与原作者署名声明。

@@ -18,7 +18,6 @@ import com.cardesk.launcher.core.ImagePicker
 import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.Palettes
 import com.cardesk.launcher.core.Prefs
-import com.cardesk.launcher.core.ScheduledTask
 import com.cardesk.launcher.core.SceneQuickApps
 import com.cardesk.launcher.core.SceneQuickControls
 import com.cardesk.launcher.core.Skin
@@ -28,6 +27,8 @@ import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MusicController
 import com.cardesk.launcher.core.wallpaperstore.WallpaperKind
+import com.cardesk.launcher.oem.widgets.OemGlassPalette
+import com.cardesk.launcher.oem.widgets.OemThemeConfig
 import com.cardesk.launcher.ui.ImagePickerOverlay
 import com.cardesk.launcher.ui.SettingsOverlay
 import com.cardesk.launcher.ui.VideoPickerOverlay
@@ -36,8 +37,6 @@ import com.cardesk.launcher.ui.dialogs.DialogSheet
 import com.cardesk.launcher.ui.dialogs.RestartDialog
 import com.cardesk.launcher.ui.dialogs.SceneQuickAppsDialog
 import com.cardesk.launcher.ui.dialogs.SceneQuickControlsDialog
-import com.cardesk.launcher.ui.dialogs.TaskEditorDialog
-import com.cardesk.launcher.ui.dialogs.TaskListDialog
 import com.cardesk.launcher.ui.dialogs.UpdateDialog
 import com.cardesk.launcher.vehicle.VehicleController
 
@@ -54,6 +53,7 @@ class OemSettingsActivity : Activity() {
     private var settingsOverlay: SettingsOverlay? = null
     private var currentNight: Boolean = false
     private var launchedForDialogOnly: Boolean = false
+    private var currentBottomReservePx: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,6 +62,8 @@ class OemSettingsActivity : Activity() {
         OemCardEnhancer.restoreOemSystemBars(this)
 
         prefs = Prefs(applicationContext)
+        OemThemeConfig.ensureLoaded(applicationContext)
+        OemThemeConfig.reload(applicationContext)
         ensureBackendReady()
 
         currentNight = resolveInitialNight()
@@ -71,9 +73,13 @@ class OemSettingsActivity : Activity() {
         }
         setContentView(rootCanvas)
         rootCanvas.post {
-            launchedForDialogOnly = !intent?.getStringExtra(EXTRA_OPEN_DIALOG).isNullOrBlank()
-            mountSettingsOverlay()
-            openDialogFromIntent(intent)
+            val targetDialog = intent?.getStringExtra(EXTRA_OPEN_DIALOG)
+            launchedForDialogOnly = targetDialog == DIALOG_QUICK_APPS || targetDialog == DIALOG_QUICK_CONTROLS
+            val initialPage = if (targetDialog == DIALOG_DIAGNOSTICS) "diagnostics" else null
+            mountSettingsOverlay(initialPageKey = initialPage)
+            if (targetDialog != DIALOG_DIAGNOSTICS) {
+                openDialogFromIntent(intent)
+            }
         }
     }
 
@@ -81,15 +87,23 @@ class OemSettingsActivity : Activity() {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
-        launchedForDialogOnly = !intent.getStringExtra(EXTRA_OPEN_DIALOG).isNullOrBlank()
-        rootCanvas.post { openDialogFromIntent(intent) }
+        val targetDialog = intent.getStringExtra(EXTRA_OPEN_DIALOG)
+        launchedForDialogOnly = targetDialog == DIALOG_QUICK_APPS || targetDialog == DIALOG_QUICK_CONTROLS
+        rootCanvas.post {
+            if (targetDialog.isNullOrBlank() && settingsOverlay?.currentPageKey() == "diagnostics") {
+                settingsOverlay?.showPageKey("appearance")
+            } else {
+                openDialogFromIntent(intent)
+            }
+        }
     }
 
-    /** 长按桌面「快捷应用 / 快捷车控」卡片时直接弹出对应的编辑面板。 */
+    /** 长按桌面「快捷应用 / 快捷车控」卡片时直接弹出对应面板，或跳转至指定设置页。 */
     private fun openDialogFromIntent(intent: Intent?) {
         when (intent?.getStringExtra(EXTRA_OPEN_DIALOG)) {
             DIALOG_QUICK_APPS -> showSceneQuickAppsDialog(resolvePalette())
             DIALOG_QUICK_CONTROLS -> showSceneQuickControlsDialog(resolvePalette())
+            DIALOG_DIAGNOSTICS -> settingsOverlay?.showPageKey("diagnostics")
         }
     }
 
@@ -105,25 +119,32 @@ class OemSettingsActivity : Activity() {
             Configuration.UI_MODE_NIGHT_YES
         if (newNight != currentNight) {
             val prevKey = settingsOverlay?.currentPageKey()
+            val prevTabs = settingsOverlay?.snapshotSubTabs()
             currentNight = newNight
             applyStatusBarTheme(currentNight)
-            mountSettingsOverlay(prevKey)
+            mountSettingsOverlay(prevKey, prevTabs)
         }
     }
 
     private fun applyStatusBarTheme(night: Boolean) {
         runCatching {
+            val g = OemGlassPalette.of(night)
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             @Suppress("DEPRECATION")
-            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
-            window.statusBarColor = if (night) 0xFF0A1018.toInt() else 0xFFECF3FA.toInt()
+            window.clearFlags(
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                    WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION,
+            )
+            window.statusBarColor = g.canvasBg
+            window.navigationBarColor = g.canvasBg
             @Suppress("DEPRECATION")
             val vis = window.decorView.systemUiVisibility
+            val lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = if (night) {
-                vis and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+                vis and lightFlags.inv()
             } else {
-                vis or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                vis or lightFlags
             }
         }
     }
@@ -132,13 +153,26 @@ class OemSettingsActivity : Activity() {
         val top = rootCanvas.childCount
         if (top > 1) {
             val child = rootCanvas.getChildAt(top - 1)
-            if (child is DialogSheet) {
-                closeDialog(child)
-                if (launchedForDialogOnly && rootCanvas.childCount <= 1) {
-                    finish()
+            when (child) {
+                is DialogSheet -> {
+                    closeDialog(child)
+                    if (launchedForDialogOnly && rootCanvas.childCount <= 2) {
+                        finish()
+                    }
+                    return
                 }
-                return
+                is ImagePickerOverlay -> {
+                    child.hide()
+                    return
+                }
+                is VideoPickerOverlay -> {
+                    child.hide()
+                    return
+                }
             }
+        }
+        if (settingsOverlay?.handleBackPress() == true) {
+            return
         }
         finish()
     }
@@ -163,15 +197,7 @@ class OemSettingsActivity : Activity() {
                     return
                 }
                 val night = requestCode == REQ_PICK_VIDEO_NIGHT
-                val ok = VideoWallpaper.importFromUri(applicationContext, uri, night = night)
-                if (ok) {
-                    prefs.videoWallpaperEnabled = true
-                    OemCardEnhancer.refreshWallpaperAndCards()
-                    Toast.makeText(this, if (night) "夜间动态壁纸已导入" else "动态壁纸已导入", Toast.LENGTH_SHORT).show()
-                    settingsOverlay?.refreshWallpaperPage() ?: mountSettingsOverlay()
-                } else {
-                    Toast.makeText(this, "导入动态壁纸失败", Toast.LENGTH_SHORT).show()
-                }
+                importVideoUriAsync(uri, night)
             }
         }
     }
@@ -181,33 +207,31 @@ class OemSettingsActivity : Activity() {
             OemKeepAliveService.ensureStarted(applicationContext)
             VehicleController.init(applicationContext, prefs)
             MusicController.get().retain(applicationContext, "OemSettingsActivity")
-            // 氛围灯开关就在这个设置页里：通道没接上的话，开关打开也写不到车机。
-            OemCardEnhancer.ensureAmbientStarted(applicationContext)
             OemDayNightController.start(applicationContext)
         }
     }
 
-    private fun createBackdropDrawable(night: Boolean): GradientDrawable =
-        GradientDrawable(
+    private fun createBackdropDrawable(night: Boolean): GradientDrawable {
+        val g = OemGlassPalette.of(night)
+        return GradientDrawable(
             GradientDrawable.Orientation.BL_TR,
-            if (night) {
-                intArrayOf(0xFF0A1018.toInt(), 0xFF0F1B24.toInt(), 0xFF0B272B.toInt())
-            } else {
-                intArrayOf(0xFFECF3FA.toInt(), 0xFFE4F2F6.toInt(), 0xFFCFECE7.toInt())
-            },
+            intArrayOf(g.canvasBg, g.canvasBgEnd),
         )
+    }
 
     private fun resolveInitialNight(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
 
     private fun resolvePalette(): Palette {
-        val base = if (currentNight) Palettes.night else Palettes.day
-        val accent = prefs.accentColor
-        return if (accent != 0) base.copy(accent = accent) else base
+        OemThemeConfig.ensureLoaded(applicationContext)
+        return OemGlassPalette.of(currentNight).toCorePalette()
     }
 
-    private fun mountSettingsOverlay(initialPageKey: String? = null) {
+    private fun mountSettingsOverlay(
+        initialPageKey: String? = null,
+        initialSubTabs: Map<String, Int>? = null,
+    ) {
         val pal = resolvePalette()
         val cardPal = CardStyle.apply(
             base = pal,
@@ -229,6 +253,8 @@ class OemSettingsActivity : Activity() {
         val uniformScale = (canvasW / Design.W).coerceAtLeast(0.1f)
         val effectiveDesignH = canvasH / uniformScale
         val dynamicReserve = (Design.H - effectiveDesignH).coerceIn(0f, Design.H / 2f)
+        currentBottomReservePx = dynamicReserve.toInt()
+        DialogSheet.defaultBottomReservePx = currentBottomReservePx
 
         val overlay = SettingsOverlay(
             context = this,
@@ -244,6 +270,12 @@ class OemSettingsActivity : Activity() {
             OemDayNightController.onConfigChanged(applicationContext)
             OemCardEnhancer.refreshWallpaperAndCards()
         }
+        overlay.onThemeOrStyleChanged = {
+            val prevKey = settingsOverlay?.currentPageKey()
+            val prevTabs = settingsOverlay?.snapshotSubTabs()
+            OemCardEnhancer.refreshWallpaperAndCards()
+            mountSettingsOverlay(prevKey, prevTabs)
+        }
         overlay.onToggleDayNight = {
             val targetNight = OemDayNightController.toggleGlobalNow(applicationContext)
             Toast.makeText(
@@ -255,9 +287,10 @@ class OemSettingsActivity : Activity() {
             rootCanvas.postDelayed({
                 if (!isFinishing && currentNight != targetNight) {
                     val prevKey = settingsOverlay?.currentPageKey()
+                    val prevTabs = settingsOverlay?.snapshotSubTabs()
                     currentNight = targetNight
                     applyStatusBarTheme(currentNight)
-                    mountSettingsOverlay(prevKey)
+                    mountSettingsOverlay(prevKey, prevTabs)
                 }
             }, 350L)
         }
@@ -266,11 +299,6 @@ class OemSettingsActivity : Activity() {
             prefs.musicSource = id
             MusicController.get().onDefaultMediaSourceChanged(id)
         }
-        overlay.onVehicleSource = {
-            VehicleController.reconnect(applicationContext, prefs)
-        }
-        overlay.onShowTasks = { showTasksDialog(pal) }
-        overlay.onEditTask = { task -> showTaskEditorDialog(pal, task) }
         overlay.onShowClusterLyricColor = { slot -> showClusterColorPicker(pal, slot) }
         overlay.onShowUpdate = {
             val dialog = UpdateDialog(this, pal, channel = prefs.updateChannel)
@@ -358,6 +386,7 @@ class OemSettingsActivity : Activity() {
         overlay.onVideoWallpaperChange = { on ->
             prefs.videoWallpaperEnabled = on
             OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
             Toast.makeText(this, if (on) "动态壁纸已启用" else "动态壁纸已关闭", Toast.LENGTH_SHORT).show()
         }
         overlay.onImportVideoWallpaper = { startVideoImport(night = false, preferInApp = false) }
@@ -366,6 +395,7 @@ class OemSettingsActivity : Activity() {
             VideoWallpaper.delete(applicationContext)
             if (!VideoWallpaper.has(applicationContext)) prefs.videoWallpaperEnabled = false
             OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
         }
         overlay.onImportNightVideoWallpaper = { startVideoImport(night = true, preferInApp = false) }
         overlay.onPickNightVideoWallpaper = { startVideoImport(night = true, preferInApp = true) }
@@ -373,6 +403,7 @@ class OemSettingsActivity : Activity() {
             VideoWallpaper.deleteNight(applicationContext)
             if (!VideoWallpaper.has(applicationContext)) prefs.videoWallpaperEnabled = false
             OemCardEnhancer.refreshWallpaperAndCards()
+            settingsOverlay?.refreshWallpaperPage()
         }
         overlay.onOnlineWallpaperApplied = { kind, _ ->
             when (kind) {
@@ -392,8 +423,12 @@ class OemSettingsActivity : Activity() {
 
         // ---- 中央歌词回调 ----
         overlay.onSceneLyricChanged = { OemCardEnhancer.refreshWallpaperAndCards() }
+        overlay.lyricPreviewLines = { layout -> previewLyricLines(layout) }
 
-        if (!initialPageKey.isNullOrBlank()) {
+        overlay.restoreSubTabs(initialSubTabs)
+        if (!initialPageKey.isNullOrBlank() &&
+            (initialPageKey != overlay.currentPageKey() || !initialSubTabs.isNullOrEmpty())
+        ) {
             overlay.showPageKey(initialPageKey)
         }
         settingsOverlay = overlay
@@ -433,6 +468,8 @@ class OemSettingsActivity : Activity() {
     private fun openInAppImagePicker(night: Boolean) {
         ensureStoragePermission()
         val overlay = ImagePickerOverlay(this, multiSelect = true).apply {
+            bottomReservePx = currentBottomReservePx
+            onDismiss = { rootCanvas.removeView(this) }
             onPickMultiple = { items ->
                 rootCanvas.removeView(this)
                 importImageFilesAsync(items.map { java.io.File(it.path) }, night)
@@ -545,17 +582,11 @@ class OemSettingsActivity : Activity() {
     private fun openInAppVideoPicker(night: Boolean) {
         ensureStoragePermission()
         val overlay = VideoPickerOverlay(this).apply {
+            bottomReservePx = currentBottomReservePx
+            onDismiss = { rootCanvas.removeView(this) }
             onPick = { item ->
                 rootCanvas.removeView(this)
-                val ok = VideoWallpaper.importFromUri(applicationContext, android.net.Uri.fromFile(java.io.File(item.path)), night = night)
-                if (ok) {
-                    prefs.videoWallpaperEnabled = true
-                    OemCardEnhancer.refreshWallpaperAndCards()
-                    Toast.makeText(this@OemSettingsActivity, if (night) "夜间动态壁纸已导入" else "动态壁纸已导入", Toast.LENGTH_SHORT).show()
-                    settingsOverlay?.refreshWallpaperPage()
-                } else {
-                    Toast.makeText(this@OemSettingsActivity, "导入动态壁纸失败", Toast.LENGTH_SHORT).show()
-                }
+                importVideoUriAsync(android.net.Uri.fromFile(java.io.File(item.path)), night)
             }
             onUseSystemPicker = {
                 rootCanvas.removeView(this)
@@ -584,6 +615,46 @@ class OemSettingsActivity : Activity() {
         overlay.show()
     }
 
+    private fun importVideoUriAsync(uri: android.net.Uri, night: Boolean) {
+        Toast.makeText(this, "正在导入动态壁纸…", Toast.LENGTH_SHORT).show()
+        val appCtx = applicationContext
+        Thread({
+            val ok = VideoWallpaper.importFromUri(appCtx, uri, night = night)
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                if (ok) {
+                    prefs.videoWallpaperEnabled = true
+                    OemCardEnhancer.refreshWallpaperAndCards()
+                    Toast.makeText(this, if (night) "夜间动态壁纸已导入" else "动态壁纸已导入", Toast.LENGTH_SHORT).show()
+                    settingsOverlay?.refreshWallpaperPage()
+                } else {
+                    Toast.makeText(this, "导入动态壁纸失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, "cardesk-video-import").start()
+    }
+
+    private fun previewLyricLines(layout: com.cardesk.launcher.core.media.LyricLayout): List<String>? {
+        val mc = MusicController.get()
+        val tl = mc.lyric
+        if (tl != null && !tl.isEmpty) {
+            val pos = mc.track?.positionMs ?: 0L
+            val idx = tl.indexAt(pos).coerceIn(0, tl.lines.lastIndex)
+            val cur = tl.lines[idx].text.takeIf { it.isNotBlank() } ?: return null
+            val prev = tl.lines.getOrNull(idx - 1)?.text.orEmpty()
+            val next = tl.lines.getOrNull(idx + 1)?.text.orEmpty()
+            return when (layout) {
+                com.cardesk.launcher.core.media.LyricLayout.KTV -> listOf(cur, next.ifBlank { prev })
+                else -> listOf(prev, cur, next)
+            }
+        }
+        val single = mc.lyricState.takeIf { it.isNotBlank() && it != "暂无歌词" } ?: return null
+        return when (layout) {
+            com.cardesk.launcher.core.media.LyricLayout.KTV -> listOf(single, "")
+            else -> listOf("", single, "")
+        }
+    }
+
     private fun ensureStoragePermission() {
         if (android.os.Build.VERSION.SDK_INT >= 23) {
             val perm = android.Manifest.permission.READ_EXTERNAL_STORAGE
@@ -610,6 +681,7 @@ class OemSettingsActivity : Activity() {
     }
 
     private fun showDialog(dialog: DialogSheet) {
+        dialog.bottomReservePx = currentBottomReservePx
         rootCanvas.addView(
             dialog,
             FrameLayout.LayoutParams(
@@ -621,28 +693,9 @@ class OemSettingsActivity : Activity() {
     }
 
     private fun closeDialog(dialog: DialogSheet) {
-        rootCanvas.removeView(dialog)
-    }
-
-    private fun showTasksDialog(pal: Palette) {
-        val dialog = TaskListDialog(this, pal, prefs)
-        dialog.onClose = { closeDialog(dialog) }
-        dialog.onEdit = { task ->
-            closeDialog(dialog)
-            showTaskEditorDialog(pal, task)
+        dialog.dismissAnimated {
+            rootCanvas.removeView(dialog)
         }
-        dialog.onChange = { }
-        showDialog(dialog)
-    }
-
-    private fun showTaskEditorDialog(pal: Palette, existing: ScheduledTask?) {
-        val dialog = TaskEditorDialog(this, pal, prefs, existing)
-        dialog.onClose = { closeDialog(dialog) }
-        dialog.onSaved = {
-            closeDialog(dialog)
-            mountSettingsOverlay()
-        }
-        showDialog(dialog)
     }
 
     private fun showClusterColorPicker(pal: Palette, slot: Int) {
@@ -661,7 +714,7 @@ class OemSettingsActivity : Activity() {
             else prefs.clusterLyricSubColor = color
             closeDialog(dialog)
             applyLiveSettings()
-            mountSettingsOverlay()
+            settingsOverlay?.refreshLyricPage()
         }
         showDialog(dialog)
     }
@@ -716,6 +769,7 @@ class OemSettingsActivity : Activity() {
         const val EXTRA_OPEN_DIALOG = "cardesk_open_dialog"
         const val DIALOG_QUICK_APPS = "quick_apps"
         const val DIALOG_QUICK_CONTROLS = "quick_controls"
+        const val DIALOG_DIAGNOSTICS = "diagnostics"
 
         private const val REQ_PICK_IMG_DAY = 9101
         private const val REQ_PICK_IMG_NIGHT = 9102

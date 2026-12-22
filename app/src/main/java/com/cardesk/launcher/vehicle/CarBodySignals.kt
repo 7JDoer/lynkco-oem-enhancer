@@ -82,6 +82,20 @@ object CarBodySignals {
 
     private val MCU_DOOR_PATTERN = Regex("""(?:VPAVM_Byte([5678])=|HoodSts:)([12])""")
 
+    /** E03 VHAL 挡位缓存（AOSP `GEAR_SELECTION` 0x11400400 / `CURRENT_GEAR` 0x11400401）。 */
+    private const val GEAR_CACHE_MS = 1_000L
+    @Volatile
+    private var gearCache: Char? = null
+    @Volatile
+    private var gearCacheAt = 0L
+    @Volatile
+    private var gearNextTryAt = 0L
+    @Volatile
+    private var gearSubscribedGen = -1
+    @Volatile
+    private var gearSubNextTryAt = 0L
+    private var lastLoggedVhalGear: String? = null
+
     /** E03 MCU 事件流解析出的车身开闭状态（下标 0..4 = FL/FR/RL/RR/Hood，true=关 / false=开 / null=未上报）。 */
     private val e03McuBodyLock = Any()
     private val e03McuBodyState = arrayOfNulls<Boolean>(5)
@@ -182,6 +196,11 @@ object CarBodySignals {
         e03RangeNextTryAt = 0L
         e03McuSubscribedGen = -1
         e03McuNextTryAt = 0L
+        gearCache = null
+        gearCacheAt = 0L
+        gearNextTryAt = 0L
+        gearSubscribedGen = -1
+        gearSubNextTryAt = 0L
         synchronized(e03McuBodyLock) {
             e03McuBodyState.fill(null)
         }
@@ -328,6 +347,70 @@ object CarBodySignals {
         if (changed) {
             VehicleSignalSampler.requestImmediateRefresh()
         }
+    }
+
+    /**
+     * 读取标准 AOSP VHAL 挡位（优先 `GEAR_SELECTION` `0x11400400`，兜底 `CURRENT_GEAR` `0x11400401`），
+     * 并订阅 `GEAR_SELECTION` 事件回调实现换挡秒级刷新。
+     *
+     * 实车验证（E03 691 固件）：P 挡时 `0x11400400=4`、`0x11400401=4`（标准 `VehicleGear` 位掩码：
+     * `4=P`、`2=R`、`1=N`、`8=D`、`0x10..0x2000=1..9挡`），彻底规避 `DrvrDesDir=3` 把 P 挡误报为 N 挡的问题。
+     */
+    fun readGearChar(): Char? {
+        ensureGearCallbackSubscribed()
+        val now = System.currentTimeMillis()
+        val cached = gearCache
+        if (cached != null && now - gearCacheAt < GEAR_CACHE_MS) return cached
+        if (now < gearNextTryAt) return null
+        if (!CarProperties.isAvailable()) return null
+        for (propId in intArrayOf(VehicleIds.GEAR_SELECTION, VehicleIds.CURRENT_GEAR)) {
+            val raw = CarProperties.readInt(propId, 0) ?: continue
+            val gear = decodeVehicleGear(raw) ?: continue
+            val sig = "0x%08X=%d->%c".format(propId, raw, gear)
+            if (sig != lastLoggedVhalGear) {
+                lastLoggedVhalGear = sig
+                Logx.i(LogTags.SIGNAL, "VHAL 挡位更新", "prop" to "0x%08X".format(propId), "raw" to raw, "gear" to gear)
+            }
+            gearCache = gear
+            gearCacheAt = now
+            return gear
+        }
+        gearNextTryAt = now + UNSUPPORTED_RETRY_MS
+        return null
+    }
+
+    private fun ensureGearCallbackSubscribed() {
+        val gen = CarProperties.managerAGeneration()
+        if (gearSubscribedGen == gen) return
+        if (!CarProperties.hasManagerA()) return
+        val now = System.currentTimeMillis()
+        if (now < gearSubNextTryAt) return
+        val ok = CarProperties.registerPropertyCallback(VehicleIds.GEAR_SELECTION, 0f) { raw ->
+            val intVal = (raw as? Number)?.toInt() ?: return@registerPropertyCallback
+            val gear = decodeVehicleGear(intVal) ?: return@registerPropertyCallback
+            val prev = gearCache
+            gearCache = gear
+            gearCacheAt = System.currentTimeMillis()
+            if (prev != gear) {
+                Logx.i(LogTags.SIGNAL, "VHAL 挡位回调变化", "from" to (prev?.toString() ?: "未知"), "to" to gear, "raw" to intVal)
+                VehicleSignalSampler.requestImmediateRefresh()
+            }
+        }
+        if (ok) {
+            gearSubscribedGen = gen
+        } else {
+            gearSubNextTryAt = now + UNSUPPORTED_RETRY_MS
+        }
+    }
+
+    /** AOSP `VehicleGear` 位掩码归一化（4=P, 2=R, 1=N, 8=D, 0x10..0x2000=前进1..9挡）。 */
+    private fun decodeVehicleGear(raw: Int): Char? = when {
+        raw == 4 -> 'P'
+        raw == 2 -> 'R'
+        raw == 1 -> 'N'
+        raw == 8 -> 'D'
+        (raw and 0x3FF0) != 0 -> 'D'
+        else -> null
     }
 
     /**

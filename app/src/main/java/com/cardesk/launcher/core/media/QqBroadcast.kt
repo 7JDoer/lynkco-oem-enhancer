@@ -306,6 +306,8 @@ object QqBroadcast {
         val durationMs: Long,
         /** 播放位置（ms，`curr_time`）。 */
         val positionMs: Long,
+        /** 本条广播 JSON 是否明确包含 `curr_time` 字段（避免 `update_song`/`update_lyric` 缺省 0 覆盖正在播放的进度）。 */
+        val hasPosition: Boolean = false,
         /** 播放态（`state`；-1 = 这条广播里没有）。 */
         val state: Int,
         /** LRC 歌词原文（`lyric`）。 */
@@ -347,6 +349,9 @@ object QqBroadcast {
         /** 是否已收藏（`favoriteKnown` 为 false 时返回 false，别拿它当状态用）。 */
         val favorited: Boolean get() = favorite == 1
 
+        /** 播放态是否明确存在于本条广播（-1 = 未携带，不能据此覆写正在播放的状态）。 */
+        val hasState: Boolean get() = state >= 0
+
         /** 播放态是不是「在放」（缓冲中也算 —— 用户按了暂停就是想停）。 */
         val playing: Boolean get() = state == STATE_PLAYING || state == STATE_BUFFERING
     }
@@ -370,6 +375,7 @@ object QqBroadcast {
             album = JsonLite.str(data, "key_album"),
             durationMs = JsonLite.long(data, "total_time", 0L),
             positionMs = JsonLite.long(data, "curr_time", 0L),
+            hasPosition = data.containsKey("curr_time"),
             state = if (data.containsKey("state")) JsonLite.long(data, "state", -1L).toInt() else -1,
             lyric = JsonLite.str(data, "lyric"),
             favorite = if (data.containsKey("key_is_fav")) {

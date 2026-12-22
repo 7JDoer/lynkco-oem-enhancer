@@ -39,6 +39,19 @@ object TripSignals {
     const val PROP_TRIP2_TIME = 560992362
 
     /**
+     * 领克 E03（691/512）实车 `dumpsys car_service` 实测的 `PA_TS_*` 属性 ID：
+     * - `PA_TS_TripAverageConsumption` = 561021972 (0x21708314) — 表显平均油耗（L/100km）
+     * - `PA_TS_OdometerTripMeter2`     = 561021970 (0x21708312) — 行程 2 里程（km）
+     * - `PA_TS_EDT_time2`              = 561021969 (0x21708311) — 行程 2 时长（HH:mm）
+     */
+    const val PROP_E03_AVG_FUEL = 561021972
+    const val PROP_E03_TRIP2_DISTANCE = 561021970
+    const val PROP_E03_TRIP2_TIME = 561021969
+
+    @Volatile
+    private var loggedE03AvgOnce = false
+
+    /**
      * 行程2 复位（事件属性）：`GeelyProto.ManualResetTripValues`，
      * 文档里 0 = 未触发 / 1 = 触发。写入走 [CarProperties.writeInt]。
      */
@@ -84,10 +97,19 @@ object TripSignals {
     fun readTrip1(): Trip1? {
         val distance = readIntProp(PROP_TRIP1_DISTANCE)
         val time = readIntProp(PROP_TRIP1_TIME)
-        val avg = readDoubleProp(PROP_AVG_FUEL)
+        val avg = readE03FirstDoubleProp(PROP_E03_AVG_FUEL, PROP_AVG_FUEL)
         if (distance == null && time == null && avg == null) return null
         val meters = distance?.value?.toDouble()?.let { raw ->
             if (distance.format == 1) raw * YARDS_TO_METERS else raw
+        }
+        if (avg != null && !loggedE03AvgOnce) {
+            loggedE03AvgOnce = true
+            Logx.i(
+                LogTags.SIGNAL,
+                "VHAL 表显平均油耗就绪",
+                "avgFuelL100" to avg.value,
+                "via" to avg.via,
+            )
         }
         Logx.d(
             LogTags.VEHICLE,
@@ -101,6 +123,13 @@ object TripSignals {
             "avgVia" to (avg?.via ?: "-"),
         )
         return Trip1(meters?.div(1000.0), time?.value, avg?.value)
+    }
+
+    private fun readE03FirstDoubleProp(e03PropId: Int, legacyPropId: Int): DoubleProp? {
+        readDoubleProp(e03PropId)?.let { prop ->
+            if (prop.value > 0.0) return DoubleProp(prop.value, "E03:${prop.via}")
+        }
+        return readDoubleProp(legacyPropId)
     }
 
     /** 一条整数属性的读取结果（值 + 生效通道 + 线格式）。 */
@@ -166,12 +195,12 @@ object TripSignals {
         return listOf(PROP_TRIP1_DISTANCE, PROP_TRIP1_TIME, PROP_AVG_FUEL).joinToString("; ") { one(it) }
     }
 
-    /** 读行程2 的兜底值（ITripData 读不到时用）。 */
+    /** 读行程2 的兜底值（ITripData 读不到时用，优先 E03 真实 PA_TS_* 属性 ID）。 */
     fun readTrip2(): Trip2? {
-        val distance = readProp(PROP_TRIP2_DISTANCE)
-        val time = readProp(PROP_TRIP2_TIME)
-        val avg = readProp(PROP_AVG_FUEL)
-        if (distance == null && time == null) return null
+        val distance = readProp(PROP_E03_TRIP2_DISTANCE) ?: readProp(PROP_TRIP2_DISTANCE)
+        val time = readProp(PROP_E03_TRIP2_TIME) ?: readProp(PROP_TRIP2_TIME)
+        val avg = readProp(PROP_E03_AVG_FUEL) ?: readProp(PROP_AVG_FUEL)
+        if (distance == null && time == null && avg == null) return null
         return Trip2(
             distanceKm = distance?.doubleData(),
             durationMs = parseHourMinuteMs(time?.stringData),
@@ -194,11 +223,17 @@ object TripSignals {
         return (h * 60L + m) * 60_000L
     }
 
-    /** 读一条属性并按 `PublicAttrValue` 校验可用性。 */
+    /** E03 VHAL `PA_TS_*` 属性实车区域号（`zone: 0x20000000`）。 */
+    private const val E03_PA_AREA_ID = 0x20000000
+
+    /** 读一条属性并按 `PublicAttrValue` 校验可用性（兼容 area 0 与 E03 area `0x20000000`）。 */
     private fun readProp(propId: Int): PublicAttrValue? {
-        val bytes = CarProperties.readBytesWithStatus(propId, 0).bytes ?: return null
-        val parsed = PublicAttrValue.parse(bytes) ?: return null
-        return if (parsed.active()) parsed else null
+        for (area in intArrayOf(0, E03_PA_AREA_ID)) {
+            val bytes = CarProperties.readBytesWithStatus(propId, area).bytes ?: continue
+            val parsed = PublicAttrValue.parse(bytes) ?: continue
+            if (parsed.active()) return parsed
+        }
+        return null
     }
 
     /** 文档里 `TsTripDistanceFormat`：0 = 米，1 = 码。 */

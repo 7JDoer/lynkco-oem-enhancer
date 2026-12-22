@@ -1,37 +1,22 @@
 package com.cardesk.launcher.core.media
 
+import com.cardesk.launcher.oem.widgets.OemColorTheme
+import com.cardesk.launcher.oem.widgets.OemThemeConfig
+
 /**
- * 首页中央大字歌词的**固定白绿配色**。
- *
- * ## 为什么固定
- *
- * 这块字直接压在壁纸上。之前的取色方式有两处会「猜错」：
- * - 衬句按壁纸中部亮度取墨色（见 [com.cardesk.launcher.core.WallpaperContrast]）：
- *   壁纸是照片时，整块区域的平均亮度代表不了字形背后那一小块底色，
- *   于是同一句歌词会在换壁纸 / 划到另一张图后忽深忽浅；
- * - 当前句已唱部分用主题强调色：换主题、换封面、切日夜，颜色都会跟着漂。
- *
- * 用户要的是**稳定的白绿**：哪句在唱、唱到第几个字，一眼能认出来，
- * 不该因为壁纸、封面、主题或日夜变化。所以这里把颜色钉死，
- * 桌面绘制和设置页预览都只读这一份，避免两处各写一套后再次漂移。
- *
- * ## 色值（ARGB）
- *
- * | 用途 | ARGB | 说明 |
- * | --- | --- | --- |
- * | 已唱 / 当前句逐字 | `0xFF35E0A1` | 薄荷翠绿；在深色底上对比度约 12.3:1 |
- * | 当前句未唱 | `0xFFFFFFFF` | 纯白，和绿色形成「唱到 / 没唱到」的分界 |
- * | 相邻衬句（[LyricSizeTier.NEAR]） | `0xFFEAF6F1` | 高对比柔白，带一点绿调，不抢当前句 |
- * | 更远衬句（[LyricSizeTier.FAR]） | `0xFFD6E7E0` | 再压一档的柔白（当前布局未用到，留给更长的布局） |
- *
- * 白 / 亮绿在浅色壁纸上本身对比度有限，所以正文统一加一层柔和的暗影：
- * `0x99000000`、半径 8px、下移 2px。只做「托底」，不做发光 ——
- * 夜里不会刺眼，浅色壁纸上字缘也不会糊掉。
+ * 首页中央大字歌词的高对比主题协调配色（白底托影 + 跟随 4 套主题的高亮度强调色）。
  */
 object CenterLyricPalette {
 
-    /** 已唱到 / 当前句的逐字高亮色（薄荷翠绿）。 */
-    const val ACTIVE: Int = 0xFF35E0A1.toInt()
+    /** 已唱到 / 当前句的逐字高亮色：跟随当前主题，但固定使用面向壁纸的高亮度柔和色相，避免暗沉或突兀撞色。 */
+    val ACTIVE: Int
+        get() = when (OemThemeConfig.theme) {
+            OemColorTheme.COBALT -> 0xFF8AB8FF.toInt()
+            OemColorTheme.EMBER -> 0xFFFF9B6A.toInt()
+            OemColorTheme.WARM -> 0xFFFFD37A.toInt()
+            OemColorTheme.MUSE -> 0xFFC7B8FF.toInt()
+            OemColorTheme.VOLT -> 0xFF69F899.toInt()
+        }
 
     /** 当前句还没唱到的部分（纯白）。 */
     const val INACTIVE: Int = 0xFFFFFFFF.toInt()

@@ -1,19 +1,22 @@
 package com.cardesk.launcher.ui.dialogs
 
 import android.content.Context
+import android.text.TextUtils
 import android.view.Gravity
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
+import android.widget.Toast
 import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SceneQuickApps
-import com.cardesk.launcher.core.Skin
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
+import com.cardesk.launcher.oem.widgets.oemCardBg
+import com.cardesk.launcher.oem.widgets.oemDp
 import com.cardesk.launcher.ui.Ui
 import com.cardesk.launcher.ui.anim.Motion
-import com.cardesk.launcher.ui.pressFeedback
 
 /**
  * 桌面「快捷应用」卡片配置面板：
@@ -23,10 +26,9 @@ class SceneQuickAppsDialog(
     context: Context,
     pal: Palette,
     private val store: SceneQuickApps.Store,
-    /** 当前卡片展示中的默认包名列表（未自定义过时用于预览初态）。 */
-    defaultPkgs: List<String> = emptyList(),
+    private val defaultPkgs: List<String> = emptyList(),
     focusSlot: Int = -1,
-) : DialogSheet(context, pal, 1120, 740, "桌面快捷应用", 400, 170) {
+) : DialogSheet(context, pal, 1120, 680, "桌面快捷应用", 400, 140) {
 
     var onRequestPicker: ((slotIndex: Int, currentPkg: String) -> Unit)? = null
     var onChanged: (() -> Unit)? = null
@@ -103,9 +105,11 @@ class SceneQuickAppsDialog(
 
     private fun resetDefault() {
         store.resetDefault()
+        slots = SceneQuickApps.normalize(defaultPkgs)
         Logx.event(LogTags.SETTING, "桌面快捷应用恢复默认")
         onChanged?.invoke()
-        onClose?.invoke()
+        Toast.makeText(context, "已恢复默认快捷应用", Toast.LENGTH_SHORT).show()
+        render(-1)
     }
 
     private fun render(focus: Int) {
@@ -114,14 +118,14 @@ class SceneQuickAppsDialog(
         for (i in 0 until SceneQuickApps.SLOTS) {
             val row = buildRow(i, focus)
             rows.add(row)
-            place(row, 40, 152 + i * 104, panelWidth - 80, 88)
+            place(row, 40, 148 + i * 98, panelWidth - 80, 86)
             if (isAttachedToWindow && lastSlots.getOrNull(i) != slots.getOrNull(i)) {
                 Motion.revealStagger(row, i)
             }
         }
         lastSlots = slots
 
-        val footY = 152 + SceneQuickApps.SLOTS * 104 + 24
+        val footY = 148 + SceneQuickApps.SLOTS * 98 + 20
         body.removeView(clearAllButton)
         body.removeView(resetDefaultButton)
         place(clearAllButton, 40, footY, 180, 56)
@@ -131,10 +135,12 @@ class SceneQuickAppsDialog(
     private fun buildRow(index: Int, focus: Int): FrameLayout {
         val pkg = slots.getOrElse(index) { "" }
         val label = appLabel(pkg)
+        val gp = glassPal
+        val rowRadius = oemDp(context, gp.tileRadiusDp)
         return FrameLayout(context).apply {
-            background = Ui.round(pal.surfaceSoft, 18f, 1f, if (index == focus) pal.accent else Skin.NAV_STROKE)
+            background = oemCardBg(context, gp.softBg, if (index == focus) gp.accent else gp.border, rowRadius)
             isClickable = true
-            pressFeedback()
+            oemAttachTactilePress(this)
             setOnClickListener {
                 Logx.event(LogTags.SETTING, "打开桌面快捷应用选择器", "slot" to index, "current" to pkg)
                 onRequestPicker?.invoke(index, pkg)
@@ -142,32 +148,39 @@ class SceneQuickAppsDialog(
 
             val iconBox = FrameLayout(context)
             if (pkg.isNotEmpty()) {
-                val icon = appIcon(pkg)
-                if (icon != null) {
+                if (SceneQuickApps.isVirtualShortcut(pkg)) {
+                    iconBox.background = oemCardBg(context, gp.accentSoft, gp.accentBorder, rowRadius)
                     iconBox.addView(
-                        ImageView(context).apply {
-                            scaleType = ImageView.ScaleType.FIT_CENTER
-                            setImageDrawable(icon)
-                        },
-                        FrameLayout.LayoutParams(56, 56, Gravity.CENTER),
-                    )
-                } else {
-                    iconBox.background = Ui.round(pal.surfaceSoft, 18f)
-                    iconBox.addView(
-                        Ui.text(context, label.take(1), 26f, pal.textDim).apply { gravity = Gravity.CENTER },
+                        Ui.text(context, "BT", 22f, gp.accent, bold = true).apply { gravity = Gravity.CENTER },
                         FrameLayout.LayoutParams(56, 56),
                     )
+                } else {
+                    val icon = appIcon(pkg)
+                    if (icon != null) {
+                        iconBox.addView(
+                            ImageView(context).apply {
+                                scaleType = ImageView.ScaleType.FIT_CENTER
+                                setImageDrawable(icon)
+                            },
+                            FrameLayout.LayoutParams(56, 56, Gravity.CENTER),
+                        )
+                    } else {
+                        iconBox.background = oemCardBg(context, gp.cardBg, gp.border, rowRadius)
+                        iconBox.addView(
+                            Ui.text(context, label.take(1), 26f, gp.textSub).apply { gravity = Gravity.CENTER },
+                            FrameLayout.LayoutParams(56, 56),
+                        )
+                    }
                 }
             } else {
-                iconBox.background = Ui.round(pal.surfaceSoft, 18f)
+                iconBox.background = oemCardBg(context, gp.cardBg, gp.border, rowRadius)
                 iconBox.addView(
-                    Ui.text(context, "+", 28f, pal.textFaint).apply { gravity = Gravity.CENTER },
+                    Ui.text(context, "+", 28f, gp.textSub).apply { gravity = Gravity.CENTER },
                     FrameLayout.LayoutParams(56, 56),
                 )
             }
-            addView(iconBox, FrameLayout.LayoutParams(56, 56, Gravity.TOP or Gravity.START).apply {
+            addView(iconBox, FrameLayout.LayoutParams(56, 56, Gravity.CENTER_VERTICAL or Gravity.START).apply {
                 leftMargin = 20
-                topMargin = 16
             })
 
             addView(
@@ -175,63 +188,69 @@ class SceneQuickAppsDialog(
                     context,
                     if (pkg.isEmpty()) "槽位 ${index + 1} · 未配置" else label,
                     24f,
-                    if (pkg.isEmpty()) pal.textFaint else pal.text,
+                    if (pkg.isEmpty()) gp.textSub else gp.textMain,
                     bold = true,
-                ).apply { maxLines = 1 },
-                FrameLayout.LayoutParams(-1, 34, Gravity.TOP or Gravity.START).apply {
+                ).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.START).apply {
                     leftMargin = 92
-                    topMargin = 18
+                    topMargin = 16
                     rightMargin = 410
                 },
             )
             addView(
                 Ui.text(
                     context,
-                    if (pkg.isEmpty()) "点一下挑选应用" else pkg,
-                    17f,
-                    pal.textFaint,
-                ).apply { maxLines = 1 },
-                FrameLayout.LayoutParams(-1, 26, Gravity.TOP or Gravity.START).apply {
+                    when {
+                        pkg.isEmpty() -> "点一下挑选应用"
+                        SceneQuickApps.isVirtualShortcut(pkg) -> "系统快捷入口 · 点按可更换应用"
+                        else -> "已配置 · 点按可更换应用"
+                    },
+                    18f,
+                    gp.textSub,
+                ).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.START).apply {
                     leftMargin = 92
-                    topMargin = 52
+                    topMargin = 50
                     rightMargin = 410
                 },
             )
 
-            // 右侧操作：↑ / ↓ / 更换 / 清除
+            // 右侧操作：↑ / ↓（零水平内边距防裁切）/ 更换 / 清除
             if (index > 0) {
                 addView(
-                    chip("↑", sizePx = 20f, onClick = { moveSlot(index, index - 1) }),
-                    FrameLayout.LayoutParams(60, 56, Gravity.TOP or Gravity.END).apply {
-                        rightMargin = 290
-                        topMargin = 16
+                    chip("↑", sizePx = 24f, padH = 0, padV = 0, onClick = { moveSlot(index, index - 1) }),
+                    FrameLayout.LayoutParams(56, 56, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                        rightMargin = 296
                     },
                 )
             }
             if (index < SceneQuickApps.SLOTS - 1) {
                 addView(
-                    chip("↓", sizePx = 20f, onClick = { moveSlot(index, index + 1) }),
-                    FrameLayout.LayoutParams(60, 56, Gravity.TOP or Gravity.END).apply {
-                        rightMargin = 220
-                        topMargin = 16
+                    chip("↓", sizePx = 24f, padH = 0, padV = 0, onClick = { moveSlot(index, index + 1) }),
+                    FrameLayout.LayoutParams(56, 56, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                        rightMargin = 228
                     },
                 )
             }
             addView(
-                chip("更换", sizePx = 20f, onClick = {
+                chip("更换", sizePx = 20f, padH = 22, padV = 12, onClick = {
                     Logx.event(LogTags.SETTING, "打开桌面快捷应用选择器", "slot" to index, "current" to pkg)
                     onRequestPicker?.invoke(index, pkg)
                 }),
-                FrameLayout.LayoutParams(-2, 56, Gravity.TOP or Gravity.END).apply {
-                    rightMargin = 118
-                    topMargin = 16
+                FrameLayout.LayoutParams(-2, 56, Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                    rightMargin = 122
                 },
             )
             addView(
-                chip("清除", sizePx = 20f, onClick = { clearSlot(index) }),
-                FrameLayout.LayoutParams(-2, 56, Gravity.TOP or Gravity.END).apply {
+                chip("清除", sizePx = 20f, padH = 22, padV = 12, onClick = { clearSlot(index) }),
+                FrameLayout.LayoutParams(-2, 56, Gravity.CENTER_VERTICAL or Gravity.END).apply {
                     rightMargin = 20
-                    topMargin = 16
                 },
             )
         }
@@ -239,6 +258,7 @@ class SceneQuickAppsDialog(
 
     private fun appLabel(pkg: String): String {
         if (pkg.isBlank()) return ""
+        if (SceneQuickApps.isVirtualShortcut(pkg)) return SceneQuickApps.virtualLabel(pkg)
         return runCatching {
             val pm = context.packageManager
             pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()

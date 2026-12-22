@@ -196,6 +196,7 @@ data class VehicleInfo(
 private object SignalTrace {
     var source: String? = null
     var rangeKm: Int? = null
+    var gear: String? = null
     var doors: List<Boolean?>? = null
     var doorsAll: Boolean? = null
     var hood: Boolean? = null
@@ -340,7 +341,12 @@ fun currentVehicleInfo(): VehicleInfo {
             // 属性通道退成兜底 —— 万一将来它在别的车型上能用。
             val odoSensor = AdaptapiSensors.odometerKm().takeIf { it > 0 }
             val odometer = odoSensor ?: CarBodySignals.readOdometerKm() ?: -1
-            if (signalsReady) EcarxSignals.probeAmbientTempRaw()
+            // 实车行驶日志验证（E03 691）：car_signal 通道（DrvrDesDir + GearIndcn）毫秒级精准反映 P/R/N/D 真实换挡；
+            // 标准 VHAL 0x11400400 在 E03 上常年停在 status=2(UNAVAILABLE) 的死值 4(P)，不可抢占真车通道。
+            val rawGear = (if (signalsReady) EcarxSignals.gear() else null)
+                ?: AdaptapiSensors.gearChar()
+                ?: CarBodySignals.readGearChar()
+            val resolvedGear = rawGear?.toString() ?: "P"
             val battVoltage = BatteryVoltageProbe.readVoltage(ctx, signalsReady)
             val battEnergyLevel = BatteryVoltageProbe.readEnergyLevel()
                 ?: battVoltage?.takeIf { it > 0f }?.let { v ->
@@ -349,7 +355,8 @@ fun currentVehicleInfo(): VehicleInfo {
             VehicleInfo(
                 rangeKm = range,
                 odometerKm = odometer,
-                speedKmh = AdaptapiSensors.carSpeedKmh().takeIf { it >= 0 } ?: 0,
+                speedKmh = 0,
+                gear = resolvedGear,
                 ambientTemp = gw.ambientTempC() ?: CarBodySignals.readOutsideTempC() ?: Float.NaN,
                 driveModeLabel = driveMode,
                 driveModeRaw = driveModeRaw,
@@ -366,18 +373,22 @@ fun currentVehicleInfo(): VehicleInfo {
                 trunkClosed = body.trunk,
                 windowsOpen = windows.open,
                 windowsAllClosed = windows.allClosed,
-                // 平均油耗优先用**真正的平均值**（onAvgEnergyInfoUpdate 回调）。
-                // 拿不到才退回**单位一致**的行程油耗反解值
-                // （`tripFuel × 100 / tripKm`，仍是 L/100km）——
-                // 修正：之前直接退 `tripFuelConsumption`（单位是 L），
-                // 会把「本行程烧了 12.3 升」显示成「12.3 L/100km」，差 100 倍。
-                avgFuelConsumption = trip.avgFuelConsumption ?: trip.avgFuelConsumptionFromTrip,
+                // 平均油耗优先级（E03 实车日志与字节码核实）：
+                // 1. 优先读 DIM 仪表盘广播表显平均油耗（CarSignalManager.getFuCnsAvg / 0x7356）；
+                // 2. 次选 ECarXCarPhevManager.getPA_TS_TripAverageConsumption（行程 2 平均油耗）；
+                // 3. 其次 VHAL TripSignals（PAFloatType + area 0x20000000）；
+                // 4. 再退回 ITripData 行程油耗反解（tripFuel × 100 / tripKm）；
+                // 5. 最后兜底 ITripData onAvgEnergyInfoUpdate（E03 上该回调按 20 桶均分易偏低）。
+                avgFuelConsumption = (if (signalsReady) EcarxSignals.avgFuelConsumptionL100() else null)
+                    ?: (if (signalsReady) EcarxSignals.phevTripAvgFuelL100() else null)
+                    ?: trip1?.avgFuelL100?.takeIf { it in 1.0..40.0 }
+                    ?: trip2Fallback?.avgFuelL100?.takeIf { it in 1.0..40.0 }
+                    ?: trip.avgFuelConsumptionFromTrip?.takeIf { it in 1.0..40.0 }
+                    ?: trip.avgFuelConsumption?.takeIf { it in 1.0..40.0 },
                 batteryVoltage = battVoltage,
                 batteryEnergyLevel = battEnergyLevel,
-                aqiIndoor = AdaptapiSensors.aqiIndoor().takeIf { it > 0 }
-                    ?: (if (signalsReady) EcarxSignals.aqiIndoor() else null),
-                pm25Indoor = AdaptapiSensors.pm25Indoor().takeIf { it > 0 }
-                    ?: (if (signalsReady) EcarxSignals.pm25Indoor() else null),
+                aqiIndoor = AdaptapiSensors.aqiIndoor().takeIf { it > 0 },
+                pm25Indoor = AdaptapiSensors.pm25Indoor().takeIf { it > 0 },
                 maintenanceKm = AdaptapiSensors.maintenanceKm().takeIf { it > 0 },
                 ignitionState = AdaptapiSensors.ignitionEvent().takeIf { it > 0 },
                 oilLevelEvent = AdaptapiSensors.oilLevelEvent().takeIf { it > 0 },
@@ -410,6 +421,11 @@ private fun logSignalChanges(info: VehicleInfo, driveModeRaw: Int?) {
     if (trace.source != info.source) {
         Logx.i(LogTags.SIGNAL, "车辆数据源变化", "from" to trace.source, "to" to info.source)
         trace.source = info.source
+    }
+
+    if (trace.gear != info.gear) {
+        Logx.i(LogTags.SIGNAL, "挡位变化", "from" to trace.gear, "to" to info.gear, "speedKmh" to info.speedKmh)
+        trace.gear = info.gear
     }
 
     if (trace.rangeKm != info.rangeKm) {
@@ -506,28 +522,36 @@ private fun logSignalChanges(info: VehicleInfo, driveModeRaw: Int?) {
         trace.windows = windows?.copyOf()
     }
 
-    if (trace.avgFuel != info.avgFuelConsumption) {
+    // 按 0.1 L/100km（平均油耗）与 0.05 L（本行程油耗）去抖，消除浮点第 7 位尾差导致的 INFO 刷屏。
+    if (!sameDoubleRounded(trace.avgFuel, info.avgFuelConsumption, 10.0)) {
         Logx.i(
             LogTags.SIGNAL,
             "平均油耗变化",
-            "from" to trace.avgFuel,
-            "to" to info.avgFuelConsumption,
+            "from" to formatDecimal(trace.avgFuel, "%.1f"),
+            "to" to formatDecimal(info.avgFuelConsumption, "%.1f"),
         )
         trace.avgFuel = info.avgFuelConsumption
     }
 
-    // 把「本行程油耗」单独记一条，
-    // 这样下一轮诊断能直接对账「平均值」和「行程值」是不是同一个口径。
-    if (trace.tripFuel != info.tripFuelConsumption) {
+    if (!sameDoubleRounded(trace.tripFuel, info.tripFuelConsumption, 20.0)) {
         Logx.i(
             LogTags.SIGNAL,
             "本行程油耗变化",
-            "from" to trace.tripFuel,
-            "to" to info.tripFuelConsumption,
+            "from" to formatDecimal(trace.tripFuel, "%.2f"),
+            "to" to formatDecimal(info.tripFuelConsumption, "%.2f"),
         )
         trace.tripFuel = info.tripFuelConsumption
     }
 }
+
+private fun sameDoubleRounded(a: Double?, b: Double?, scale: Double): Boolean {
+    if (a == null || b == null) return a == null && b == null
+    if (a.isNaN() || b.isNaN()) return a.isNaN() && b.isNaN()
+    return Math.round(a * scale) == Math.round(b * scale)
+}
+
+private fun formatDecimal(v: Double?, fmt: String): String =
+    if (v == null || v.isNaN() || v.isInfinite()) "null" else String.format(java.util.Locale.US, fmt, v)
 
 /** 车门状态比较（逐门独立；null 项按「不可读」原样比较，避免每次刷新都记）。 */
 private fun sameDoors(a: List<Boolean?>?, b: List<Boolean?>?): Boolean = a == b

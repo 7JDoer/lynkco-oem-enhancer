@@ -415,13 +415,6 @@ class MainActivity : Activity() {
      * 延迟检查仍是原来的时间点（从桌面首帧算起，而不是从 `onCreate` 算起）。
      */
     private fun startLaunchServices(view: LauncherView) {
-        runCatching {
-            com.cardesk.launcher.core.TaskScheduler.scheduleLaunchTasks(
-                applicationContext,
-                com.cardesk.launcher.core.Prefs(applicationContext),
-            )
-        }.onFailure { Logx.w(LogTags.TASK, "桌面内任务调度失败", it) }
-
         runCatching { com.cardesk.launcher.core.media.MusicController.get().retain(applicationContext, "MainActivity") }
             .onFailure { Logx.w(LogTags.MEDIA, "媒体会话启动失败", it) }
 
@@ -479,17 +472,6 @@ class MainActivity : Activity() {
             )
         }.onFailure { Logx.w(LogTags.MEDIA, "启动后唤起媒体 App 失败", it) }
 
-        // 氛围灯：绑上下文；上次是开着的就把频谱采集拉起来。
-        // 接上了真实通道：车机端 AdaptAPI 的
-        // `SETTING_FUNC_AMBIENCE_LIGHT_*` 一组设置类功能号
-        // （颜色 / 亮度 / 互动效果=音乐律动）。
-        runCatching {
-            val ambient = com.cardesk.launcher.core.ambient.AmbientLightController
-            ambient.attach(applicationContext)
-            ambient.setApi(com.cardesk.launcher.core.ambient.AdaptapiAmbientLightApi())
-            if (ambient.isEnabled(applicationContext)) ambient.start(applicationContext)
-        }.onFailure { Logx.w(LogTags.AMBIENT, "氛围灯启动失败", it) }
-
         // MainActivity.checkNotificationPermission():1297-1305 —— 没通知使用权就跳系统设置页。
         // 这里延后一点再判：通知监听服务是**异步绑定**的，立刻判会把「还没绑上」误判成「没授权」，
         // 白白把用户弹到系统设置页。
@@ -499,18 +481,6 @@ class MainActivity : Activity() {
         // 根因是 AppOps 没打开（pm grant 只写 permission grant）。
         // 这里走一次正常授权流程：system app 直接写 AppOps，普通安装走系统弹窗。
         view.postDelayed(locationCheck, LOCATION_CHECK_DELAY_MS)
-        // 录音权限（氛围灯频谱要用）。
-        //
-        // ## 为什么启动时**不弹窗**
-        //
-        // 弹窗会打断首屏观感，而频谱是「氛围灯」这个可选功能的附属品。
-        // 所以启动时只走**不打扰用户**的特权路径（system app 直接开 AppOps）；
-        // 系统弹窗留到用户进「氛围灯」设置页时再要 —— 那时用户正要开这个功能，
-        // 弹窗最自然（见 `ui/SettingsOverlay.pageAmbient`）。
-        view.postDelayed(recordAudioCheck, RECORD_AUDIO_CHECK_DELAY_MS)
-        // 恢复上次开着的氛围灯（排在录音权限检查之后 —— 采集要权限）。
-        view.removeCallbacks(ambientRestore)
-        view.postDelayed(ambientRestore, AMBIENT_RESTORE_DELAY_MS)
     }
 
     /** 启动页淡出，随后移除自己（桌面已经完整可交互）。 */
@@ -689,14 +659,6 @@ class MainActivity : Activity() {
      * 排在录音权限检查之后：频谱采集要 `RECORD_AUDIO`，
      * 权限还没到位就起采集只会拿到「不可用」状态。
      */
-    private val ambientRestore = Runnable {
-        runCatching {
-            if (!com.cardesk.launcher.core.ambient.AmbientLightController.isEnabled(applicationContext)) return@runCatching
-            Logx.i(LogTags.AMBIENT, "恢复上次开着的氛围灯")
-            com.cardesk.launcher.core.ambient.AmbientLightController.syncPolicy(applicationContext)
-        }.onFailure { Logx.w(LogTags.AMBIENT, "恢复氛围灯失败", it) }
-    }
-
     /**
      * 申请定位权限（延后一点，别和桌面首帧抢）。
      *
@@ -768,24 +730,6 @@ class MainActivity : Activity() {
                     "没有存储权限就列不出视频；可以用「用系统选择器导入」",
                     android.widget.Toast.LENGTH_LONG,
                 ).show()
-            }
-            return
-        }
-        // 录音权限（频谱采集用）。批下来了就立刻重启采集 ——
-        // 采集器停在「缺 RECORD_AUDIO」的死状态里，不重启就永远起不来。
-        if (requestCode == com.cardesk.launcher.core.Permissions.REQUEST_RECORD_AUDIO) {
-            val granted = grantResults.isNotEmpty() &&
-                grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }
-            Logx.i(
-                LogTags.AMBIENT,
-                "录音权限申请结果",
-                "granted" to granted,
-                "state" to com.cardesk.launcher.core.Permissions.describeRecordAudioState(this),
-            )
-            if (granted) {
-                runCatching {
-                    com.cardesk.launcher.core.ambient.AmbientLightController.restartSpectrum(applicationContext)
-                }.onFailure { Logx.w(LogTags.AMBIENT, "录音授权后重启频谱失败", it) }
             }
             return
         }
@@ -1022,7 +966,6 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        runCatching { com.cardesk.launcher.ui.LanTransferServer.stop() }
         runCatching { com.cardesk.launcher.core.dock.GlobalDockService.setSuppressed(false) }
         MediaKeyRuntime.onDestroy(this)
         runCatching { com.cardesk.launcher.core.media.MusicController.get().release("MainActivity") }

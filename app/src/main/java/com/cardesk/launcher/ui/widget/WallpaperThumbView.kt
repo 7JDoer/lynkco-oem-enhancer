@@ -9,8 +9,10 @@ import android.graphics.Typeface
 import android.view.View
 import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.Palettes
-import com.cardesk.launcher.core.Shape
 import com.cardesk.launcher.core.Wallpapers.WallpaperSpec
+import com.cardesk.launcher.oem.widgets.OemGlassPalette
+import com.cardesk.launcher.oem.widgets.oemDp
+import com.cardesk.launcher.oem.widgets.oemIsNight
 
 /**
  * 壁纸缩略图（设置页用）。
@@ -42,7 +44,7 @@ class WallpaperThumbView(
         }
 
     /** 默认日夜壁纸绘制用的主题色板。 */
-    var palette: Palette = if (night) Palettes.night else Palettes.day
+    var palette: Palette = OemGlassPalette.of(night).toCorePalette()
         set(value) {
             if (field == value) return
             field = value
@@ -57,7 +59,6 @@ class WallpaperThumbView(
             invalidate()
         }
 
-    private val radius = Shape.INNER
     private val clipPath = Path()
     private val washPaint = Paint(Paint.DITHER_FLAG)
     private val glowPaint = Paint(Paint.DITHER_FLAG)
@@ -70,6 +71,8 @@ class WallpaperThumbView(
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
+        val gp = OemGlassPalette.of(night)
+        val radius = oemDp(context, gp.tileRadiusDp)
         clipPath.reset()
         clipPath.addRoundRect(RectF(0f, 0f, w, h), radius, radius, Path.Direction.CW)
         canvas.save()
@@ -80,13 +83,14 @@ class WallpaperThumbView(
             WallpaperRenderer.draw(canvas, spec, w, h, night)
         }
         canvas.restore()
-        border.color = if (chosen) accentColor else 0x00000000
+        border.color = if (chosen) accentColor else gp.border
+        border.strokeWidth = if (chosen) 3f else 1.5f
         canvas.drawRoundRect(RectF(1.5f, 1.5f, w - 1.5f, h - 1.5f), radius, radius, border)
     }
 }
 
 /**
- * 「默认日夜壁纸」双模预览卡片（左半边日间、右半边夜间，直接复用 [BackgroundView.drawDefaultDayNight]）。
+ * 「默认日夜壁纸」双模预览卡片（左半边日间、右半边夜间，与当前选中主题色同步）。
  */
 class DayNightWallpaperCardView(
     context: Context,
@@ -100,14 +104,13 @@ class DayNightWallpaperCardView(
             invalidate()
         }
 
-    private val radius = Shape.INNER
     private val clipPath = Path()
     private val rect = RectF()
     private val washPaint = Paint(Paint.DITHER_FLAG)
     private val glowPaint = Paint(Paint.DITHER_FLAG)
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 15f
+        textSize = 18f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
@@ -125,6 +128,10 @@ class DayNightWallpaperCardView(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         val half = w / 2f
+        val dayGlass = OemGlassPalette.of(false)
+        val nightGlass = OemGlassPalette.of(true)
+        val curGlass = OemGlassPalette.of(oemIsNight(context))
+        val radius = oemDp(context, curGlass.tileRadiusDp)
 
         rect.set(0f, 0f, w, h)
         clipPath.reset()
@@ -132,29 +139,29 @@ class DayNightWallpaperCardView(
         canvas.save()
         canvas.clipPath(clipPath)
 
-        // 左半：日间默认壁纸
+        // 左半：当前主题的日间默认壁纸
         canvas.save()
         canvas.clipRect(0f, 0f, half, h)
-        BackgroundView.drawDefaultDayNight(canvas, Palettes.day, half, h, washPaint, glowPaint, opaqueBase = true)
+        BackgroundView.drawDefaultDayNight(canvas, dayGlass.toCorePalette(), half, h, washPaint, glowPaint, opaqueBase = true)
         canvas.restore()
 
-        // 右半：夜间默认壁纸
+        // 右半：当前主题的夜间默认壁纸
         canvas.save()
         canvas.clipRect(half, 0f, w, h)
         canvas.translate(half, 0f)
-        BackgroundView.drawDefaultDayNight(canvas, Palettes.night, w - half, h, washPaint, glowPaint, opaqueBase = true)
+        BackgroundView.drawDefaultDayNight(canvas, nightGlass.toCorePalette(), w - half, h, washPaint, glowPaint, opaqueBase = true)
         canvas.restore()
 
         // 中缝细线
         canvas.drawLine(half, 0f, half, h, dividerPaint)
 
         // 左下 / 右下角标
-        drawTag(canvas, "日间", 14f, h - 38f, bgColor = 0xB8FFFFFF.toInt(), fgColor = 0xFF1A2230.toInt())
-        drawTag(canvas, "夜间", half + 14f, h - 38f, bgColor = 0x99121826.toInt(), fgColor = 0xFFEAF0F6.toInt())
+        drawTag(canvas, "日间", 14f, h - 44f, bgColor = 0xCCFFFFFF.toInt(), fgColor = dayGlass.textMain)
+        drawTag(canvas, "夜间", half + 14f, h - 44f, bgColor = 0xB8121826.toInt(), fgColor = nightGlass.textMain)
 
         canvas.restore()
 
-        border.color = if (chosen) accentColor else 0x33FFFFFF
+        border.color = if (chosen) accentColor else curGlass.border
         border.strokeWidth = if (chosen) 3f else 1.5f
         rect.set(1.5f, 1.5f, w - 1.5f, h - 1.5f)
         canvas.drawRoundRect(rect, radius, radius, border)
@@ -162,8 +169,8 @@ class DayNightWallpaperCardView(
 
     private fun drawTag(canvas: Canvas, label: String, left: Float, top: Float, bgColor: Int, fgColor: Int) {
         val tw = textPaint.measureText(label)
-        val pw = tw + 20f
-        val ph = 26f
+        val pw = tw + 24f
+        val ph = 32f
         pillPaint.color = bgColor
         rect.set(left, top, left + pw, top + ph)
         canvas.drawRoundRect(rect, ph / 2f, ph / 2f, pillPaint)

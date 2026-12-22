@@ -38,7 +38,9 @@ class OemCarLinkFusionCard(
     context: Context,
     initialNight: Boolean,
     private val compact: Boolean = false,
-) : LinearLayout(context) {
+) : LinearLayout(context), OemThemeRefreshable {
+
+    private var themeVersion: Int = OemThemeConfig.version
 
     data class FusionState(
         val installed: Boolean = false,
@@ -112,8 +114,9 @@ class OemCarLinkFusionCard(
             iconDp = if (compact) 18 else 22,
         )
         titleView = oemText(context, "手机融合", if (compact) 21f else 25f, bold = true)
-        statusPill = oemText(context, "检测中…", if (compact) 13f else 14f, bold = true).apply {
-            setPadding(oemDpInt(context, 12), oemDpInt(context, 5), oemDpInt(context, 12), oemDpInt(context, 5))
+        statusPill = oemText(context, "检测中…", if (compact) 17f else 18f, bold = true).apply {
+            setPadding(oemDpInt(context, 14), oemDpInt(context, 6), oemDpInt(context, 14), oemDpInt(context, 6))
+            oemAttachTactilePress(this)
             setOnClickListener { openCarLinkHome() }
         }
         header.addView(headerBadge)
@@ -166,9 +169,15 @@ class OemCarLinkFusionCard(
 
     override fun onConfigurationChanged(newConfig: Configuration?) {
         super.onConfigurationChanged(newConfig)
+        refreshTheme()
+    }
+
+    override fun refreshTheme(force: Boolean) {
         val nowNight = oemIsNight(context)
-        if (nowNight != night) {
+        val nowVer = OemThemeConfig.version
+        if (force || nowNight != night || nowVer != themeVersion) {
             night = nowNight
+            themeVersion = nowVer
             applyTheme()
             renderBody()
         }
@@ -178,7 +187,7 @@ class OemCarLinkFusionCard(
 
     private fun applyTheme() {
         val p = pal()
-        background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+        background = oemSurfaceBg(context, p)
         headerBadge.applyPalette(p)
         titleView.setTextColor(p.textMain)
         statusPill.setTextColor(if (latestState.connected) p.accent else p.textSub)
@@ -321,22 +330,27 @@ class OemCarLinkFusionCard(
         bodyContainer.addView(gridWrap, LayoutParams(-1, 0, 1f))
 
         if (!compact) {
+            val btnR = oemDp(context, p.buttonRadiusDp)
             val footer = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val btnAll = oemText(context, "全部融合应用 (${latestApps.size})", 14f, bold = true).apply {
+            val btnAll = oemText(context, "全部融合应用 (${latestApps.size})", 18f, bold = true).apply {
                 gravity = Gravity.CENTER
+                minHeight = oemDpInt(context, 52)
                 setTextColor(p.textMain)
-                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
-                setPadding(oemDpInt(context, 12), oemDpInt(context, 8), oemDpInt(context, 12), oemDpInt(context, 8))
+                background = oemCardBg(context, p.softBg, p.border, btnR)
+                setPadding(oemDpInt(context, 16), oemDpInt(context, 10), oemDpInt(context, 16), oemDpInt(context, 10))
+                oemAttachTactilePress(this)
                 setOnClickListener { showAllFusionAppsDialog() }
             }
-            val btnCast = oemText(context, "投屏页", 14f, bold = true).apply {
+            val btnCast = oemText(context, "投屏页", 18f, bold = true).apply {
                 gravity = Gravity.CENTER
+                minHeight = oemDpInt(context, 52)
                 setTextColor(p.accent)
-                background = oemCardBg(context, p.accentSoft, p.accent, oemDp(context, 12))
-                setPadding(oemDpInt(context, 14), oemDpInt(context, 8), oemDpInt(context, 14), oemDpInt(context, 8))
+                background = oemCardBg(context, p.accentSoft, p.accentBorder, btnR)
+                setPadding(oemDpInt(context, 18), oemDpInt(context, 10), oemDpInt(context, 18), oemDpInt(context, 10))
+                oemAttachTactilePress(this)
                 setOnClickListener { openCarLinkProjection() }
             }
             footer.addView(btnAll, LayoutParams(0, -2, 1f))
@@ -350,7 +364,7 @@ class OemCarLinkFusionCard(
             orientation = VERTICAL
             gravity = Gravity.CENTER
             setPadding(oemDpInt(context, 16), oemDpInt(context, 14), oemDpInt(context, 16), oemDpInt(context, 14))
-            background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+            background = oemCardBg(context, p.softBg, p.border, oemDp(context, p.tileRadiusDp))
         }
         val mainText = when {
             !latestState.installed -> "请先安装 Lynk&Co CarLink"
@@ -359,14 +373,14 @@ class OemCarLinkFusionCard(
                 "配对码  ${latestState.pinCode}"
             else -> "连接手机后自动融合应用"
         }
-        val tvMain = oemText(context, mainText, if (compact) 17f else 22f, bold = true).apply {
+        val tvMain = oemText(context, mainText, if (compact) 20f else 24f, bold = true).apply {
             gravity = Gravity.CENTER
             setTextColor(p.textMain)
         }
         val tvSub = oemText(
             context,
             if (latestState.connected) "小米 CarWith / ICCOA 1.x 模式" else "支持 vivo 2.0 融合应用 & 小米 CarWith",
-            if (compact) 12f else 14f,
+            if (compact) 17f else 18f,
         ).apply {
             gravity = Gravity.CENTER
             setTextColor(p.textSub)
@@ -374,13 +388,15 @@ class OemCarLinkFusionCard(
         val btn = oemText(
             context,
             if (latestState.connected) "进入投屏画面" else "打开 CarLink 配对",
-            if (compact) 13f else 15f,
+            if (compact) 18f else 19f,
             bold = true,
         ).apply {
             gravity = Gravity.CENTER
+            minHeight = oemDpInt(context, 52)
             setTextColor(p.accent)
-            background = oemCardBg(context, p.accentSoft, p.accent, oemDp(context, 14))
-            setPadding(oemDpInt(context, 18), oemDpInt(context, 8), oemDpInt(context, 18), oemDpInt(context, 8))
+            background = oemCardBg(context, p.accentSoft, p.accentBorder, oemDp(context, p.buttonRadiusDp))
+            setPadding(oemDpInt(context, 22), oemDpInt(context, 10), oemDpInt(context, 22), oemDpInt(context, 10))
+            oemAttachTactilePress(this)
             setOnClickListener {
                 if (latestState.connected) openCarLinkProjection() else openCarLinkHome()
             }
@@ -392,13 +408,14 @@ class OemCarLinkFusionCard(
     }
 
     private fun buildAppTile(item: FusionAppItem, p: OemGlassPalette, isCompact: Boolean): LinearLayout {
-        val iconSize = oemDpInt(context, if (isCompact) 42 else 54)
+        val iconSize = oemDpInt(context, if (isCompact) 44 else 56)
         return LinearLayout(context).apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER
             isClickable = true
-            background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
-            setPadding(oemDpInt(context, 6), oemDpInt(context, 8), oemDpInt(context, 6), oemDpInt(context, 8))
+            background = oemCardBg(context, p.softBg, p.border, oemDp(context, p.tileRadiusDp))
+            setPadding(oemDpInt(context, 8), oemDpInt(context, 8), oemDpInt(context, 8), oemDpInt(context, 8))
+            oemAttachTactilePress(this)
             setOnClickListener { launchFusionApp(item) }
 
             if (item.icon != null) {
@@ -408,21 +425,21 @@ class OemCarLinkFusionCard(
                 }
                 addView(iv, LayoutParams(iconSize, iconSize))
             } else {
-                val badge = oemText(context, item.label.take(1), if (isCompact) 18f else 22f, bold = true).apply {
+                val badge = oemText(context, item.label.take(1), if (isCompact) 20f else 24f, bold = true).apply {
                     gravity = Gravity.CENTER
                     setTextColor(Color.WHITE)
-                    background = oemCardBg(context, p.accent, p.accent, oemDp(context, 12))
+                    background = oemCardBg(context, p.accent, p.accent, oemDp(context, p.buttonRadiusDp))
                 }
                 addView(badge, LayoutParams(iconSize, iconSize))
             }
 
-            val tv = oemText(context, item.label, if (isCompact) 12f else 13f).apply {
+            val tv = oemText(context, item.label, if (isCompact) 17f else 18f, bold = true).apply {
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(p.textMain)
             }
-            addView(tv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 5) })
+            addView(tv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 6) })
         }
     }
 
@@ -434,20 +451,23 @@ class OemCarLinkFusionCard(
         }
         val panel = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(oemDpInt(context, 28), oemDpInt(context, 22), oemDpInt(context, 28), oemDpInt(context, 22))
-            background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 24))
+            setPadding(oemDpInt(context, 30), oemDpInt(context, 24), oemDpInt(context, 30), oemDpInt(context, 24))
+            background = oemSurfaceBg(context, p, radiusDp = p.cardRadiusDp, elevated = true)
         }
         val header = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val tvTitle = oemText(context, "手机融合应用 (${latestApps.size}) · 点击直投中控", 20f, bold = true).apply {
+        val tvTitle = oemText(context, "手机融合应用 (${latestApps.size}) · 点击直投中控", 28f, bold = true).apply {
             setTextColor(p.textMain)
         }
-        val btnClose = oemText(context, "关闭", 15f, bold = true).apply {
+        val btnClose = oemText(context, "关闭", 20f, bold = true).apply {
+            gravity = Gravity.CENTER
+            minHeight = oemDpInt(context, 54)
             setTextColor(p.textMain)
-            background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
-            setPadding(oemDpInt(context, 18), oemDpInt(context, 8), oemDpInt(context, 18), oemDpInt(context, 8))
+            background = oemCardBg(context, p.softBg, p.border, oemDp(context, p.buttonRadiusDp))
+            setPadding(oemDpInt(context, 24), oemDpInt(context, 10), oemDpInt(context, 24), oemDpInt(context, 10))
+            oemAttachTactilePress(this)
             setOnClickListener { dialog.dismiss() }
         }
         header.addView(tvTitle, LayoutParams(0, -2, 1f))
@@ -456,7 +476,7 @@ class OemCarLinkFusionCard(
 
         val grid = GridLayout(context).apply {
             columnCount = 6
-            setPadding(0, oemDpInt(context, 16), 0, oemDpInt(context, 8))
+            setPadding(0, oemDpInt(context, 18), 0, oemDpInt(context, 8))
         }
         for (item in latestApps) {
             val tile = buildAppTile(item, p, isCompact = false).apply {
@@ -469,7 +489,7 @@ class OemCarLinkFusionCard(
                 tile,
                 GridLayout.LayoutParams().apply {
                     width = 0
-                    height = oemDpInt(context, 120)
+                    height = oemDpInt(context, 132)
                     columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
                     setMargins(oemDpInt(context, 6), oemDpInt(context, 6), oemDpInt(context, 6), oemDpInt(context, 6))
                 },

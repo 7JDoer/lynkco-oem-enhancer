@@ -112,6 +112,7 @@ object MediaSources {
     val DEFAULT_MUSIC_PACKAGES: List<String> = listOf(
         "com.tencent.qqmusiccar",
         "com.tencent.wecarflow",
+        "com.kugou.android.auto",
         "cn.kuwo.kwmusiccar",
         "cn.kuwo.kwmusiccarclone",
         "com.netease.cloudmusic.iot",

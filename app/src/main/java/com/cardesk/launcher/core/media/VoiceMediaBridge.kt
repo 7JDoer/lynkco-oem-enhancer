@@ -93,11 +93,34 @@ object VoiceMediaBridge {
             return parts.joinToString(" ")
         }
 
+        /** 是否属于「播放我喜欢 / 我收藏的歌单」语音意图（避免误伤《喜欢你》等明确歌名或带歌手的点播）。 */
+        val isFavoritePlay: Boolean
+            get() {
+                if (targetPlayType == 1) return true
+                if (artist.isNotBlank()) return false
+                val raw = rawText.trim()
+                val s = song.trim()
+                if (raw in FAVORITE_PLAY_TEXTS) return true
+                return FAVORITE_HINTS.any { raw.contains(it) || s.contains(it) } ||
+                    s == "喜欢" || s == "收藏"
+            }
+
         companion object {
+            /** 「播放我喜欢/收藏」类高频口令，不拿去当歌名搜索。 */
+            private val FAVORITE_PLAY_TEXTS = setOf(
+                "播放我喜欢的音乐", "播放我收藏的音乐", "播放喜欢的音乐", "播放收藏的音乐",
+                "放我喜欢的音乐", "放我收藏的音乐", "放喜欢的歌", "放我喜欢的歌", "播放收藏", "播放我喜欢",
+                "听我喜欢的音乐", "听我收藏的音乐", "听喜欢的歌", "听我喜欢的歌",
+            )
+
+            private val FAVORITE_HINTS = listOf(
+                "我喜欢", "喜欢的", "我收藏", "收藏的", "我的喜欢", "我的收藏", "收藏夹",
+            )
+
             /** 小咔「打开/播放音乐」等泛指令的 rawText，不应拿去搜歌名。 */
             private val GENERIC_PLAY_TEXTS = setOf(
                 "播放音乐", "放首歌", "放歌", "听歌", "听音乐", "打开音乐", "音乐", "来首歌",
-            )
+            ) + FAVORITE_PLAY_TEXTS
         }
     }
 

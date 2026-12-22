@@ -39,7 +39,6 @@ import com.cardesk.launcher.core.Palettes
 import com.cardesk.launcher.core.OemKeyProtocol
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.media.MusicController
-import com.cardesk.launcher.core.ScheduledTasks
 import com.cardesk.launcher.core.Skin
 import com.cardesk.launcher.core.apkstore.ApkEntry
 import com.cardesk.launcher.core.apkstore.ApkStore
@@ -49,16 +48,24 @@ import com.cardesk.launcher.core.log.LogLevel
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.update.AppUpdate
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.LayerDrawable
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
+import com.cardesk.launcher.oem.widgets.OemColorTheme
 import com.cardesk.launcher.oem.widgets.OemGlassPalette
 import com.cardesk.launcher.oem.widgets.OemHeaderBadge
 import com.cardesk.launcher.oem.widgets.OemIcon
 import com.cardesk.launcher.oem.widgets.OemIconView
+import com.cardesk.launcher.oem.widgets.OemThemeConfig
+import com.cardesk.launcher.oem.widgets.OemUiStyle
+import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
 import com.cardesk.launcher.oem.widgets.oemCardBg
 import com.cardesk.launcher.oem.widgets.oemPillBg
 import com.cardesk.launcher.ui.anim.Motion
 import com.cardesk.launcher.ui.anim.MotionSpec
-import com.cardesk.launcher.ui.widget.QrCodeView
-import com.cardesk.launcher.ui.widget.SpectrumView
+import com.cardesk.launcher.ui.dialogs.DialogSheet
+import com.cardesk.launcher.ui.dialogs.OemConfirmDialog
 import com.cardesk.launcher.ui.widget.WallpaperThumbView
 import com.cardesk.launcher.vehicle.DriveMode
 import com.cardesk.launcher.vehicle.VehicleController
@@ -191,10 +198,7 @@ class SettingsOverlay(
      * 传来源 id。宿主负责落盘 + 锁定对应的包 + 刷新桌面。
      */
     var onDefaultMediaSource: ((String) -> Unit)? = null
-    var onVehicleSource: (() -> Unit)? = null
     var onEditNavSlots: (() -> Unit)? = null
-    var onShowTasks: (() -> Unit)? = null
-    var onEditTask: ((com.cardesk.launcher.core.ScheduledTask?) -> Unit)? = null
 
     /**
      * 导航栏槽位配置变了：让宿主把槽位重新读回来并刷到槽位条上。
@@ -330,6 +334,9 @@ class SettingsOverlay(
     /** 空调弹窗 / 应用抽屉 / 悬浮窗与最近任务 / 设置与通用弹窗透明度变更。 */
     var onOverlayOpacityChange: (() -> Unit)? = null
 
+    /** OEM 增强模式切换 UI 风格（Muse-Flow / 特斯拉极简）或 4 套主题色后触发宿主即时重绘。 */
+    var onThemeOrStyleChanged: (() -> Unit)? = null
+
     private data class NavItem(val key: String, val label: String)
     private data class NavGroup(val title: String, val items: List<NavItem>)
 
@@ -359,7 +366,41 @@ class SettingsOverlay(
      * 只喂两个从没被 `addView` 进视图树的计数徽标，纯属白构造。
      */
     /** 当前选中的页（导航树和页面内容都跟着它走）。 */
-    private var selectedKey = "boot"
+    private var selectedKey = if (oemEnhancedMode) "appearance" else "keys"
+
+    /** 合并多页内部的分段 Tab 激活下标（key = 合并页 key，value = 0-based tab index）。 */
+    private val activeSubTabs = HashMap<String, Int>()
+
+    /** OEM 增强模式 4 组 7 页精简导航树（一屏全览零滚动、盲操大热区、渐进式披露）。 */
+    private val oemGroups = listOf(
+        NavGroup(
+            "驾驶与按键",
+            listOf(
+                NavItem("keys", "方向盘与按键"),
+            ),
+        ),
+        NavGroup(
+            "视觉与座舱",
+            listOf(
+                NavItem("appearance", "外观与日夜"),
+                NavItem("wallpaper_lyric", "壁纸与歌词"),
+            ),
+        ),
+        NavGroup(
+            "媒体与语音",
+            listOf(
+                NavItem("media_voice", "音乐与小咔"),
+            ),
+        ),
+        NavGroup(
+            "升级与维护",
+            listOf(
+                NavItem("updates_plugins", "更新与插件"),
+                NavItem("maint_restart", "维护与重启"),
+                NavItem("advanced_about", "高级与关于"),
+            ),
+        ),
+    )
 
     /** 离开当前页时要做的清理（氛围灯页要退订实时频谱）。 */
     private var pageTeardown: (() -> Unit)? = null
@@ -378,9 +419,7 @@ class SettingsOverlay(
             "智能功能",
             listOf(
                 NavItem("boot", "启动与开机"),
-                NavItem("keys", "按键增强"),
-                NavItem("cluster", "方控仪表"),
-                NavItem("tasks", "自动任务"),
+                NavItem("keys", "方向盘与按键"),
                 NavItem("media", "媒体源"),
                 NavItem("xiaoka_ai", "小咔 AI 语音"),
             ),
@@ -399,7 +438,6 @@ class SettingsOverlay(
         NavGroup(
             "网络与升级",
             listOf(
-                NavItem("lan", "局域网传输"),
                 NavItem("apkstore", "云端应用"),
                 NavItem("update", "在线更新"),
             ),
@@ -407,8 +445,6 @@ class SettingsOverlay(
         NavGroup(
             "车控",
             listOf(
-                NavItem("ambient", "氛围灯"),
-                NavItem("autostop", "启停控制"),
                 NavItem("carinfo", "车辆信息"),
                 NavItem("hotspot", "自动热点"),
                 NavItem("adb", "ADB 调试"),
@@ -455,12 +491,20 @@ class SettingsOverlay(
 
     private data class NavRowViews(
         val container: LinearLayout,
-        val icon: OemIconView,
+        val icon: OemIconView?,
         val label: TextView,
     )
 
     /** 左栏条目（key → 视图组），用于选中态刷新。 */
     private val navRows = LinkedHashMap<String, NavRowViews>()
+
+    /** 左栏每个条目相对 [navList] 顶部的 Y 偏移（供 Muse-Flow 水银胶囊 / 特斯拉指示条平滑滑行）。 */
+    private val navRowY = LinkedHashMap<String, Float>()
+
+    /** Muse-Flow 滑动水银导航胶囊 / 特斯拉左侧竖条指示器（插在 navList 最底层）。 */
+    private var navMercuryIndicator: View? = null
+    private var navMercuryAccentBar: View? = null
+    private var navMercuryPositioned: Boolean = false
 
     /**
      * 左栏条目**当前显示**的颜色（颜色渐变的起点）。
@@ -565,8 +609,9 @@ class SettingsOverlay(
      * 保持日/夜高可读性与清晰的主次层级（主字 / 副字 / 领克青强调色 / 1px 描边）。
      */
     private fun withHighContrastText(source: Palette): Palette {
+        OemThemeConfig.ensureLoaded(context)
         val g = OemGlassPalette.of(source.night)
-        val customAccent = prefs.accentColor
+        val customAccent = if (oemEnhancedMode) 0 else prefs.accentColor
         val accent = if (customAccent != 0) customAccent else g.accent
         val accentSoft = if (customAccent != 0) {
             (customAccent and 0x00FFFFFF) or (if (source.night) 0x2E000000 else 0x22000000)
@@ -585,12 +630,51 @@ class SettingsOverlay(
             textFaint = glassPal.textSub,
             accent = glassPal.accent,
             accentSoft = glassPal.accentSoft,
-            accentInk = 0xFFFFFFFF.toInt(),
+            accentInk = glassPal.accentInk,
             surfaceStrong = glassPal.cardBg,
             surfaceSoft = glassPal.softBg,
             danger = glassPal.danger,
             ok = glassPal.accent,
         )
+    }
+
+    /** 设置页 Design-px 坐标体系下的双风格表面绘制（Muse-Flow 含 1px 顶部高光；特斯拉极简纯哑光）。 */
+    private fun stylePanelRadius(): Float = if (oemEnhancedMode) {
+        if (glassPal.isMuse) 24f else 14f
+    } else {
+        PANEL_RADIUS
+    }
+
+    private fun styleRowRadius(): Float = if (oemEnhancedMode) {
+        if (glassPal.isMuse) 16f else 10f
+    } else {
+        ROW_RADIUS
+    }
+
+    private fun styleButtonRadius(): Float = if (oemEnhancedMode) {
+        if (glassPal.isMuse) 14f else 10f
+    } else {
+        BUTTON_RADIUS
+    }
+
+    private fun settingsSurfaceBg(
+        fill: Int,
+        stroke: Int,
+        radius: Float,
+        specular: Boolean = oemEnhancedMode && glassPal.isMuse,
+    ): Drawable {
+        val base = oemCardBg(context, fill, stroke, radius)
+        if (!specular || glassPal.specularRim == 0) return base
+        val rim = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(0x00000000, glassPal.specularRim, 0x00000000),
+        )
+        val layer = LayerDrawable(arrayOf(base, rim))
+        val insetX = (radius * 0.72f).toInt().coerceAtLeast(10)
+        layer.setLayerInset(1, insetX, 1, insetX, 0)
+        layer.setLayerGravity(1, Gravity.TOP)
+        layer.setLayerHeight(1, 1)
+        return layer
     }
 
     init {
@@ -662,10 +746,10 @@ class SettingsOverlay(
         val contentX = side + leftWidth + gap
         val contentW = panelWidth - leftWidth - gap
 
-        // 两块面板统一采用桌面磨砂玻璃卡片体系（OemGlassPalette + 1px 细腻描边）
+        // 两块面板统一采用双风格桌面视觉体系（Muse-Flow 含 1px 顶部高光 / 特斯拉极简纯哑光）
         fun pane(): FrameLayout = FrameLayout(context).apply {
             background = if (oemEnhancedMode) {
-                oemCardBg(context, glassPal.cardBg, glassPal.border, PANEL_RADIUS)
+                settingsSurfaceBg(glassPal.cardBg, glassPal.border, stylePanelRadius())
             } else {
                 GlassDrawable(
                     PANEL_RADIUS,
@@ -726,39 +810,50 @@ class SettingsOverlay(
         // 标题原来是个 40 高的框、top 22 —— 加上 28px 字自身基线偏上，
         // 实测标题墨迹中心比「×」高 16px，看着像标题飘在表头上方。
         // 现在标题框与关闭块同高同位，并由 gravity 真正垂直居中。
-        // ---- 右栏：顶栏（图标徽章 + 标题 + 圆角关闭按钮 + 底部分隔线） ------------
+        // ---- 右栏：顶栏（文字优先：无装饰性图标徽章，仅标题 + 圆角关闭按钮 + 底部分隔线） ----
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(CONTENT_PAD, 0, 24, 0)
         }
-        val headerBadge = OemHeaderBadge(context, OemIcon.SETTINGS, sizeDp = 38, iconDp = 20).apply {
-            applyPalette(glassPal)
+        val headerBadge = if (!oemEnhancedMode) {
+            OemHeaderBadge(context, OemIcon.SETTINGS, sizeDp = 44, iconDp = 24).apply {
+                applyPalette(glassPal)
+            }
+        } else {
+            null
         }
         pageHeaderBadge = headerBadge
         pageTitle = Ui.text(context, "桌面设置", TITLE_SIZE, glassPal.textMain, bold = true).apply {
             gravity = Gravity.CENTER_VERTICAL
         }
-        val close = Ui.text(context, "×", 28f, glassPal.textMain).apply {
+        val close = Ui.text(context, "×", 32f, glassPal.textMain).apply {
             gravity = Gravity.CENTER
-            background = oemCardBg(context, glassPal.softBg, glassPal.border, ROW_RADIUS)
-            Motion.press(this)
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleButtonRadius())
+            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
             setOnClickListener { onClose?.invoke() }
         }
         closeButtonView = close
-        headerRow.addView(headerBadge, LinearLayout.LayoutParams(38, 38))
-        headerRow.addView(
-            pageTitle,
-            LinearLayout.LayoutParams(0, -1, 1f).also { it.leftMargin = 14 },
-        )
-        headerRow.addView(close, LinearLayout.LayoutParams(46, 46))
-        contentPanel.addView(headerRow, FrameLayout.LayoutParams(contentW, 76))
+        if (headerBadge != null) {
+            headerRow.addView(headerBadge, LinearLayout.LayoutParams(44, 44))
+            headerRow.addView(
+                pageTitle,
+                LinearLayout.LayoutParams(0, -1, 1f).also { it.leftMargin = 16 },
+            )
+        } else {
+            headerRow.addView(pageTitle, LinearLayout.LayoutParams(0, -1, 1f))
+        }
+        headerRow.addView(close, LinearLayout.LayoutParams(56, 56))
+        contentPanel.addView(headerRow, FrameLayout.LayoutParams(contentW, 84))
         contentPanel.addView(
             View(context).apply { setBackgroundColor(glassPal.divider) },
-            FrameLayout.LayoutParams(contentW, 1).also { it.topMargin = 76 },
+            FrameLayout.LayoutParams(contentW, 1).also { it.topMargin = 84 },
         )
 
-        bodyScroll = ScrollView(context).apply { isVerticalScrollBarEnabled = false }
+        bodyScroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = true
+        }
         body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(CONTENT_PAD, 12, CONTENT_PAD, 28)
@@ -812,11 +907,18 @@ class SettingsOverlay(
     private val activeGroups: List<NavGroup>
         get() {
             val hasPatchedXiaoka = isPatchedXiaokaInstalled()
+            if (oemEnhancedMode) {
+                if (hasPatchedXiaoka) return oemGroups
+                return oemGroups.map { g ->
+                    g.copy(items = g.items.map { item ->
+                        if (item.key == "media_voice") item.copy(label = "媒体源") else item
+                    })
+                }
+            }
             return mergedGroups.mapNotNull { g ->
                 val kept = g.items.filter { item ->
-                    val hiddenByOem = oemEnhancedMode && (item.key in OEM_HIDDEN_KEYS)
                     val hiddenByXiaoka = (item.key == "xiaoka_ai") && !hasPatchedXiaoka
-                    !hiddenByOem && !hiddenByXiaoka
+                    !hiddenByXiaoka
                 }
                 if (kept.isEmpty()) null else g.copy(items = kept)
             }
@@ -824,24 +926,23 @@ class SettingsOverlay(
 
     private fun navIconFor(key: String): OemIcon = when (key) {
         "boot", "autostart" -> OemIcon.BOLT
-        "keys" -> OemIcon.SETTINGS
-        "cluster" -> OemIcon.GAUGE
+        "keys", "cluster" -> OemIcon.SETTINGS
+        "appearance", "daynight" -> OemIcon.SUN_MOON
+        "wallpaper_lyric", "wallpaper" -> OemIcon.MOUNTAIN
+        "media_voice", "media" -> OemIcon.DISC
+        "updates_plugins", "update" -> OemIcon.WINDOW_UP
+        "maint_restart", "adb", "maintenance" -> OemIcon.WRENCH
+        "advanced_about", "diagnostics", "about" -> OemIcon.CHECK
         "tasks" -> OemIcon.CALENDAR
-        "media" -> OemIcon.DISC
         "xiaoka_ai" -> OemIcon.BOLT
-        "daynight" -> OemIcon.SUN_MOON
-        "wallpaper" -> OemIcon.MOUNTAIN
         "lyric", "desktoplyric", "clusterlyric" -> OemIcon.PLAY
         "dualpip", "dock", "quickapps", "overlays", "apkstore", "plugins" -> OemIcon.APPS_GRID
         "lan" -> OemIcon.REFRESH
-        "update" -> OemIcon.WINDOW_UP
         "ambient" -> OemIcon.DROPLET
         "autostop" -> OemIcon.CAR
         "carinfo" -> OemIcon.TIRE
         "hotspot" -> OemIcon.WIND
-        "adb", "maintenance" -> OemIcon.WRENCH
         "oemsettings", "native" -> OemIcon.SETTINGS
-        "diagnostics", "about" -> OemIcon.CHECK
         "restart" -> OemIcon.REFRESH
         "logs" -> OemIcon.CALENDAR
         else -> OemIcon.SETTINGS
@@ -851,18 +952,63 @@ class SettingsOverlay(
         val groups = activeGroups
         navList.removeAllViews()
         navRows.clear()
+        navRowY.clear()
+        navMercuryIndicator = null
+        navMercuryAccentBar = null
+        navMercuryPositioned = false
+
         val itemW = (leftWidth - NAV_PAD * 2).coerceAtLeast(180)
+        val itemH = if (oemEnhancedMode) OEM_TREE_ITEM_H else TREE_ITEM_H
+        val itemStep = if (oemEnhancedMode) OEM_TREE_ITEM_STEP else TREE_ITEM_STEP
+        val groupStep = if (oemEnhancedMode) 38 else TREE_GROUP_STEP
+        val groupEnd = if (oemEnhancedMode) 16 else TREE_GROUP_END
+
+        // OEM 增强模式：最底层插入单枚持久滑行指示器（Muse-Flow 液态水银胶囊 / 特斯拉哑光高亮 + 3px 竖条）
+        if (oemEnhancedMode) {
+            val indicator = FrameLayout(context).apply {
+                background = if (glassPal.isMuse) {
+                    settingsSurfaceBg(
+                        fill = glassPal.elevatedBg,
+                        stroke = glassPal.accentBorder,
+                        radius = 16f,
+                        specular = true,
+                    )
+                } else {
+                    oemCardBg(context, glassPal.softBg, 0, 10f)
+                }
+            }
+            val accentBar = View(context).apply {
+                background = oemPillBg(glassPal.accent, 999f)
+            }
+            indicator.addView(
+                accentBar,
+                FrameLayout.LayoutParams(if (glassPal.isMuse) 4 else 3, if (glassPal.isMuse) 22 else 26).apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    leftMargin = if (glassPal.isMuse) 8 else 0
+                },
+            )
+            navList.addView(indicator, abs(TREE_ITEM_X, 0, itemW, itemH))
+            navMercuryIndicator = indicator
+            navMercuryAccentBar = accentBar
+        }
+
         var y = TREE_TOP
         for (group in groups) {
-            val title = Ui.text(context, group.title, NAV_LABEL, glassPal.textSub, bold = true).apply {
+            val title = Ui.text(context, group.title, NAV_LABEL, glassPal.textMuted, bold = true).apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                setPadding(14, 0, 10, 0)
-                letterSpacing = 0.10f
+                setPadding(16, 0, 10, 0)
+                letterSpacing = 0.08f
             }
-            navList.addView(title, abs(TREE_GROUP_X, y - TREE_TOP, itemW, 28))
-            y += TREE_GROUP_STEP
+            navList.addView(title, abs(TREE_GROUP_X, y - TREE_TOP, itemW, 32))
+            y += groupStep
             for (item in group.items) {
-                val iconView = OemIconView(context, navIconFor(item.key), glassPal.textSub, strokeWeight = 2.0f)
+                val rowTop = y - TREE_TOP
+                // OEM 增强模式遵循「文字优先、图标极度克制」：左侧导航纯文字 + 左侧细指示条，不放装饰性小图标
+                val iconView = if (oemEnhancedMode) {
+                    null
+                } else {
+                    OemIconView(context, navIconFor(item.key), glassPal.textSub, strokeWeight = 2.0f)
+                }
                 val labelView = Ui.text(context, item.label, NAV_ITEM, glassPal.textMain).apply {
                     gravity = Gravity.CENTER_VERTICAL or Gravity.START
                     maxLines = 1
@@ -870,43 +1016,165 @@ class SettingsOverlay(
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(14, 0, 14, 0)
-                    background = Ui.round(TRANSPARENT, ROW_RADIUS, 1f, TRANSPARENT)
-                    addView(iconView, LinearLayout.LayoutParams(20, 20))
-                    addView(labelView, LinearLayout.LayoutParams(0, -2, 1f).also { it.leftMargin = 12 })
-                    Motion.press(this, MotionSpec.PRESS_SCALE_ROW)
+                    setPadding(if (oemEnhancedMode) 24 else 14, 0, 14, 0)
+                    background = if (oemEnhancedMode) null else Ui.round(TRANSPARENT, ROW_RADIUS, 1f, TRANSPARENT)
+                    if (iconView != null) {
+                        addView(iconView, LinearLayout.LayoutParams(25, 25))
+                        addView(labelView, LinearLayout.LayoutParams(0, -2, 1f).also { it.leftMargin = 14 })
+                    } else {
+                        addView(labelView, LinearLayout.LayoutParams(0, -2, 1f))
+                    }
+                    if (oemEnhancedMode) {
+                        oemAttachTactilePress(this) { glassPal.uiStyle }
+                    } else {
+                        Motion.press(this, MotionSpec.PRESS_SCALE_ROW)
+                    }
                     setOnClickListener { select(item.key) }
                 }
-                navList.addView(row, abs(TREE_ITEM_X, y - TREE_TOP, itemW, TREE_ITEM_H))
+                navList.addView(row, abs(TREE_ITEM_X, rowTop, itemW, itemH))
                 navRows[item.key] = NavRowViews(row, iconView, labelView)
+                navRowY[item.key] = rowTop.toFloat()
                 navRowPaints[item.key] = NavRowPaint(glassPal.textMain, TRANSPARENT, TRANSPARENT)
-                y += TREE_ITEM_STEP
+                y += itemStep
             }
-            y += TREE_GROUP_END
+            y += groupEnd
         }
         navList.layoutParams = (navList.layoutParams as? FrameLayout.LayoutParams
             ?: FrameLayout.LayoutParams(-1, -2)).also {
             it.height = (y - TREE_TOP).toInt() + 20
         }
         navList.requestLayout()
-        select(selectedKey.takeIf { key -> groups.any { g -> g.items.any { it.key == key } } } ?: groups.first().items.first().key)
+        val resolvedInit = resolveCanonicalKey(selectedKey)
+        select(resolvedInit.takeIf { key -> groups.any { g -> g.items.any { it.key == key } } } ?: groups.first().items.first().key)
+    }
+
+    /** 将旧深链 key 映射到 OEM 增强模式的 7 页标准 key，并同步定位对应子 Tab。 */
+    private fun resolveCanonicalKey(rawKey: String): String {
+        if (!oemEnhancedMode) return rawKey
+        return when (rawKey) {
+            "keys", "cluster" -> "keys"
+            "appearance", "daynight", "carinfo" -> "appearance"
+            "wallpaper" -> { activeSubTabs["wallpaper_lyric"] = 0; "wallpaper_lyric" }
+            "lyric", "desktoplyric", "clusterlyric" -> { activeSubTabs["wallpaper_lyric"] = 1; "wallpaper_lyric" }
+            "wallpaper_lyric" -> "wallpaper_lyric"
+            "media" -> { activeSubTabs["media_voice"] = 0; "media_voice" }
+            "xiaoka_ai" -> { activeSubTabs["media_voice"] = 1; "media_voice" }
+            "media_voice" -> "media_voice"
+            "update" -> { activeSubTabs["updates_plugins"] = 0; "updates_plugins" }
+            "plugins" -> { activeSubTabs["updates_plugins"] = 1; "updates_plugins" }
+            "apkstore" -> { activeSubTabs["updates_plugins"] = 2; "updates_plugins" }
+            "updates_plugins" -> "updates_plugins"
+            "maintenance" -> { activeSubTabs["maint_restart"] = 0; "maint_restart" }
+            "restart" -> { activeSubTabs["maint_restart"] = 1; "maint_restart" }
+            "maint_restart" -> "maint_restart"
+            "about" -> { activeSubTabs["advanced_about"] = 0; "advanced_about" }
+            "hotspot" -> { activeSubTabs["advanced_about"] = 1; "advanced_about" }
+            "adb" -> { activeSubTabs["advanced_about"] = 2; "advanced_about" }
+            "logs" -> { activeSubTabs["advanced_about"] = 3; "advanced_about" }
+            "advanced_about" -> "advanced_about"
+            else -> rawKey
+        }
+    }
+
+    /** 导出当前合并页子 Tab 状态，供宿主重绘设置层时精确还原。 */
+    fun snapshotSubTabs(): Map<String, Int> = HashMap(activeSubTabs)
+
+    /** 恢复合并页子 Tab 状态。 */
+    fun restoreSubTabs(tabs: Map<String, Int>?) {
+        if (tabs.isNullOrEmpty()) return
+        activeSubTabs.clear()
+        activeSubTabs.putAll(tabs)
     }
 
     private var navPanelView: FrameLayout? = null
     private var contentPanelView: FrameLayout? = null
     private var closeButtonView: TextView? = null
+    private var activeModal: View? = null
+    private var activeModalDismiss: (() -> Unit)? = null
+
+    /**
+     * 拦截返回键：优先关闭当前展开的媒体浮层或内嵌弹窗（时间选择器 / 确认框 / 在线壁纸 / 云端下载）。
+     */
+    fun handleBackPress(): Boolean {
+        if (mediaPopupLayer()?.visibility == View.VISIBLE) {
+            hidePopup()
+            return true
+        }
+        val dismiss = activeModalDismiss
+        if (dismiss != null && activeModal != null) {
+            dismiss.invoke()
+            return true
+        }
+        for (i in childCount - 1 downTo 0) {
+            val c = getChildAt(i)
+            if (c is DialogSheet) {
+                val close = c.onClose
+                if (close != null) close.invoke() else c.dismissAnimated { removeView(c) }
+                return true
+            }
+        }
+        return false
+    }
+
+    /** 弹出双风格车载二次确认框（自动避让 E03 原厂底栏并支持返回键关闭）。 */
+    private fun showConfirmDialog(
+        title: String,
+        message: String,
+        confirmLabel: String = "确认",
+        cancelLabel: String = "取消",
+        danger: Boolean = false,
+        onConfirm: () -> Unit,
+    ) {
+        activeModal?.let { prev ->
+            removeView(prev)
+            activeModal = null
+            activeModalDismiss = null
+        }
+        val dlg = OemConfirmDialog(
+            context = context,
+            pal = pal,
+            title = title,
+            message = message,
+            confirmLabel = confirmLabel,
+            cancelLabel = cancelLabel,
+            danger = danger,
+            onConfirm = onConfirm,
+        ).apply {
+            bottomReservePx = bottomReserve.toInt()
+        }
+        val dismiss: () -> Unit = {
+            if (activeModal === dlg) {
+                activeModal = null
+                activeModalDismiss = null
+            }
+            dlg.dismissAnimated { removeView(dlg) }
+        }
+        dlg.onClose = dismiss
+        activeModal = dlg
+        activeModalDismiss = dismiss
+        addView(dlg, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    /** 重建当前页并保持垂直滚动位置，避免开关/选项操作后画面突然跳回顶部。 */
+    private fun selectKeepingScroll(rawKey: String) {
+        val prevY = bodyScroll.scrollY
+        select(rawKey)
+        if (prevY > 0) {
+            bodyScroll.post { bodyScroll.scrollTo(0, prevY) }
+        }
+    }
 
     /** 拖动「设置与通用弹窗透明度」滑杆时，实时刷新设置页两块主面板的不透明度。 */
     fun refreshOpacity(newPal: Palette) {
         pal = withHighContrastText(newPal)
         if (oemEnhancedMode) {
-            navPanelView?.background = oemCardBg(context, glassPal.cardBg, glassPal.border, PANEL_RADIUS)
-            contentPanelView?.background = oemCardBg(context, glassPal.cardBg, glassPal.border, PANEL_RADIUS)
+            navPanelView?.background = settingsSurfaceBg(glassPal.cardBg, glassPal.border, stylePanelRadius())
+            contentPanelView?.background = settingsSurfaceBg(glassPal.cardBg, glassPal.border, stylePanelRadius())
         } else {
             navPanelView?.background = GlassDrawable(PANEL_RADIUS, pal.surfaceStrong, glassPal.border, true, true)
             contentPanelView?.background = GlassDrawable(PANEL_RADIUS, pal.surfaceStrong, glassPal.border, true, true)
         }
-        closeButtonView?.background = oemCardBg(context, glassPal.softBg, glassPal.border, ROW_RADIUS)
+        closeButtonView?.background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleButtonRadius())
         pageHeaderBadge?.applyPalette(glassPal)
     }
 
@@ -918,83 +1186,103 @@ class SettingsOverlay(
 
     /** 导入 / 删除自定义壁纸后重建「壁纸」页（预览与按钮状态要跟着变）。 */
     fun refreshWallpaperPage() {
-        if (selectedKey == "wallpaper") select("wallpaper")
-    }
-
-    /**
-     * 重建「车辆信息」页。
-     *
-     * 「车况卡视角」行的可见性取决于**当前车模编号对应的资产**与「写实车模」开关；
-     * 用户在本页里改车模/开关时立刻重建，避免出现「已经切成纯俯视车、这一行还挂着」。
-     */
-    fun refreshCarInfoPage() {
-        if (selectedKey == "carinfo") select("carinfo")
-    }
-
-    /**
-     * 重建「歌词」页。
-     *
-     * 「位置复位」把偏移清零之后，**滑杆的读数与滑块位置得跟着回到 0** ——
-     * 滑杆只在用户自己拖的时候刷新读数，光改偏好它是不知道的。
-     * 跟 [refreshCarInfoPage] 同一个套路：在本页控件里重建本页。
-     *
-     * ⚠️ 页面 key 有三个（导航树里是 `lyric`，深链还有 `desktoplyric` /
-     * `clusterlyric`），三者都渲染 [pageLyric]，所以都要认。
-     */
-    fun refreshLyricPage() {
-        if (selectedKey == "lyric" || selectedKey == "desktoplyric" || selectedKey == "clusterlyric") {
-            select(selectedKey)
+        if (selectedKey == "wallpaper" || (selectedKey == "wallpaper_lyric" && (activeSubTabs["wallpaper_lyric"] ?: 0) == 0)) {
+            selectKeepingScroll(selectedKey)
         }
     }
 
-    private fun select(key: String) {
+    /** 重建「车辆信息 / 外观与日夜」页。 */
+    fun refreshCarInfoPage() {
+        if (selectedKey == "carinfo" || selectedKey == "appearance") selectKeepingScroll(selectedKey)
+    }
+
+    /** 重建「歌词」页。 */
+    fun refreshLyricPage() {
+        if (selectedKey == "lyric" || selectedKey == "desktoplyric" || selectedKey == "clusterlyric" ||
+            (selectedKey == "wallpaper_lyric" && (activeSubTabs["wallpaper_lyric"] ?: 0) == 1)
+        ) {
+            selectKeepingScroll(selectedKey)
+        }
+    }
+
+    private fun select(rawKey: String) {
+        val key = resolveCanonicalKey(rawKey)
         selectedKey = key
         for ((k, row) in navRows) {
             paintNavRow(k, row, k == key)
         }
-        // 「启动后」只属于「启动切换」页
-        // 「开源与声明」不在导航组里，标题固定
-        // 合并掉的那几个 key 仍然**保留路由**（外部深链 / 旧快捷入口
-        // 可能还在用它们），但它们已经不在导航树里了 —— 所以标题要单独给，
-        // 否则深链进来会看到一片空白标题。
+        // OEM 增强模式：驱动水银胶囊（Muse-Flow 弹簧滑行）或特斯拉哑光指示器定位
+        val indicator = navMercuryIndicator
+        val targetY = navRowY[key]
+        if (indicator != null && targetY != null) {
+            indicator.visibility = View.VISIBLE
+            indicator.animate().cancel()
+            if (!navMercuryPositioned || !indicator.isAttachedToWindow) {
+                indicator.translationY = targetY
+                navMercuryPositioned = true
+            } else if (glassPal.isMuse) {
+                indicator.animate()
+                    .translationY(targetY)
+                    .setDuration(300L)
+                    .setInterpolator(OvershootInterpolator(0.85f))
+                    .start()
+            } else {
+                indicator.animate()
+                    .translationY(targetY)
+                    .setDuration(160L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
+        } else if (indicator != null) {
+            indicator.visibility = View.INVISIBLE
+        }
+
         val label = when (key) {
+            "appearance" -> "外观与日夜"
+            "wallpaper_lyric" -> "壁纸与歌词"
+            "media_voice" -> if (isPatchedXiaokaInstalled()) "音乐与小咔" else "媒体源"
+            "updates_plugins" -> "更新与插件"
+            "maint_restart" -> "维护与重启"
+            "advanced_about" -> "高级与关于"
+            "diagnostics" -> "信号自检"
             "about" -> "关于"
             "autostart" -> "启动与开机"
+            "cluster" -> "方向盘与按键"
             "desktoplyric", "clusterlyric" -> "歌词"
             "quickapps" -> "Dock 与导航栏"
-            else -> mergedGroups.flatMap { it.items }.firstOrNull { it.key == key }?.label ?: ""
+            else -> activeGroups.flatMap { it.items }.firstOrNull { it.key == key }?.label
+                ?: mergedGroups.flatMap { it.items }.firstOrNull { it.key == key }?.label
+                ?: ""
         }
         pageTitle.text = label
         pageHeaderBadge?.setIcon(navIconFor(key))
-        // 离开上一页：把这一页挂的监听 / 定时器摘掉
-        // （氛围灯页订阅了实时频谱）
         pageTeardown?.invoke()
         pageTeardown = null
         body.removeAllViews()
-        // 媒体源浮层挂在设置层自己身上（不是 body），换页时也要摘掉，
-        // 否则切来切去会一层层叠着隐藏的旧浮层。
         removeMediaPopupLayer()
-        // 卡片圆点跟着这一页一起换（新页会重新登记）——
-        // 不清的话会拿着上一页的旧视图去「鼓」。
         cardRadios.clear()
         bodyScroll.scrollTo(0, 0)
-        // 离开 ADB 页就把结果回调摘掉：后台操作回来时不该再去刷新已经不存在的视图
-        if (key != "adb") adbOnResult = null
-        // 排障场景：用户进了哪一页 —— 记录页面 key 与中文名
+        if (key != "adb" && !(key == "advanced_about" && (activeSubTabs["advanced_about"] ?: 0) == 2)) {
+            adbOnResult = null
+        }
         Logx.event(LogTags.SETTING, "进入设置页", "page" to key, "name" to label)
         when (key) {
+            // OEM 7 页精简合并入口
+            "appearance" -> pageAppearance()
+            "wallpaper_lyric" -> pageWallpaperLyric()
+            "media_voice" -> pageMediaVoice()
+            "updates_plugins" -> pageUpdatesPlugins()
+            "maint_restart" -> pageMaintRestart()
+            "advanced_about" -> pageAdvancedAbout()
+            // 独立 / 兼容路由
             "boot" -> pageBoot()
-            "keys" -> pageKeys()
-            "cluster" -> pageCluster()
-            "tasks" -> pageTasks()
+            "keys", "cluster" -> pageKeys()
             "autostart" -> pageBoot()
             "daynight" -> pageDayNight()
             "wallpaper" -> pageWallpaper()
             "dualpip" -> pageDualPip()
-            "lan" -> pageLan()
             "apkstore" -> pageApkStore()
             "update" -> pageUpdate()
-            "autostop" -> pageAutostop()
             "hotspot" -> pageHotspot()
             "adb" -> pageAdb()
             "desktoplyric" -> pageLyric()
@@ -1013,42 +1301,36 @@ class SettingsOverlay(
             "logs" -> pageLogs()
             "plugins" -> pagePlugins()
             "maintenance" -> pageMaintenance()
-            "ambient" -> pageAmbient()
             "about" -> pageAbout()
         }
-        // 这一页建好了：补上刚才那次「圆点鼓一下」。
-        //
-        // 必须在**重建之后**才补 —— 重建之前播的动画会跟着旧视图一起被摘掉，
-        // 用户根本看不见（这是整页重建带来的坑，见 [pendingRadioBump]）。
         pendingRadioBump?.let { title ->
             pendingRadioBump = null
             cardRadios[title]?.let { Motion.bump(it) }
         }
     }
 
-    /**
-     * 左栏条目的选中态：**颜色渐变**到目标值。
-     *
-     * ## 为什么改成渐变
-     *
-     * 之前是硬切（字色、软底、描边一瞬间换掉）。
-     * 左栏在车机屏最左边，驾驶员只是**瞥一眼** ——
-     * 硬切很容易漏看「现在在哪一页」，尤其切页时眼睛还在正文上。
-     * 现在三个颜色都从**当前显示的颜色**渐变过去，
-     * 选中位置的变化才真的被看见。
-     *
-     * @param active 这一条是不是当前页
-     */
     private fun paintNavRow(key: String, row: NavRowViews, active: Boolean) {
-        val targetText = if (active) glassPal.accent else glassPal.textMain
+        val targetText = if (active) {
+            if (oemEnhancedMode && glassPal.isTesla) glassPal.textMain else glassPal.accent
+        } else {
+            if (oemEnhancedMode) glassPal.textSub else glassPal.textMain
+        }
         val targetIcon = if (active) glassPal.accent else glassPal.textSub
+        row.label.typeface = Typeface.create(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
+
+        // OEM 增强模式下底板交给最底层的滑动水银胶囊 / 特斯拉指示条绘制，条目自身保持透明，过渡无比丝滑
+        if (oemEnhancedMode) {
+            row.label.setTextColor(targetText)
+            row.icon?.setColor(targetIcon)
+            return
+        }
+
         val targetFill = if (active) glassPal.accentSoft else TRANSPARENT
         val targetStroke = if (active) glassPal.accentBorder else TRANSPARENT
-        row.label.typeface = Typeface.create(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
         val bg = row.container.background as? GradientDrawable
         if (bg == null) {
             row.label.setTextColor(targetText)
-            row.icon.setColor(targetIcon)
+            row.icon?.setColor(targetIcon)
             row.container.background = if (active) {
                 oemCardBg(context, targetFill, targetStroke, ROW_RADIUS)
             } else {
@@ -1068,12 +1350,12 @@ class SettingsOverlay(
             state.fill = targetFill
             state.stroke = targetStroke
             row.label.setTextColor(targetText)
-            row.icon.setColor(targetIcon)
+            row.icon?.setColor(targetIcon)
             bg.setColor(targetFill)
             bg.setStroke(1, targetStroke)
             return
         }
-        row.icon.setColor(targetIcon)
+        row.icon?.setColor(targetIcon)
         Motion.animateProgress(row.container, MotionSpec.STATE_BUMP_DURATION) { t ->
             val text = MotionSpec.lerpColor(fromText, targetText, t)
             val fill = MotionSpec.lerpColor(fromFill, targetFill, t)
@@ -1090,6 +1372,19 @@ class SettingsOverlay(
     // ------------------------------------------------------------- 控件库
 
     private fun section(title: String, parent: LinearLayout = hostCol) {
+        val tv = Ui.text(context, title, GROUP_LABEL, glassPal.textSub, bold = true).apply {
+            letterSpacing = 0.06f
+        }
+        if (oemEnhancedMode) {
+            parent.addView(
+                tv,
+                LinearLayout.LayoutParams(-1, -2).also {
+                    it.topMargin = if (parent.childCount == 0) 6 else GROUP_GAP
+                    it.bottomMargin = 10
+                },
+            )
+            return
+        }
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1097,11 +1392,8 @@ class SettingsOverlay(
         val bar = View(context).apply {
             background = oemPillBg(glassPal.accent, 2f)
         }
-        val tv = Ui.text(context, title, GROUP_LABEL, glassPal.textSub, bold = true).apply {
-            letterSpacing = 0.06f
-        }
-        row.addView(bar, LinearLayout.LayoutParams(4, 16))
-        row.addView(tv, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 10 })
+        row.addView(bar, LinearLayout.LayoutParams(4, 22))
+        row.addView(tv, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 12 })
         parent.addView(
             row,
             LinearLayout.LayoutParams(-1, -2).also {
@@ -1130,7 +1422,7 @@ class SettingsOverlay(
     private fun note(text: String, parent: LinearLayout = hostCol): TextView {
         // 说明行打上标记，测试才能从视图树里把它挑出来
         // （见 [SettingsCopyTest]）—— 精简文案后要能盯住「别又加回来」。
-        val tv = Ui.text(context, text, 16f, pal.textDim).apply {
+        val tv = Ui.text(context, text, 20f, pal.textDim).apply {
             setLineSpacing(8f, 1f)
             tag = NOTE_MARK
         }
@@ -1158,7 +1450,7 @@ class SettingsOverlay(
      * 所以：**日志预览走 [noteRaw]，不进文案白名单**。
      */
     private fun noteRaw(text: String, parent: LinearLayout = hostCol): TextView {
-        val tv = Ui.text(context, text, 16f, pal.textDim).apply {
+        val tv = Ui.text(context, text, 20f, pal.textDim).apply {
             setLineSpacing(8f, 1f)
         }
         parent.addView(tv, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 10 })
@@ -1185,13 +1477,17 @@ class SettingsOverlay(
         height: Int = ROW_H,
         onRowClick: (() -> Unit)? = null,
     ) {
-        val holder = FrameLayout(context).apply {
-            background = oemCardBg(context, glassPal.softBg, glassPal.border, ROW_RADIUS)
-            setPadding(20, 0, 20, 0)
+        val effectiveH = if (subtitle.isNullOrEmpty()) height.coerceAtMost(92) else height.coerceAtLeast(104)
+        val holder = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = effectiveH
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+            setPadding(20, 14, 20, 14)
         }
         if (onRowClick != null) {
             holder.isClickable = true
-            Motion.press(holder, MotionSpec.PRESS_SCALE_ROW)
+            if (oemEnhancedMode) oemAttachTactilePress(holder) { glassPal.uiStyle } else Motion.press(holder, MotionSpec.PRESS_SCALE_ROW)
             holder.setOnClickListener { onRowClick() }
         }
         val textBox = LinearLayout(context).apply {
@@ -1204,22 +1500,24 @@ class SettingsOverlay(
         )
         if (!subtitle.isNullOrEmpty()) {
             textBox.addView(
-                Ui.text(context, subtitle, ROW_SUB, glassPal.textSub).apply { tag = SUBTITLE_MARK },
+                Ui.text(context, subtitle, ROW_SUB, glassPal.textSub).apply {
+                    tag = SUBTITLE_MARK
+                    setLineSpacing(4f, 1f)
+                },
                 LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 4 },
             )
         }
         holder.addView(
             textBox,
-            FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL or Gravity.START).also {
-                it.rightMargin = ROW_CONTROL_GAP + 80
+            LinearLayout.LayoutParams(0, -2, 1f).also {
+                it.rightMargin = ROW_CONTROL_GAP
             },
         )
         holder.addView(
             control,
-            FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END),
+            LinearLayout.LayoutParams(-2, -2),
         )
-        val effectiveH = if (subtitle.isNullOrEmpty()) height.coerceAtMost(84) else height.coerceAtLeast(88)
-        hostCol.addView(holder, LinearLayout.LayoutParams(-1, effectiveH).also { it.bottomMargin = 10 })
+        hostCol.addView(holder, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 10 })
     }
 
     /**
@@ -1261,22 +1559,29 @@ class SettingsOverlay(
         valueColor: Int? = null,
         parent: LinearLayout = hostCol,
     ): TextView {
-        val holder = FrameLayout(context).apply {
-            background = oemCardBg(context, glassPal.softBg, glassPal.border, 12f)
-            setPadding(18, 0, 18, 0)
+        val holder = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = KV_ROW_H
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+            setPadding(18, 12, 18, 12)
         }
         holder.addView(
-            Ui.text(context, label, 16f, glassPal.textSub, bold = false).apply { gravity = Gravity.CENTER_VERTICAL },
-            FrameLayout.LayoutParams(-1, -1),
+            Ui.text(context, label, 22f, glassPal.textSub, bold = false).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            },
+            LinearLayout.LayoutParams(-2, -2).also { it.rightMargin = 16 },
         )
-        val readout = Ui.text(context, value, 16f, valueColor ?: if (ok) glassPal.accent else glassPal.textMain, bold = true).apply {
+        val readout = Ui.text(context, value, 22f, valueColor ?: if (ok) glassPal.accent else glassPal.textMain, bold = true).apply {
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            fontFeatureSettings = "tnum"
+            setLineSpacing(4f, 1f)
         }
         holder.addView(
             readout,
-            FrameLayout.LayoutParams(-2, -1, Gravity.CENTER_VERTICAL or Gravity.END),
+            LinearLayout.LayoutParams(0, -2, 1f),
         )
-        parent.addView(holder, LinearLayout.LayoutParams(-1, KV_ROW_H).also { it.bottomMargin = 8 })
+        parent.addView(holder, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 8 })
         return readout
     }
 
@@ -1353,7 +1658,7 @@ class SettingsOverlay(
         chipH: Int = 0,
     ) {
         val holder = FrameLayout(context).apply {
-            background = oemCardBg(context, glassPal.softBg, glassPal.border, ROW_RADIUS)
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
             setPadding(20, 0, 20, 0)
         }
         val labelBox = LinearLayout(context).apply {
@@ -1403,7 +1708,7 @@ class SettingsOverlay(
                 it.leftMargin = labelTaken
             },
         )
-        val effectiveH = if (subtitle.isNullOrEmpty()) height.coerceAtMost(84) else height.coerceAtLeast(90)
+        val effectiveH = if (subtitle.isNullOrEmpty()) height.coerceAtMost(92) else height.coerceAtLeast(104)
         hostCol.addView(holder, LinearLayout.LayoutParams(-1, effectiveH).also { it.bottomMargin = 10 })
     }
 
@@ -1423,21 +1728,27 @@ class SettingsOverlay(
     ): LinearLayout {
         val seg = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            // 容器**不画底**：选项之间留 8px 空隙，靠各自的胶囊分界。
-            background = Ui.round(TRANSPARENT, PILL, 0f, TRANSPARENT)
+            if (oemEnhancedMode && glassPal.isTesla) {
+                background = oemCardBg(context, glassPal.cardBg, glassPal.border, 10f)
+                setPadding(4, 4, 4, 4)
+            } else {
+                // 容器**不画底**：选项之间留 8px 空隙，靠各自的胶囊分界。
+                background = Ui.round(TRANSPARENT, PILL, 0f, TRANSPARENT)
+            }
             // 打标记，测试要能断言「哪一页还在用 chip 行」。
             tag = CHIP_SEG_MARK
         }
         val views = ArrayList<TextView>()
+        val chipRadius = if (oemEnhancedMode && glassPal.isMuse) 999f else styleButtonRadius()
         options.forEachIndexed { index, text ->
-            val padX = if (chipH > 0) 16 else if (compact) 16 else 20
-            val padY = if (chipH > 0) 9 else 10
-            val item = Ui.text(context, text, 15f, glassPal.textMain)
+            val padX = if (chipH > 0) 18 else if (compact) 18 else 22
+            val padY = if (chipH > 0) 10 else 12
+            val item = Ui.text(context, text, 20f, glassPal.textMain)
             item.apply {
                 gravity = Gravity.CENTER
                 setPadding(padX, padY, padX, padY)
-                background = Ui.round(glassPal.cardBg, BUTTON_RADIUS, 1f, glassPal.border)
-                Motion.press(this)
+                background = Ui.round(glassPal.cardBg, chipRadius, 1f, glassPal.border)
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
             }
             item.setOnClickListener {
                 views.forEachIndexed { i, v -> paintSegment(v, i == index) }
@@ -1447,7 +1758,9 @@ class SettingsOverlay(
             views.add(item)
             seg.addView(
                 item,
-                LinearLayout.LayoutParams(-2, -2).also { if (index > 0) it.leftMargin = 8 },
+                LinearLayout.LayoutParams(-2, -2).also {
+                    if (index > 0) it.leftMargin = if (oemEnhancedMode && glassPal.isTesla) 4 else 8
+                },
             )
         }
         views.forEachIndexed { i, v -> paintSegment(v, i == selectedIndex, animate = false) }
@@ -1455,9 +1768,22 @@ class SettingsOverlay(
     }
 
     private fun paintSegment(seg: TextView, active: Boolean, animate: Boolean = true) {
-        val targetText = if (active) glassPal.accent else glassPal.textMain
-        val targetFill = if (active) glassPal.accentSoft else glassPal.cardBg
-        val targetStroke = if (active) glassPal.accentBorder else glassPal.border
+        val isTeslaSeg = oemEnhancedMode && glassPal.isTesla
+        val targetText = if (active) {
+            if (isTeslaSeg) glassPal.textMain else glassPal.accent
+        } else {
+            if (isTeslaSeg) glassPal.textSub else glassPal.textMain
+        }
+        val targetFill = if (active) {
+            if (isTeslaSeg) glassPal.elevatedBg else glassPal.accentSoft
+        } else {
+            if (isTeslaSeg) TRANSPARENT else glassPal.cardBg
+        }
+        val targetStroke = if (active) {
+            if (isTeslaSeg) glassPal.border else glassPal.accentBorder
+        } else {
+            if (isTeslaSeg) TRANSPARENT else glassPal.border
+        }
         seg.typeface = Typeface.create(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
         val state = segmentPaints[seg]
             ?: SegmentPaint(targetText, targetFill, targetStroke).also { segmentPaints[seg] = it }
@@ -1497,11 +1823,12 @@ class SettingsOverlay(
 
     /** 一行选择器：左侧标题 + 右侧当前值（点开另一个面板）。 */
     private fun pickerRow(label: String, valueText: String, onClick: () -> Unit) {
-        val value = Ui.text(context, valueText, 15f, glassPal.textMain, bold = true).apply {
+        val value = Ui.text(context, valueText, 20f, glassPal.textMain, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(20, 10, 20, 10)
-            background = oemCardBg(context, glassPal.cardBg, glassPal.border, BUTTON_RADIUS)
-            Motion.press(this)
+            minHeight = 52
+            setPadding(22, 10, 22, 10)
+            background = oemCardBg(context, glassPal.cardBg, glassPal.border, styleButtonRadius())
+            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
             setOnClickListener { onClick() }
         }
         row(value, label, onRowClick = onClick)
@@ -1550,60 +1877,50 @@ class SettingsOverlay(
         height: Int,
         onPick: (Int) -> Unit,
     ) {
-        val holder = FrameLayout(context)
+        val holder = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = height.coerceAtLeast(82)
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+            setPadding(20, 12, 20, 12)
+            isClickable = true
+        }
         holder.addView(
-            Ui.text(context, label, ROW_TITLE, pal.text, bold = true).apply {
+            Ui.text(context, label, ROW_TITLE, glassPal.textMain, bold = true).apply {
                 gravity = Gravity.CENTER_VERTICAL
             },
-            FrameLayout.LayoutParams(CHIP_LABEL_W, -1),
+            LinearLayout.LayoutParams(0, -2, 1f).also { it.rightMargin = 16 },
         )
 
         val valueText = Ui.text(
             context,
             sources.getOrNull(selectedIndex)?.label ?: "未选择",
-            16f,
-            pal.text,
+            20f,
+            glassPal.textMain,
+            bold = true,
         ).apply {
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
             tag = DROPDOWN_VALUE_MARK
         }
-        val chevron = Ui.text(context, "⌄", 16f, pal.textDim).apply { gravity = Gravity.CENTER }
+        val chevron = Ui.text(context, "⌄", 20f, glassPal.textSub).apply { gravity = Gravity.CENTER }
         val valueBox = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.round(pal.surfaceSoft, ROW_RADIUS, 1f, Skin.GLASS_STROKE)
-            setPadding(24, 12, 20, 12)
+            minimumHeight = 52
+            background = oemCardBg(context, glassPal.cardBg, glassPal.border, styleButtonRadius())
+            setPadding(24, 10, 20, 10)
             isClickable = true
         }
         valueBox.addView(valueText, LinearLayout.LayoutParams(-2, -2))
         valueBox.addView(chevron, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 12 })
-        holder.addView(
-            valueBox,
-            FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END),
-        )
-        hostCol.addView(holder, LinearLayout.LayoutParams(-1, height))
-        hairline()
+        holder.addView(valueBox, LinearLayout.LayoutParams(-2, -2))
+        hostCol.addView(holder, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 10 })
 
-        // ---- 浮层：挂在**设置层自己**身上（不是 PopupWindow）----
-        //
-        // 为什么不用 PopupWindow：① 它另起窗口，盖不住本层 Dock 的圆角；
-        // ② 单元测试拿不到内容视图（PopupWindow 的内容不在 overlay 的视图树里）。
-        // 挂在 overlay 上既能压过两块玻璃面板，也能被测试直接检索。
-        // 版式与 `ui/SourceMenuLayer.kt` **逐项对齐**（画板 11 三处入口是同一枚浮层）：
-        // 361×625、圆角 28、L2 玻璃、标题 13、行高 64、行文字 20、「当前」12 靠右。
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = GlassDrawable(
-                radius = 28f,
-                fill = pal.surfaceStrong,
-                strokeColor = Skin.GLASS_STROKE,
-                shadow = true,
-                sheen = true,
-            )
+            background = settingsSurfaceBg(glassPal.elevatedBg, glassPal.border, stylePanelRadius())
             isClickable = true
-            // 与 `SourceMenuLayer` 一样是 8px 四周内边 —— 纵向 0 会让标题行高少 8px
-            // （复核实测：标题中心距顶 21 vs 首页 29）。
-            setPadding(8, 8, 8, 8)
+            setPadding(12, 12, 12, 12)
             tag = MEDIA_POPUP_TAG
         }
         val layer = FrameLayout(context).apply {
@@ -1612,7 +1929,6 @@ class SettingsOverlay(
             setOnClickListener { hidePopup() }
         }
         layer.addView(panel, LayoutParams(MEDIA_POPUP_W, MEDIA_POPUP_H))
-        // 页面每次重建都会重新走这里 —— 先把上一层的浮层摘掉，否则会一层层叠上去。
         removeMediaPopupLayer()
         addView(layer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
@@ -1622,19 +1938,17 @@ class SettingsOverlay(
         val tags = ArrayList<TextView>()
 
         panel.addView(
-            Ui.text(context, "切换音乐来源", 13f, pal.textDim).apply {
+            Ui.text(context, "切换音乐来源", 18f, glassPal.textSub, bold = true).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(10, 0, 0, 0)
+                setPadding(14, 0, 0, 0)
             },
             LinearLayout.LayoutParams(-1, MEDIA_POPUP_HEADER_H),
         )
-        // 9 行 × 64 + 44 会超出 625 的内框 —— 首页那个浮层本来就是 ScrollView，
-        // 这里也套一层，避免末行被裁（不复用 ScrollView 时实测裁 11px）。
         val listBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(context).apply {
             isFillViewport = true
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         }
         scroll.addView(
             listBox,
@@ -1642,39 +1956,41 @@ class SettingsOverlay(
         )
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
+        val itemRadius = styleButtonRadius()
         fun paint() {
             rows.forEachIndexed { i, row ->
                 val active = i == current
                 row.background = if (active) {
-                    Ui.round(pal.withAlpha(pal.accent, 0x1F), 20f)
+                    oemCardBg(context, glassPal.accentSoft, glassPal.accentBorder, itemRadius)
                 } else {
                     null
                 }
+                labels[i].typeface = Typeface.create(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
+                labels[i].setTextColor(if (active) glassPal.accent else glassPal.textMain)
                 tags[i].visibility = if (active) View.VISIBLE else View.GONE
             }
         }
 
         sources.forEachIndexed { index, src ->
-            // 与 `ui/SourceMenuLayer.kt` 的 `buildRow()` **同一套几何**：
-            // 行 64、品牌圆点 24（compound drawable）、名称左内边 18、「当前」右内边 16。
-            val row = FrameLayout(context).apply { isClickable = true }
+            val row = FrameLayout(context).apply {
+                isClickable = true
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ROW)
+            }
             val dot = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(src.brandColor)
-                setSize(24, 24)
+                setSize(22, 22)
             }
-            val name = Ui.text(context, src.label, 20f, pal.text).apply {
+            val name = Ui.text(context, src.label, 21f, glassPal.textMain).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(18, 0, 0, 0)
+                setPadding(18, 0, 80, 0)
                 setCompoundDrawablesWithIntrinsicBounds(dot, null, null, null)
                 compoundDrawablePadding = 14
                 tag = DROPDOWN_OPTION_MARK
-                // 名称自己也接点击：无障碍聚焦会落在文字上，
-                // 且测试/脚本按「文字可点」找入口时也找得到（行容器不可见文字）。
                 isClickable = true
             }
             row.addView(name, FrameLayout.LayoutParams(-1, -1))
-            val tagView = Ui.text(context, "当前", 12f, pal.accent).apply {
+            val tagView = Ui.text(context, "当前", 17f, glassPal.accent, bold = true).apply {
                 gravity = Gravity.CENTER_VERTICAL
             }
             row.addView(
@@ -1707,28 +2023,27 @@ class SettingsOverlay(
                 getLocationInWindow(self)
                 val px = loc[0] - self[0]
                 val py = loc[1] - self[1]
-                // 右缘对齐值胶囊；越界收进屏幕内。
+                val availBottom = (Design.H - bottomReserve).toInt() - 24
+                val minTop = Design.STATUS_H.toInt() + 12
+                val maxPopupH = (availBottom - minTop).coerceAtLeast(320)
+                val popupH = minOf(MEDIA_POPUP_H, maxPopupH)
                 val left = (px + box.width - MEDIA_POPUP_W)
                     .coerceIn(24, (width - 24 - MEDIA_POPUP_W).coerceAtLeast(24))
-                // 优先弹在值胶囊**下方**；下方放不下时才沿屏幕内夹住 ——
-                // 不能「放不下就翻到上面」，那样会盖掉状态栏（第一版实测顶到 y=25）。
-                // 面板此刻可能还没量过（height=0），用设计高度的兜底值。
-                val popupH = if (panel.height > 0) panel.height else 580
-                val minTop = Design.STATUS_H.toInt() + 8
                 val top = (py + box.height + 10)
-                    .coerceAtMost(Design.H.toInt() - 24 - popupH)
+                    .coerceAtMost(availBottom - popupH)
                     .coerceAtLeast(minTop)
-                (panel.layoutParams as LayoutParams).apply {
-                    leftMargin = left
-                    topMargin = top
+                (panel.layoutParams as LayoutParams).also { lp ->
+                    lp.height = popupH
+                    lp.leftMargin = left
+                    lp.topMargin = top
                 }
                 panel.requestLayout()
             }
         }
 
-        Motion.press(holder, MotionSpec.PRESS_SCALE_ROW)
+        if (oemEnhancedMode) oemAttachTactilePress(holder) { glassPal.uiStyle } else Motion.press(holder, MotionSpec.PRESS_SCALE_ROW)
         holder.setOnClickListener { openAt(valueBox) }
-        Motion.press(valueBox)
+        if (oemEnhancedMode) oemAttachTactilePress(valueBox) { glassPal.uiStyle } else Motion.press(valueBox)
         valueBox.setOnClickListener { openAt(valueBox) }
     }
 
@@ -1761,64 +2076,56 @@ class SettingsOverlay(
         height: Int = ROW_H,
         onPick: (Int) -> Unit,
     ) {
-        // —— 行：标题 + 右侧「当前值 ⌄」 ——
-        val holder = FrameLayout(context)
+        val holder = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = height.coerceAtMost(92)
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+            setPadding(20, 12, 20, 12)
+            isClickable = true
+        }
         holder.addView(
-            Ui.text(context, label, ROW_TITLE, pal.text, bold = true).apply {
+            Ui.text(context, label, ROW_TITLE, glassPal.textMain, bold = true).apply {
                 gravity = Gravity.CENTER_VERTICAL
             },
-            FrameLayout.LayoutParams(CHIP_LABEL_W, -1),
+            LinearLayout.LayoutParams(0, -2, 1f).also { it.rightMargin = 16 },
         )
 
-        val valueText = Ui.text(context, options.getOrNull(selectedIndex) ?: "未选择", 16f, pal.text).apply {
+        val valueText = Ui.text(context, options.getOrNull(selectedIndex) ?: "未选择", 20f, glassPal.textMain, bold = true).apply {
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            // 打标记，测试才能从视图树里把「当前值」挑出来
-            // （见 [SettingsCopyTest]）。
             tag = DROPDOWN_VALUE_MARK
         }
-        val chevron = Ui.text(context, "⌄", 16f, pal.textDim).apply { gravity = Gravity.CENTER }
+        val chevron = Ui.text(context, "⌄", 20f, glassPal.textSub).apply { gravity = Gravity.CENTER }
         val valueBox = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            // 值胶囊与 [pickerRow] 同款：surfaceSoft 底 + 1px 玻璃描边 + 行圆角。
-            background = Ui.round(pal.surfaceSoft, ROW_RADIUS, 1f, Skin.GLASS_STROKE)
-            setPadding(24, 12, 20, 12)
+            minimumHeight = 52
+            background = oemCardBg(context, glassPal.cardBg, glassPal.border, styleButtonRadius())
+            setPadding(24, 10, 20, 10)
             isClickable = true
         }
         valueBox.addView(valueText, LinearLayout.LayoutParams(-2, -2))
         valueBox.addView(chevron, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 12 })
-        holder.addView(
-            valueBox,
-            FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END),
-        )
+        holder.addView(valueBox, LinearLayout.LayoutParams(-2, -2))
 
-        hostCol.addView(holder, LinearLayout.LayoutParams(-1, height))
-        hairline()
+        hostCol.addView(holder, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 10 })
 
-        // —— 展开面板：直接挂在 body 里、紧跟这一行 ——
-        //
-        // 收起时 GONE（不占空间），展开时 VISIBLE —— 下方的内容自然被推下去。
-        // 这样不用在展开时挪 view 的位置，也就不会出现「展开后插错行」的坑。
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            background = Ui.round(pal.surfaceSoft, ROW_RADIUS, 1f, Skin.GLASS_STROKE)
-            setPadding(0, 6, 0, 6)
+            background = settingsSurfaceBg(glassPal.cardBg, glassPal.border, styleRowRadius())
+            setPadding(8, 8, 8, 8)
         }
         hostCol.addView(panel, LinearLayout.LayoutParams(-1, -2).also {
-            // 面板**底部**也要留间距 ——
-            // 不留的话展开的列表会直接贴住下面那一行（跟 actionButton 那个毛病一样）。
-            // GONE 时这个 margin 不生效，收起状态不占任何空间。
-            it.bottomMargin = 20
+            it.bottomMargin = 14
         })
 
-        // 当前选中项的画法（选中 = 强调色底 + 强调色字 + 加粗）。
+        val optRadius = styleButtonRadius()
         fun paintOption(item: TextView, active: Boolean) {
-            item.setTextColor(if (active) pal.accent else pal.textDim)
+            item.setTextColor(if (active) glassPal.accent else glassPal.textMain)
             item.typeface = Typeface.create(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
             item.background = if (active) {
-                // 选中 = accent 12% 底（画板口径），圆角跟行一致。
-                Ui.round(pal.accentSoft, ROW_RADIUS)
+                oemCardBg(context, glassPal.accentSoft, glassPal.accentBorder, optRadius)
             } else {
                 null
             }
@@ -1826,17 +2133,15 @@ class SettingsOverlay(
 
         val optionViews = ArrayList<TextView>()
         options.forEach { text ->
-            val item = Ui.text(context, text, 16f, pal.textDim).apply {
+            val item = Ui.text(context, text, 20f, glassPal.textMain).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(24, 0, 24, 0)
-                // 打标记，测试才能从视图树里把「展开后的选项」挑出来。
+                setPadding(20, 0, 20, 0)
                 tag = DROPDOWN_OPTION_MARK
                 isClickable = true
-                // 按压反馈：选项是展开列表里唯一能点的东西。
-                Motion.press(this, MotionSpec.PRESS_SCALE_ROW)
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ROW)
             }
             optionViews.add(item)
-            panel.addView(item, LinearLayout.LayoutParams(-1, 56))
+            panel.addView(item, LinearLayout.LayoutParams(-1, 58))
         }
 
         var current = selectedIndex
@@ -1846,35 +2151,31 @@ class SettingsOverlay(
         fun toggle() {
             expanded = !expanded
             panel.visibility = if (expanded) View.VISIBLE else View.GONE
-            // 箭头转 180° —— **带着过程转**，不是一瞬间翻过去。
-            //
-            // 箭头是「这一列能不能展开」的唯一提示：
-            // 一瞬间翻面的话，余光里只看到两个形状的切换，
-            // 转过去才知道「它会动」。
             chevron.animate()
                 .rotation(if (expanded) 180f else 0f)
                 .setDuration(MotionSpec.KNOB_DURATION)
                 .setInterpolator(Motion.STANDARD)
                 .start()
             if (expanded) {
-                // 展开后把选项带进可视区 ——
-                // 这一行可能在正文底部，展开的列表整个落在屏幕外的话，
-                // 用户会看到「点了没反应」。
                 panel.post {
-                    val y = panel.top
-                    if (y + panel.height > bodyScroll.height) {
-                        bodyScroll.scrollTo(0, (y - bodyScroll.height / 3).coerceAtLeast(0))
+                    var y = panel.top
+                    var p: android.view.ViewParent? = panel.parent
+                    while (p is View && p !== body) {
+                        val pv = p as View
+                        y += pv.top
+                        p = pv.parent
+                    }
+                    val viewBottom = bodyScroll.scrollY + bodyScroll.height
+                    if (y + panel.height > viewBottom) {
+                        bodyScroll.smoothScrollTo(0, (y - bodyScroll.height / 3).coerceAtLeast(0))
                     }
                 }
             }
         }
 
-        holder.isClickable = true
-        // 按压反馈：这一行（标题 / 值）都能点，整行用「行」的缩放幅度。
-        Motion.press(holder, MotionSpec.PRESS_SCALE_ROW)
+        if (oemEnhancedMode) oemAttachTactilePress(holder) { glassPal.uiStyle } else Motion.press(holder, MotionSpec.PRESS_SCALE_ROW)
         holder.setOnClickListener { toggle() }
-        // 值盒自己也是可点的入口 —— 它比整行小，用标准幅度更清楚。
-        Motion.press(valueBox)
+        if (oemEnhancedMode) oemAttachTactilePress(valueBox) { glassPal.uiStyle } else Motion.press(valueBox)
         valueBox.setOnClickListener { toggle() }
 
         optionViews.forEachIndexed { index, item ->
@@ -1989,24 +2290,23 @@ class SettingsOverlay(
         val holder = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = oemCardBg(context, glassPal.softBg, glassPal.border, ROW_RADIUS)
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
             setPadding(20, 0, 20, 0)
         }
         val caption = Ui.text(context, label, ROW_TITLE, glassPal.textMain, bold = true).apply {
             gravity = Gravity.CENTER_VERTICAL
+            minWidth = 148
+            maxWidth = 224
+            maxLines = 2
         }
-        val readout = Ui.text(context, format?.invoke(value) ?: "$value$unit", 14f, glassPal.accent, bold = true).apply {
+        val readout = Ui.text(context, format?.invoke(value) ?: "$value$unit", 19f, glassPal.accent, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(12, 0, 12, 0)
-            background = oemPillBg(glassPal.accentSoft, 10f)
+            fontFeatureSettings = "tnum"
+            minWidth = 104
+            maxLines = 1
+            setPadding(16, 0, 16, 0)
+            background = oemPillBg(glassPal.accentSoft, if (oemEnhancedMode && glassPal.isMuse) 999f else 8f)
         }
-        /**
-         * 读数「顶一下」。
-         *
-         * 拖动时数值是**连续**跳的 —— 每一跳都顶一下的话读数会一直抖，
-         * 看着像坏了。所以上一次没顶完就不再顶：
-         * 顶一次，歇一个 [MotionSpec.VALUE_DURATION]。
-         */
         var nudging = false
         fun nudgeReadout() {
             if (nudging) return
@@ -2014,30 +2314,22 @@ class SettingsOverlay(
             Motion.nudge(readout)
             readout.postDelayed({ nudging = false }, MotionSpec.VALUE_DURATION)
         }
-        // 标签 220 够放下「卡片透明度」这类 5 字标签；剩下的宽度都给滑杆
-        // 。
-        holder.addView(caption, LinearLayout.LayoutParams(SLIDER_LABEL_W, -1))
+        holder.addView(caption, LinearLayout.LayoutParams(-2, -2))
         val bar = SeekBar(context).apply {
             this.max = ((max - min) / step).coerceAtLeast(0)
             progress = ((value - min) / step).coerceIn(0, this.max)
-            progressTintList = android.content.res.ColorStateList.valueOf(pal.accent)
-            // （用户反馈「滑杆看不见/压在字上」）：轨道底色要给出来。
-            // 不给时 SeekBar 用系统默认灰，在近白面板上几乎看不见 ——
-            // 圆角为 0 的那一档（进度 0）就只剩一个白点悬在空白里。
+            progressTintList = android.content.res.ColorStateList.valueOf(glassPal.accent)
             progressBackgroundTintList =
                 android.content.res.ColorStateList.valueOf(
-                    (pal.text and 0x00FFFFFF) or (0x24 shl 24),
+                    (glassPal.textMain and 0x00FFFFFF) or (0x2A shl 24),
                 )
-            // 滑块：强调色实心（原来写的是 0xFFF2FFFFFF —— 白色滑块落在白面板上等于没有）。
-            thumbTintList = android.content.res.ColorStateList.valueOf(pal.accent)
+            thumbTintList = android.content.res.ColorStateList.valueOf(glassPal.accent)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     val v = progress * step + min
                     val text = format?.invoke(v) ?: "$v$unit"
                     if (readout.text.toString() != text) {
                         readout.text = text
-                        // 数值跳了要「顶一下」——
-                        // 光换字在余光里抓不住，位移一下才知道「这里变了」。
                         nudgeReadout()
                     }
                     if (fromUser) {
@@ -2046,39 +2338,19 @@ class SettingsOverlay(
                     }
                 }
 
-                /**
-                 * 按下开始拖动 → **禁止祖先抢走 MOVE 事件**。
-                 *
-                 * ## 这是「第二道保险」
-                 *
-                 * 主防线是设置页整体的 [dispatchTouchEvent]（在 DOWN 派发之后
-                 * 就把标志置上，第一个 MOVE 就已经被保护）。
-                 * 这里再置一次是冗余的，但**无害且更保险**：
-                 * 万一将来有人改了主防线的置位时机，
-                 * 滑杆这一层还能自己把标志抢回来。
-                 *
-                 * ## 注意：这里只置位，**不复位**
-                 *
-                 * 复位交给设置页整体（[onDetachedFromWindow]）——
-                 * 在这里调 `false` 会把「设置页整体禁止拦截」的标志一起撤掉，
-                 * 反而让桌面又开始抢事件。
-                 */
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                    // 用外层的 holder 调（它和 SeekBar 同在这行里，效果一样：
-                    // `requestDisallowInterceptTouchEvent` 会从自己这层一路往上传递）。
                     holder.requestDisallowInterceptTouchEvent(true)
                 }
 
                 override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
             })
         }
-        holder.addView(bar, LinearLayout.LayoutParams(0, 40, 1f).also {
-            // 左右各留 16：左边与标题文字分开，右边给读数让位。
-            it.marginStart = 16
-            it.marginEnd = 16
+        holder.addView(bar, LinearLayout.LayoutParams(0, 56, 1f).also {
+            it.marginStart = 14
+            it.marginEnd = 14
         })
-        holder.addView(readout, LinearLayout.LayoutParams(SLIDER_READOUT_W, 34))
-        hostCol.addView(holder, LinearLayout.LayoutParams(-1, 78).also { it.bottomMargin = 10 })
+        holder.addView(readout, LinearLayout.LayoutParams(-2, 46))
+        hostCol.addView(holder, LinearLayout.LayoutParams(-1, 90).also { it.bottomMargin = 10 })
     }
 
     private fun bodyField(view: android.view.View, height: Int = 60) {
@@ -2104,19 +2376,28 @@ class SettingsOverlay(
         Ui.text(
             context,
             text,
-            16f,
-            if (primary || danger) 0xFFFFFFFF.toInt() else glassPal.textMain,
+            21f,
+            when {
+                danger -> 0xFFFFFFFF.toInt()
+                primary -> glassPal.accentInk
+                else -> glassPal.textMain
+            },
             bold = true,
         ).apply {
             gravity = if (full) Gravity.CENTER_VERTICAL or Gravity.START else Gravity.CENTER
             setPadding(BUTTON_PAD, 12, BUTTON_PAD, 12)
             tag = ACTION_BUTTON_MARK
+            val btnRadius = styleButtonRadius()
             background = when {
-                danger -> oemPillBg(glassPal.danger, BUTTON_RADIUS)
-                primary -> oemPillBg(glassPal.accent, BUTTON_RADIUS)
-                else -> oemCardBg(context, glassPal.softBg, glassPal.border, BUTTON_RADIUS)
+                danger -> oemPillBg(glassPal.danger, btnRadius)
+                primary -> oemPillBg(glassPal.accent, btnRadius)
+                else -> settingsSurfaceBg(glassPal.softBg, glassPal.border, btnRadius)
             }
-            Motion.press(this)
+            if (oemEnhancedMode) {
+                oemAttachTactilePress(this) { glassPal.uiStyle }
+            } else {
+                Motion.press(this)
+            }
         }
 
     private fun actionButton(
@@ -2128,7 +2409,7 @@ class SettingsOverlay(
     ): TextView {
         val tv = makeButton(text, primary, danger, full)
         tv.setOnClickListener { onClick() }
-        hostCol.addView(tv, LinearLayout.LayoutParams(if (full) -1 else -2, 56).also {
+        hostCol.addView(tv, LinearLayout.LayoutParams(if (full) -1 else -2, 64).also {
             it.topMargin = 12
             it.bottomMargin = 16
         })
@@ -2161,10 +2442,10 @@ class SettingsOverlay(
         }
         val l = makeButton(left, leftPrimary, false, false).apply { setOnClickListener { onLeft() } }
         val r = makeButton(right, false, false, false).apply { setOnClickListener { onRight() } }
-        row.addView(l, LinearLayout.LayoutParams(0, 56, 1f).also {
+        row.addView(l, LinearLayout.LayoutParams(0, 64, 1f).also {
             it.topMargin = 12; it.bottomMargin = 16
         })
-        row.addView(r, LinearLayout.LayoutParams(0, 56, 1f).also {
+        row.addView(r, LinearLayout.LayoutParams(0, 64, 1f).also {
             it.topMargin = 12; it.bottomMargin = 16; it.leftMargin = 14
         })
         hostCol.addView(row, LinearLayout.LayoutParams(-1, -2))
@@ -2176,18 +2457,19 @@ class SettingsOverlay(
         primary: Boolean = false,
         onClick: () -> Unit,
     ): TextView {
-        val tv = Ui.text(context, label, 16f, if (primary) 0xFFFFFFFF.toInt() else glassPal.textMain, bold = true).apply {
+        val r = styleButtonRadius()
+        val tv = Ui.text(context, label, 20f, if (primary) glassPal.accentInk else glassPal.textMain, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(24, 12, 24, 12)
             background = if (primary) {
-                oemPillBg(glassPal.accent, BUTTON_RADIUS)
+                oemPillBg(glassPal.accent, r)
             } else {
-                oemCardBg(context, glassPal.softBg, glassPal.border, BUTTON_RADIUS)
+                settingsSurfaceBg(glassPal.softBg, glassPal.border, r)
             }
-            Motion.press(this)
+            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
             setOnClickListener { onClick() }
         }
-        parent.addView(tv, LinearLayout.LayoutParams(-2, 54))
+        parent.addView(tv, LinearLayout.LayoutParams(-2, 60))
         return tv
     }
 
@@ -2293,66 +2575,19 @@ class SettingsOverlay(
 
     // ------------------------------------------------------------- 各页
 
-    /** 启动切换。 */
-    private fun bootBody() {
-        // 「自动导航投屏」这一项**删掉了**。
-        // 它写的 `start_navi_cast_enabled` 全仓没有任何代码读 —— 开机流程里
-        // 没有任何导航投屏动作，这个开关从设下那天起就是纯装饰。
-        // 跟「桌面开机启动」「胎压数字字号」不同，那两项现在有实现了（见下），
-        // 这一项没有 —— 留着只会继续骗人，所以整行拿掉。
-        //
-        // 落盘键 `start_navi_cast_enabled` 仍保留在 Prefs.kt，
-        // 将来真要做导航投屏时可以直接接回去。
-        switchRow("自动切换驾驶模式", prefs.startSwitchEnabled) {
-            val from = prefs.startSwitchEnabled
-            prefs.startSwitchEnabled = it
-            logSetting("start_switch_enabled", "自动切换驾驶模式", from, it)
-        }
-        // 动态读取本车支持的驾驶模式（无主线程 binder 开销，读不到时回落经济 / 舒适 / 运动）。
-        val bootModes = VehicleController.supportedDriveModes()
-        val modeLabels = bootModes.map { DriveMode.chipLabel(it) }
-        // 画板 s01 的目标驾驶模式是小胶囊（约 52×34、右端 1838）。
-        chipRow("目标驾驶模式", modeLabels, driveModeIndex(bootModes, prefs.startSwitchMode), chipH = 34) { idx ->
-            val from = prefs.startSwitchMode
-            val to = bootModes[idx]
-            prefs.startSwitchMode = to
-            logSetting("start_switch_mode", "目标驾驶模式", from, to)
-        }
-    }
-
-    /** 方控仪表（case "cluster"）。 */
-    private fun pageCluster() {
-        switchRow("桥接开关", prefs.flag(KEY_BRIDGE_ENABLED)) {
+    /** 方向盘与按键（合并原「方控仪表」桥接开关与「按键增强」）。 */
+    private fun pageKeys() {
+        section("方控媒体桥接")
+        switchRow("方控桥接开关", prefs.flag(KEY_BRIDGE_ENABLED), height = KEY_SWITCH_ROW_H) {
             val from = prefs.flag(KEY_BRIDGE_ENABLED)
             prefs.setFlag(KEY_BRIDGE_ENABLED, it)
             logSetting(KEY_BRIDGE_ENABLED, "方控桥接开关", from, it)
             // 桥不跟着开关即时启停的话，用户会以为「开了没反应」
             MusicController.get().syncBridgePreference()
         }
-        // 画板 s03 开关下面有一行说明（验收报告 P2-6：实现里缺了这行）。
-        // 走 noteRaw 是因为说明文案不在 SettingsCopyTest 的白名单里。
-        noteRaw("关闭后 CarDesk 不再接收方控按键，全部交还车机原厂逻辑。")
-    }
+        noteRaw("关闭后不再接管方向盘媒体按键，全部交还车机原厂逻辑。")
 
-    /** 按键增强。 */
-    /**
-     * 「按键增强」页。
-     *
-     * ## 行高是画板的紧凑档，不是 128
-     *
-     * 画板这页量出来是 93 / 106 / 112 —— 六行 128 会把 884px 的视口撑爆，
-     * 底部那块「按键通路」自检区被面板裁掉半截（验收报告：画板按钮
-     * 完整落在 y986..1025，实现里只剩上半截）。
-     * 现在逐行收窄（开关行 96、键位行 104、目标驾驶模式那行 110），
-     * 再加自检区的高度，合计落在面板内。
-     *
-     * ## chips 右对齐
-     *
-     * 画板每个键位的动作胶囊都**右对齐到正文右内边**（x 到 1866）。
-     * 这里不用单独处理 —— [chipRowCore] 里的 `fillViewport + gravity=END`
-     * 已经把全页的胶囊都推到右边了。
-     */
-    private fun pageKeys() {
+        section("按键增强")
         val keysContent = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
         fun renderKeysContent() {
@@ -2607,114 +2842,9 @@ class SettingsOverlay(
         return if (index >= 0) index else 0
     }
 
-    /** 外部增删改自动任务后刷新设置页列表。 */
-    fun refreshTasks() {
-        if (selectedKey == "tasks") select("tasks")
-    }
-
     /** 外部修改槽位 / 状态栏生效应用 / Dock 快捷应用后刷新「Dock 与导航栏」页。 */
     fun refreshDockPage() {
         if (selectedKey == "dock" || selectedKey == "quickapps") select(selectedKey)
-    }
-
-    /** 自动任务。 */
-    private fun pageTasks() {
-        // —— 标题行右侧是「导入示例」「+ 添加」
-        val header = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(Ui.text(context, "自动任务", 18f, pal.textDim), Ui.linear(0, -2, 1f))
-        header.addView(
-            Ui.text(context, "导入示例", 18f, pal.textDim).apply {
-                gravity = Gravity.CENTER
-                setPadding(16, 10, 16, 10)
-                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
-                setOnClickListener {
-                    val list = ScheduledTasks.load(prefs)
-                    val existingIds = list.map { it.id }.toSet()
-                    val added = ScheduledTasks.examplePresets().filter { it.id !in existingIds }
-                    if (added.isNotEmpty()) {
-                        list.addAll(added)
-                        ScheduledTasks.save(prefs, list)
-                    }
-                    select(selectedKey)
-                }
-            },
-            Ui.linear(-2, -2),
-        )
-        header.addView(
-            Ui.text(context, "+ 添加", 18f, pal.accent).apply {
-                gravity = Gravity.CENTER
-                setPadding(16, 10, 16, 10)
-                // 按压反馈：这是个纯文字的小入口，最需要提示「点到了」。
-                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
-                setOnClickListener {
-                    // 排障场景：点击添加直接进入新建任务编辑器
-                    Logx.event(LogTags.TASK, "从设置页直接打开新建任务")
-                    onEditTask?.invoke(null)
-                }
-            },
-            Ui.linear(-2, -2),
-        )
-        hostCol.addView(header, Ui.linear(-1, 44, 0f, 0, 12))
-
-        val tasks = ScheduledTasks.load(prefs)
-        // 排障场景：设置页里的任务列表为空 / 数量不对
-        Logx.i(LogTags.TASK, "自动任务页加载", "count" to tasks.size)
-        if (tasks.isEmpty()) {
-            hostCol.addView(
-                Ui.text(context, "暂无自动任务，可点击「导入示例」或「+ 添加」创建规则", 16f, pal.textFaint),
-                Ui.linear(-1, -2, 0f, 0, 12),
-            )
-        }
-        for (task in tasks) {
-            val toggle = BoardSwitch(context).apply {
-                tint = pal.accent
-                checked = task.enabled
-                setOnClickListener {
-                    val from = checked
-                    toggle()
-                    Motion.bump(this)
-                    val enabled = checked
-                    val list = ScheduledTasks.load(prefs)
-                    val idx = list.indexOfFirst { it.id == task.id }
-                    if (idx >= 0) {
-                        list[idx] = list[idx].copy(enabled = enabled)
-                        ScheduledTasks.save(prefs, list)
-                        if (enabled) {
-                            com.cardesk.launcher.core.TaskScheduler.schedule(context, list[idx])
-                        } else {
-                            cancelTask(task.id)
-                        }
-                    }
-                    Logx.event(
-                        LogTags.TASK,
-                        if (enabled) "从设置页启用自动任务" else "从设置页停用自动任务",
-                        "id" to task.id,
-                        "from" to from,
-                        "to" to enabled,
-                    )
-                }
-            }
-            row(
-                toggle,
-                appLabelOf(task.target) ?: ScheduledTasks.actionLabel(task),
-                ScheduledTasks.conditionLabel(task),
-                onRowClick = {
-                    Logx.event(LogTags.TASK, "从设置页编辑自动任务", "id" to task.id)
-                    onEditTask?.invoke(task)
-                },
-            )
-        }
-    }
-
-    private fun cancelTask(taskId: String) {
-        runCatching { com.cardesk.launcher.core.TaskScheduler.cancel(context, taskId) }
-            .onFailure {
-                // 排障场景：任务删了但闹钟没取消掉
-                Logx.w(LogTags.TASK, "取消任务调度失败", it, "id" to taskId)
-            }
     }
 
     private fun appLabelOf(pkg: String): String? {
@@ -2752,29 +2882,309 @@ class SettingsOverlay(
      * 「桌面开机启动」只有 1 个开关，单开一页太浪费。
      */
     private fun pageBoot() {
-        if (oemEnhancedMode) {
-            section("驾驶模式")
-            bootBody()
-            return
-        }
-        // 画板 s01 只有**一个**「开机自启」组标题（以前「启动后」是正文区上方
-        // 额外挂的一个 16px 小字，和组标题重复，本轮已删）。
         section("开机自启")
         autostartBody()
-        bootBody()
-        // 画板底部有一行风险提示（y≈583），以前实现里缺这一句
-        // （验收报告 P1-10「说明缺失」）：
-        // 「关闭『桌面开机启动』后，开机停在系统桌面，需要手动打开 CarDesk。」
-        //
-        // 走 [noteRaw]：它是画板**新加**的一条文案，而「说明文字只能剩白名单里那几类」
-        // 的白名单在 `SettingsCopyTest`（本轮禁改的测试文件）里 —— 用 [note] 会
-        // 让白名单回归误报「又加回来了」。这里不冒充「说明」标记，
-        // 白名单该补哪一条由测试文件的维护者按画板补。
         noteRaw("关闭「桌面开机启动」后，开机停在系统桌面，需要手动打开 CarDesk。")
+    }
+
+    // =========================================================================
+    // OEM 增强模式：7 页双风格合并页面（外观与日夜 / 壁纸与歌词 / 音乐与小咔 / 更新与插件 / 维护与重启 / 高级与关于）
+    // =========================================================================
+
+    /**
+     * 合并页顶部分段 Tab 切换条：
+     * - **Muse-Flow**：悬浮大胶囊轨道 + 1px 顶部高光激活胶囊 + 弹簧触感；
+     * - **特斯拉极简**：全宽水平分段控制条（Tesla Segmented Control），等宽哑光分格。
+     */
+    private fun subTabBar(pageKey: String, tabs: List<String>, activeIndex: Int) {
+        val isMuse = glassPal.isMuse
+        val track = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(6, 6, 6, 6)
+            background = settingsSurfaceBg(
+                fill = glassPal.softBg,
+                stroke = glassPal.border,
+                radius = if (isMuse) 999f else 12f,
+                specular = false,
+            )
+        }
+        tabs.forEachIndexed { idx, label ->
+            val selected = idx == activeIndex
+            val tabView = Ui.text(
+                context,
+                label,
+                21f,
+                when {
+                    selected && isMuse -> glassPal.accent
+                    selected -> glassPal.textMain
+                    else -> glassPal.textSub
+                },
+                bold = selected,
+            ).apply {
+                gravity = Gravity.CENTER
+                setPadding(28, 0, 28, 0)
+                background = if (selected) {
+                    settingsSurfaceBg(
+                        fill = glassPal.elevatedBg,
+                        stroke = if (isMuse) glassPal.accentBorder else glassPal.border,
+                        radius = if (isMuse) 999f else 9f,
+                        specular = isMuse,
+                    )
+                } else {
+                    null
+                }
+                oemAttachTactilePress(this) { glassPal.uiStyle }
+                setOnClickListener {
+                    if (activeIndex != idx) {
+                        activeSubTabs[pageKey] = idx
+                        select(pageKey)
+                    }
+                }
+            }
+            val lp = if (isMuse) {
+                LinearLayout.LayoutParams(-2, 54).also { if (idx > 0) it.leftMargin = 4 }
+            } else {
+                LinearLayout.LayoutParams(0, 54, 1f).also { if (idx > 0) it.leftMargin = 4 }
+            }
+            track.addView(tabView, lp)
+        }
+        hostCol.addView(
+            track,
+            LinearLayout.LayoutParams(if (isMuse) -2 else -1, 66).also {
+                it.topMargin = 4
+                it.bottomMargin = 18
+            },
+        )
+    }
+
+    /** 视觉与座舱 ①：外观与日夜（双 UI 风格切换 + 4 套四字主题色 + 日夜切换 + 胎压字号 / 03 车模编号）。 */
+    private fun pageAppearance() {
+        val curStyle = OemThemeConfig.style
+        val curTheme = OemThemeConfig.theme
+
+        // 1. UI 风格二选一（Muse-Flow 默认 vs 特斯拉极简）
+        section("界面风格")
+        val styleRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        OemUiStyle.values().forEachIndexed { idx, style ->
+            val selected = style == curStyle
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(22, 18, 22, 18)
+                background = settingsSurfaceBg(
+                    fill = if (selected) glassPal.accentSoft else glassPal.softBg,
+                    stroke = if (selected) glassPal.accentBorder else glassPal.border,
+                    radius = if (style == OemUiStyle.MUSE_FLOW) 20f else 12f,
+                    specular = style == OemUiStyle.MUSE_FLOW,
+                )
+                oemAttachTactilePress(this) { style }
+                setOnClickListener {
+                    if (OemThemeConfig.setStyle(context, style)) {
+                        logSetting("oem_ui_style", "界面风格", curStyle.id, style.id)
+                        onThemeOrStyleChanged?.invoke() ?: run {
+                            pal = withHighContrastText(basePal)
+                            buildNavTree()
+                        }
+                    }
+                }
+            }
+            // 迷你风格图示徽章
+            val previewPill = FrameLayout(context).apply {
+                background = settingsSurfaceBg(
+                    fill = glassPal.cardBg,
+                    stroke = if (selected) glassPal.accentBorder else glassPal.border,
+                    radius = if (style == OemUiStyle.MUSE_FLOW) 14f else 6f,
+                    specular = style == OemUiStyle.MUSE_FLOW,
+                )
+                val bar = View(context).apply {
+                    background = oemPillBg(if (selected) glassPal.accent else glassPal.textSub, 999f)
+                }
+                addView(
+                    bar,
+                    FrameLayout.LayoutParams(
+                        if (style == OemUiStyle.MUSE_FLOW) 22 else 4,
+                        if (style == OemUiStyle.MUSE_FLOW) 8 else 22,
+                        if (style == OemUiStyle.MUSE_FLOW) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL,
+                    ).also { if (style != OemUiStyle.MUSE_FLOW) it.leftMargin = 8 },
+                )
+            }
+            val textCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val titleRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(
+                Ui.text(context, style.label, 24f, if (selected) glassPal.accent else glassPal.textMain, bold = true),
+                LinearLayout.LayoutParams(-2, -2),
+            )
+            if (style == OemUiStyle.MUSE_FLOW) {
+                val defaultTag = Ui.text(context, "默认", 18f, glassPal.accent, bold = true).apply {
+                    setPadding(12, 3, 12, 3)
+                    background = oemPillBg(glassPal.accentSoft, 999f)
+                }
+                titleRow.addView(defaultTag, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 10 })
+            }
+            textCol.addView(titleRow, LinearLayout.LayoutParams(-1, -2))
+            textCol.addView(
+                Ui.text(context, style.subtitle, 18f, glassPal.textSub),
+                LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 6 },
+            )
+            val checkView = Ui.text(
+                context,
+                if (selected) "✓" else "",
+                24f,
+                glassPal.accent,
+                bold = true,
+            ).apply { gravity = Gravity.CENTER }
+
+            card.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
+            card.addView(checkView, LinearLayout.LayoutParams(32, -2))
+
+            styleRow.addView(
+                card,
+                LinearLayout.LayoutParams(0, 108, 1f).also {
+                    if (idx > 0) it.leftMargin = 16
+                },
+            )
+        }
+        hostCol.addView(styleRow, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 10 })
+
+        // 2. 五套主题配色（含第 5 套极夜萤绿，单行五列排布，日夜自动适配）
+        section("主题配色")
+        val themeRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        OemColorTheme.values().forEachIndexed { idx, theme ->
+            val selected = theme == curTheme
+            val accentCol = if (glassPal.night) theme.swatchNight else theme.swatchDay
+            val previewBg = if (glassPal.night) theme.previewBgNight else theme.previewBgDay
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(16, 14, 16, 14)
+                background = settingsSurfaceBg(
+                    fill = if (selected) glassPal.accentSoft else glassPal.softBg,
+                    stroke = if (selected) accentCol else glassPal.border,
+                    radius = styleRowRadius(),
+                    specular = glassPal.isMuse,
+                )
+                oemAttachTactilePress(this) { glassPal.uiStyle }
+                setOnClickListener {
+                    if (OemThemeConfig.setTheme(context, theme)) {
+                        logSetting("oem_color_theme", "主题配色", curTheme.id, theme.id)
+                        onThemeOrStyleChanged?.invoke() ?: run {
+                            pal = withHighContrastText(basePal)
+                            buildNavTree()
+                        }
+                    }
+                }
+            }
+            val topLine = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val swatchWrap = FrameLayout(context).apply {
+                background = oemCardBg(context, previewBg, glassPal.border, 999f)
+                val dot = View(context).apply { background = oemPillBg(accentCol, 999f) }
+                addView(dot, FrameLayout.LayoutParams(15, 15, Gravity.CENTER))
+            }
+            val check = Ui.text(context, if (selected) "✓" else "", 20f, accentCol, bold = true).apply {
+                gravity = Gravity.END
+            }
+            topLine.addView(swatchWrap, LinearLayout.LayoutParams(32, 32))
+            topLine.addView(check, LinearLayout.LayoutParams(0, -2, 1f))
+            card.addView(topLine, LinearLayout.LayoutParams(-1, -2))
+            card.addView(
+                Ui.text(context, theme.label, 21f, if (selected) accentCol else glassPal.textMain, bold = true).apply {
+                    maxLines = 1
+                },
+                LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 10 },
+            )
+            card.addView(
+                Ui.text(context, theme.subtitle, 16f, glassPal.textSub).apply {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                },
+                LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 4 },
+            )
+            themeRow.addView(
+                card,
+                LinearLayout.LayoutParams(0, 142, 1f).also {
+                    if (idx > 0) it.leftMargin = 10
+                },
+            )
+        }
+        hostCol.addView(themeRow, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 12 })
+
+        // 3. 全车日夜切换（沿用日落日出默认方案）
+        section("全车日夜切换")
+        pageDayNight()
+
+        // 4. 车模型号（03 / 03+）
+        section("车模型号")
+        chipRow("车模编号", com.cardesk.launcher.core.CarModels.MODEL_IDS, prefs.carModel) { modelId ->
+            val from = prefs.carModel
+            prefs.carModel = modelId
+            logSetting("tpms_car_model", "车模编号", from, modelId)
+            onApply?.invoke()
+        }
+    }
+
+    /** 视觉与座舱 ②：壁纸与歌词（分段 Tab 切换，零冗余嵌套）。 */
+    private fun pageWallpaperLyric() {
+        val tab = (activeSubTabs["wallpaper_lyric"] ?: 0).coerceIn(0, 1)
+        subTabBar("wallpaper_lyric", listOf("桌面壁纸", "桌面与仪表歌词"), tab)
+        if (tab == 0) pageWallpaper() else pageLyric()
+    }
+
+    /** 媒体与语音：默认媒体源 +（已安装补丁版时显示）小咔 AI 语音。 */
+    private fun pageMediaVoice() {
+        val hasXiaoka = isPatchedXiaokaInstalled()
+        if (!hasXiaoka) {
+            pageMedia()
+            return
+        }
+        val tab = (activeSubTabs["media_voice"] ?: 0).coerceIn(0, 1)
+        subTabBar("media_voice", listOf("默认媒体源", "小咔 AI 语音"), tab)
+        if (tab == 0) pageMedia() else pageXiaokaAi()
+    }
+
+    /** 升级与维护 ①：在线更新 / 插件安装 / 云端应用。 */
+    private fun pageUpdatesPlugins() {
+        val tab = (activeSubTabs["updates_plugins"] ?: 0).coerceIn(0, 2)
+        subTabBar("updates_plugins", listOf("在线更新", "插件安装", "云端应用"), tab)
+        when (tab) {
+            0 -> pageUpdate()
+            1 -> pagePlugins()
+            else -> pageApkStore()
+        }
+    }
+
+    /** 升级与维护 ②：清理与卸载 / 重启。 */
+    private fun pageMaintRestart() {
+        val tab = (activeSubTabs["maint_restart"] ?: 0).coerceIn(0, 1)
+        subTabBar("maint_restart", listOf("清理与卸载", "重启"), tab)
+        if (tab == 0) pageMaintenance() else pageRestart()
+    }
+
+    /** 升级与维护 ③：关于本机（默认）+ 渐进式披露（自动热点 / ADB / 诊断日志）。 */
+    private fun pageAdvancedAbout() {
+        val tab = (activeSubTabs["advanced_about"] ?: 0).coerceIn(0, 3)
+        subTabBar("advanced_about", listOf("关于本机", "自动热点", "ADB", "诊断日志"), tab)
+        when (tab) {
+            0 -> pageAbout()
+            1 -> pageHotspot()
+            2 -> pageAdb()
+            else -> pageLogs()
+        }
     }
 
     /** 日夜模式。 */
     private fun pageDayNight() {
+        val currentMode = DayNight.normalizeMode(prefs.dayNightMode)
+        val todaySun = com.cardesk.launcher.core.SolarTimes.todayWindow(context, prefs)
         switchRow(
             if (oemEnhancedMode) "启用全车自动日夜切换" else "启用日夜模式同步",
             prefs.dayNightEnabled,
@@ -2784,23 +3194,22 @@ class SettingsOverlay(
             prefs.dayNightEnabled = it
             logSetting("daynight_enabled", "启用日夜模式同步", from, it)
             if (oemEnhancedMode) {
-                onApply?.invoke()
-                select(selectedKey)
+                selectKeepingScroll(selectedKey)
             }
         }
         section("切换方式")
         val modeRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         cardChoice(
-            "跟随高德", "随高德地图日夜广播自动切换",
-            prefs.dayNightMode == DayNight.MODE_FOLLOW_AMAP, modeRow,
+            "日落日出", "按当地经纬度自动计算日出日落",
+            currentMode == DayNight.MODE_FOLLOW_SUN, modeRow,
         ) {
             val from = prefs.dayNightMode
-            prefs.dayNightMode = DayNight.MODE_FOLLOW_AMAP
-            logSetting("daynight_mode", "日夜模式来源·跟随高德", from, DayNight.MODE_FOLLOW_AMAP)
+            prefs.dayNightMode = DayNight.MODE_FOLLOW_SUN
+            logSetting("daynight_mode", "日夜模式来源·日落日出", from, DayNight.MODE_FOLLOW_SUN)
         }
         cardChoice(
             "系统光感", "依据车机环境光感自动切换",
-            prefs.dayNightMode == DayNight.MODE_FOLLOW_SENSOR, modeRow,
+            currentMode == DayNight.MODE_FOLLOW_SENSOR, modeRow,
         ) {
             val from = prefs.dayNightMode
             prefs.dayNightMode = DayNight.MODE_FOLLOW_SENSOR
@@ -2808,35 +3217,34 @@ class SettingsOverlay(
         }
         cardChoice(
             "固定时间", "按设定时刻自动切换日夜",
-            prefs.dayNightMode == DayNight.MODE_FOLLOW_TIME, modeRow,
+            currentMode == DayNight.MODE_FOLLOW_TIME, modeRow,
         ) {
             val from = prefs.dayNightMode
             prefs.dayNightMode = DayNight.MODE_FOLLOW_TIME
             logSetting("daynight_mode", "日夜模式来源·跟随时间", from, DayNight.MODE_FOLLOW_TIME)
         }
         hostCol.addView(modeRow, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 14 })
-        if (prefs.dayNightMode == DayNight.MODE_FOLLOW_TIME) {
+        if (currentMode == DayNight.MODE_FOLLOW_SUN) {
+            kvRow(
+                "今日日出 / 日落",
+                "${todaySun.formattedRange()}（${todaySun.sourceLabel}）",
+                true,
+            )
+        }
+        if (currentMode == DayNight.MODE_FOLLOW_TIME) {
             section("固定时间段")
             timePickerRow("白天开始", prefs.dayStartMin) {
                 prefs.dayStartMin = it
-                if (oemEnhancedMode) {
-                    onApply?.invoke()
-                    select(selectedKey)
-                }
             }
             timePickerRow("夜间开始", prefs.nightStartMin) {
                 prefs.nightStartMin = it
-                if (oemEnhancedMode) {
-                    onApply?.invoke()
-                    select(selectedKey)
-                }
             }
         }
         val night = pal.night
-        val modeLabel = when (DayNight.normalizeMode(prefs.dayNightMode)) {
+        val modeLabel = when (currentMode) {
             DayNight.MODE_FOLLOW_SENSOR -> "系统光感"
             DayNight.MODE_FOLLOW_TIME -> "固定时间（${DayNight.formatMinute(prefs.dayStartMin)} - ${DayNight.formatMinute(prefs.nightStartMin)}）"
-            else -> "跟随高德"
+            else -> "日落日出（今日 ${todaySun.formattedRange()}）"
         }
         if (oemEnhancedMode) {
             section("当前状态")
@@ -2890,19 +3298,19 @@ class SettingsOverlay(
         val holder = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = oemCardBg(
-                context,
-                if (selected) glassPal.accentSoft else glassPal.softBg,
-                if (selected) glassPal.accentBorder else glassPal.border,
-                ROW_RADIUS,
+            background = settingsSurfaceBg(
+                fill = if (selected) glassPal.accentSoft else glassPal.softBg,
+                stroke = if (selected) glassPal.accentBorder else glassPal.border,
+                radius = styleRowRadius(),
+                specular = oemEnhancedMode && glassPal.isMuse,
             )
             setPadding(20, 14, 20, 14)
-            Motion.press(this, MotionSpec.PRESS_SCALE_ROW)
+            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ROW)
             setOnClickListener {
                 pendingRadioBump = title
                 onPick()
                 onApply?.invoke()
-                select(selectedKey)
+                selectKeepingScroll(selectedKey)
             }
         }
         val textBox = LinearLayout(context).apply {
@@ -2918,7 +3326,7 @@ class SettingsOverlay(
             LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 4 },
         )
         holder.addView(textBox, LinearLayout.LayoutParams(0, -2, 1f))
-        val radio = Ui.text(context, if (selected) "●" else "○", 18f, if (selected) glassPal.accent else glassPal.textSub)
+        val radio = Ui.text(context, if (selected) "●" else "○", 22f, if (selected) glassPal.accent else glassPal.textSub)
             .apply { gravity = Gravity.CENTER }
         cardRadios[title] = radio
         holder.addView(radio, LinearLayout.LayoutParams(28, -2))
@@ -2933,101 +3341,123 @@ class SettingsOverlay(
 
     /** 时/分双滚轮。 */
     private fun timePickerRow(label: String, minutes: Int, onChange: (Int) -> Unit) {
-        val value = Ui.text(context, DayNight.formatMinute(minutes), 18f, pal.text).apply {
+        val openPicker = { showTimePicker(label, minutes, onChange) }
+        val value = Ui.text(context, DayNight.formatMinute(minutes), 22f, glassPal.textMain, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(24, 12, 24, 12)
-            // 值胶囊：与 [pickerRow] / [dropdownRow] 同一款（surfaceSoft + 玻璃描边 + 行圆角）。
-            background = Ui.round(pal.surfaceSoft, ROW_RADIUS, 1f, Skin.GLASS_STROKE)
-            // 按压反馈：值胶囊是这一行唯一能点的地方。
-            Motion.press(this)
-            setOnClickListener { showTimePicker(label, minutes, onChange) }
+            minHeight = 52
+            fontFeatureSettings = "tnum"
+            setPadding(24, 10, 24, 10)
+            background = oemCardBg(context, glassPal.cardBg, glassPal.border, styleButtonRadius())
+            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
+            setOnClickListener { openPicker() }
         }
-        row(value, label)
+        row(value, label, onRowClick = openPicker)
     }
 
     private fun showTimePicker(title: String, minutes: Int, onChange: (Int) -> Unit) {
-        // 排障场景：日夜切换时间改不了 —— 记下打开了哪个时间选择器
         Logx.event(LogTags.SETTING, "打开时间选择器", "title" to title, "current" to minutes)
+        activeModal?.let { prev ->
+            removeView(prev)
+            activeModal = null
+            activeModalDismiss = null
+        }
         val overlay = FrameLayout(context)
         val scrim = View(context).apply {
-            // 遮罩跟随主题，不再写死 60% 黑。
-            setBackgroundColor(Skin.SCRIM)
+            setBackgroundColor(if (glassPal.night) 0xA8000000.toInt() else 0x7A0B1220)
             isClickable = true
         }
         overlay.addView(scrim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         val sheet = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = Skin.glass(28f, true, pal.surface)
-            setPadding(28, 24, 28, 28)
+            background = settingsSurfaceBg(glassPal.elevatedBg, glassPal.border, stylePanelRadius())
+            setPadding(32, 28, 32, 28)
+            isClickable = true
         }
-        overlay.addView(sheet, LayoutParams(520, -2, Gravity.CENTER))
+        overlay.addView(
+            sheet,
+            LayoutParams(560, -2, Gravity.CENTER).also {
+                it.bottomMargin = bottomReserve.toInt()
+            },
+        )
 
-        /**
-         * 关掉时间选择器：**先播退场动画，播完再摘层**。
-         *
-         * 直接 `removeView` 的话退场动画根本没机会播 ——
-         * 视图已经不在树上了，画面是「啪」一下消失。
-         */
+        var dismissed = false
         fun dismissPicker() {
+            if (dismissed) return
+            dismissed = true
+            if (activeModal === overlay) {
+                activeModal = null
+                activeModalDismiss = null
+            }
             Motion.exitSheet(sheet, scrim) { (overlay.parent as? ViewGroup)?.removeView(overlay) }
         }
 
+        activeModal = overlay
+        activeModalDismiss = { dismissPicker() }
         scrim.setOnClickListener { dismissPicker() }
-        sheet.addView(Ui.text(context, title, 26f, pal.text, bold = true), LinearLayout.LayoutParams(-1, 44))
-        // 去掉了原来那句「24 小时制 · 点按箭头调整」的说明文字 ——
-        // 滚轮本身的样式已经说明了一切。腾出来的间距补在滚轮上面，别让标题和滚轮贴死。
+        sheet.addView(Ui.text(context, title, 30f, glassPal.textMain, bold = true), LinearLayout.LayoutParams(-1, -2))
         val wheels = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+            setPadding(16, 12, 16, 12)
+        }
+        fun stylePicker(np: NumberPicker) {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                runCatching {
+                    np.textSize = 36f
+                    np.textColor = glassPal.textMain
+                }
+            }
         }
         val hourPicker = NumberPicker(context).apply {
             minValue = 0
             maxValue = 23
             value = minutes / 60
             wrapSelectorWheel = false
+            setFormatter { String.format("%02d", it) }
+            stylePicker(this)
         }
         val minutePicker = NumberPicker(context).apply {
             minValue = 0
             maxValue = 59
             value = minutes % 60
             wrapSelectorWheel = false
+            setFormatter { String.format("%02d", it) }
+            stylePicker(this)
         }
-        wheels.addView(hourPicker, LinearLayout.LayoutParams(0, 180, 1f))
+        wheels.addView(hourPicker, LinearLayout.LayoutParams(0, 200, 1f))
         wheels.addView(
-            Ui.text(context, ":", 48f, pal.text, bold = true).apply { gravity = Gravity.CENTER },
-            LinearLayout.LayoutParams(72, 180),
+            Ui.text(context, ":", 48f, glassPal.textMain, bold = true).apply { gravity = Gravity.CENTER },
+            LinearLayout.LayoutParams(64, 200),
         )
-        wheels.addView(minutePicker, LinearLayout.LayoutParams(0, 180, 1f))
-        sheet.addView(wheels, LinearLayout.LayoutParams(-1, 200).also { it.topMargin = 20 })
+        wheels.addView(minutePicker, LinearLayout.LayoutParams(0, 200, 1f))
+        sheet.addView(wheels, LinearLayout.LayoutParams(-1, 224).also { it.topMargin = 20 })
+        val btnRadius = styleButtonRadius()
         val buttons = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         buttons.addView(
-            Ui.text(context, "取消", 20f, pal.textDim).apply {
+            Ui.text(context, "取消", 22f, glassPal.textMain, bold = true).apply {
                 gravity = Gravity.CENTER
-                background = Ui.round(pal.surfaceSoft, 22f, 1f, Skin.CHIP_STROKE)
-                // 按压反馈：两个按钮是这一层里唯一能点的东西。
-                Motion.press(this)
+                background = settingsSurfaceBg(glassPal.softBg, glassPal.border, btnRadius)
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                 setOnClickListener {
-                    // 排障场景：时间选择器被取消 —— 记下没改
                     Logx.event(LogTags.SETTING, "取消时间选择器", "title" to title)
                     dismissPicker()
                 }
             },
-            LinearLayout.LayoutParams(0, 60, 1f).also { it.rightMargin = 12 },
+            LinearLayout.LayoutParams(0, 62, 1f).also { it.rightMargin = 14 },
         )
         buttons.addView(
-            Ui.text(context, "确认", 20f, pal.accentInk, bold = true).apply {
+            Ui.text(context, "确认", 22f, pal.accentInk, bold = true).apply {
                 gravity = Gravity.CENTER
-                background = Ui.round(pal.accent, 22f)
-                // 按压反馈：同「取消」。
-                Motion.press(this)
+                background = oemPillBg(glassPal.accent, btnRadius)
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                 setOnClickListener {
                     val picked = DayNight.minuteOfDay(hourPicker.value, minutePicker.value)
                     val from = minutes
                     onChange(picked)
-                    // 排障场景：日夜切换时间改了没生效 —— 记下改前改后的分钟数
                     logSetting(
                         timePickerKey(title),
                         title,
@@ -3044,13 +3474,14 @@ class SettingsOverlay(
                     )
                     dismissPicker()
                     onApply?.invoke()
-                    select(selectedKey)
+                    selectKeepingScroll(selectedKey)
                 }
             },
-            LinearLayout.LayoutParams(0, 60, 1f),
+            LinearLayout.LayoutParams(0, 62, 1f),
         )
-        sheet.addView(buttons, LinearLayout.LayoutParams(-1, 70).also { it.topMargin = 8 })
+        sheet.addView(buttons, LinearLayout.LayoutParams(-1, 66).also { it.topMargin = 20 })
         addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        Motion.enterSheet(sheet, scrim)
     }
 
     /** 时间选择器标题 → 持久化键名（日志用）。 */
@@ -3135,16 +3566,16 @@ class SettingsOverlay(
             Ui.text(
                 context,
                 label,
-                12f,
+                17f,
                 if (active) pal.accentInk else 0xFFF4F8FC.toInt(),
                 bold = true,
             ).apply {
                 gravity = Gravity.CENTER
                 background = Ui.round(
-                    if (active) pal.accent else 0xB8121826.toInt(),
+                    if (active) glassPal.accent else 0xCC121826.toInt(),
                     com.cardesk.launcher.core.Shape.PILL,
                 )
-                setPadding(12, 3, 12, 3)
+                setPadding(14, 5, 14, 5)
             }
 
         /** 渲染自定义静态壁纸的单个日/夜预览槽（左日间 / 右夜间）。 */
@@ -3155,14 +3586,15 @@ class SettingsOverlay(
             emptyHint: String,
             onTap: () -> Unit,
         ): FrameLayout {
+            val slotRadius = styleRowRadius()
             val slot = FrameLayout(context).apply {
-                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
                 setOnClickListener { onTap() }
             }
             if (bmp != null) {
                 val iv = android.widget.ImageView(context).apply {
                     scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                    background = Ui.round(pal.surfaceSoft, com.cardesk.launcher.core.Shape.INNER, 1f, Skin.GLASS_STROKE)
+                    background = oemCardBg(context, glassPal.cardBg, glassPal.border, slotRadius)
                     clipToOutline = true
                     setImageBitmap(bmp)
                 }
@@ -3170,20 +3602,20 @@ class SettingsOverlay(
                 val border = View(context).apply {
                     background = Ui.round(
                         0x00000000,
-                        com.cardesk.launcher.core.Shape.INNER,
-                        if (isActiveSlot) 2.5f else 1f,
-                        if (isActiveSlot) pal.accent else Skin.GLASS_STROKE,
+                        slotRadius,
+                        if (isActiveSlot) 3f else 1f,
+                        if (isActiveSlot) glassPal.accent else glassPal.border,
                     )
                 }
                 slot.addView(border, FrameLayout.LayoutParams(-1, -1))
             } else {
-                val dashed = Ui.round(TRANSPARENT, com.cardesk.launcher.core.Shape.INNER, 1f, Skin.GLASS_STROKE)
-                dashed.setStroke(1, Skin.GLASS_STROKE, 10f, 7f)
+                val dashed = Ui.round(TRANSPARENT, slotRadius, 1.5f, glassPal.border)
+                dashed.setStroke(2, glassPal.border, 10f, 7f)
                 slot.background = dashed
                 slot.addView(
-                    Ui.text(context, emptyHint, 13f, pal.textDim).apply {
+                    Ui.text(context, emptyHint, 18f, glassPal.textSub).apply {
                         gravity = Gravity.CENTER
-                        setPadding(12, 24, 12, 8)
+                        setPadding(14, 34, 14, 10)
                     },
                     FrameLayout.LayoutParams(-1, -1),
                 )
@@ -3209,19 +3641,20 @@ class SettingsOverlay(
             emptyHint: String,
             onTap: () -> Unit,
         ): FrameLayout {
+            val slotRadius = styleRowRadius()
             val slot = FrameLayout(context).apply {
-                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
                 setOnClickListener { onTap() }
             }
             if (hasSlot) {
                 val iv = android.widget.ImageView(context).apply {
                     scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                    background = Ui.round(pal.surfaceSoft, com.cardesk.launcher.core.Shape.INNER, 1f, Skin.GLASS_STROKE)
+                    background = oemCardBg(context, glassPal.cardBg, glassPal.border, slotRadius)
                     clipToOutline = true
                     if (cachedBmp != null) setImageBitmap(cachedBmp)
                 }
                 slot.addView(iv, FrameLayout.LayoutParams(-1, -1))
-                val loadingHint = Ui.text(context, "正在加载封面…", 12f, pal.textDim).apply {
+                val loadingHint = Ui.text(context, "正在加载封面…", 17f, glassPal.textSub).apply {
                     gravity = Gravity.CENTER
                     visibility = if (cachedBmp != null) View.GONE else View.VISIBLE
                 }
@@ -3230,11 +3663,10 @@ class SettingsOverlay(
                     videoThumbViews.add(nightSlot to iv)
                     videoThumbPlaceholders.add(nightSlot to loadingHint)
                 }
-                // 右下角胶囊：播放三角 + 文件体积，清晰区分动态视频与静态图。
-                val metaBadge = Ui.text(context, "▶ $sizeText", 11f, 0xFFF4F8FC.toInt(), bold = true).apply {
+                val metaBadge = Ui.text(context, "▶ $sizeText", 17f, 0xFFF4F8FC.toInt(), bold = true).apply {
                     gravity = Gravity.CENTER
-                    background = Ui.round(0xB8121826.toInt(), com.cardesk.launcher.core.Shape.PILL)
-                    setPadding(10, 2, 10, 2)
+                    background = Ui.round(0xCC121826.toInt(), com.cardesk.launcher.core.Shape.PILL)
+                    setPadding(12, 4, 12, 4)
                 }
                 slot.addView(
                     metaBadge,
@@ -3246,20 +3678,20 @@ class SettingsOverlay(
                 val border = View(context).apply {
                     background = Ui.round(
                         0x00000000,
-                        com.cardesk.launcher.core.Shape.INNER,
-                        if (isActiveSlot) 2.5f else 1f,
-                        if (isActiveSlot) pal.accent else Skin.GLASS_STROKE,
+                        slotRadius,
+                        if (isActiveSlot) 3f else 1f,
+                        if (isActiveSlot) glassPal.accent else glassPal.border,
                     )
                 }
                 slot.addView(border, FrameLayout.LayoutParams(-1, -1))
             } else {
-                val dashed = Ui.round(TRANSPARENT, com.cardesk.launcher.core.Shape.INNER, 1f, Skin.GLASS_STROKE)
-                dashed.setStroke(1, Skin.GLASS_STROKE, 10f, 7f)
+                val dashed = Ui.round(TRANSPARENT, slotRadius, 1.5f, glassPal.border)
+                dashed.setStroke(2, glassPal.border, 10f, 7f)
                 slot.background = dashed
                 slot.addView(
-                    Ui.text(context, emptyHint, 13f, pal.textDim).apply {
+                    Ui.text(context, emptyHint, 18f, glassPal.textSub).apply {
                         gravity = Gravity.CENTER
-                        setPadding(12, 24, 12, 8)
+                        setPadding(14, 34, 14, 10)
                     },
                     FrameLayout.LayoutParams(-1, -1),
                 )
@@ -3310,12 +3742,12 @@ class SettingsOverlay(
             }
         }
 
-        /** 壁纸页模块化玻璃卡片容器：把逻辑上属于同一组的功能收敛成独立卡片，避免零散堆叠。 */
+        /** 壁纸页模块化玻璃卡片容器：双风格圆角与高光边。 */
         fun wpCard(topGap: Int = 14, block: () -> Unit) {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = Ui.round(pal.surfaceSoft, CARD_RADIUS, 1f, Skin.GLASS_STROKE)
-                setPadding(18, 14, 18, 14)
+                background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+                setPadding(20, 18, 20, 18)
             }
             hostCol.addView(card, LinearLayout.LayoutParams(-1, -2).also {
                 it.topMargin = topGap
@@ -3334,14 +3766,14 @@ class SettingsOverlay(
                 gravity = Gravity.CENTER_VERTICAL
             }
             header.addView(
-                Ui.text(context, title, 18f, pal.text, bold = true),
+                Ui.text(context, title, 22f, glassPal.textMain, bold = true),
                 LinearLayout.LayoutParams(-2, -2),
             )
             if (!tagText.isNullOrEmpty()) {
                 header.addView(
-                    Ui.text(context, tagText, 12f, pal.textDim).apply {
-                        setPadding(10, 2, 10, 2)
-                        background = Ui.round(pal.surfaceStrong, com.cardesk.launcher.core.Shape.PILL)
+                    Ui.text(context, tagText, 17f, glassPal.textSub).apply {
+                        setPadding(12, 4, 12, 4)
+                        background = oemCardBg(context, glassPal.cardBg, glassPal.border, com.cardesk.launcher.core.Shape.PILL)
                     },
                     LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 10 },
                 )
@@ -3351,7 +3783,7 @@ class SettingsOverlay(
                 header.addView(rightView, LinearLayout.LayoutParams(-2, -2))
             }
             hostCol.addView(header, LinearLayout.LayoutParams(-1, -2).also {
-                it.bottomMargin = 10
+                it.bottomMargin = 12
             })
         }
 
@@ -3360,22 +3792,24 @@ class SettingsOverlay(
             Ui.text(
                 context,
                 label,
-                14f,
-                if (primary) pal.accentInk else pal.text,
+                19f,
+                if (primary) pal.accentInk else glassPal.textMain,
                 bold = true,
             ).apply {
                 gravity = Gravity.CENTER
-                setPadding(16, 7, 16, 7)
+                minHeight = 46
+                setPadding(20, 8, 20, 8)
+                val r = if (oemEnhancedMode && glassPal.isMuse) PILL else styleButtonRadius()
                 background = if (primary) {
-                    Ui.round(pal.accent, com.cardesk.launcher.core.Shape.PILL)
+                    oemPillBg(glassPal.accent, r)
                 } else {
-                    Ui.round(pal.surfaceStrong, com.cardesk.launcher.core.Shape.PILL, 1f, Skin.GLASS_STROKE)
+                    oemCardBg(context, glassPal.cardBg, glassPal.border, r)
                 }
-                Motion.press(this)
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                 setOnClickListener { onClick() }
             }
 
-        /** 卡片内紧凑操作按钮（普通 / 柔和次级 / 描边危险三档，克制清晰、不再堆大红块）。 */
+        /** 卡片内紧凑操作按钮（普通 / 柔和次级 / 描边危险三档）。 */
         fun wpButton(
             label: String,
             subtle: Boolean = false,
@@ -3384,35 +3818,31 @@ class SettingsOverlay(
         ): TextView = Ui.text(
             context,
             label,
-            if (subtle || danger) 14f else 15f,
+            19f,
             when {
-                danger -> pal.danger
-                subtle -> pal.textDim
-                else -> pal.text
+                danger -> glassPal.danger
+                subtle -> glassPal.textSub
+                else -> glassPal.textMain
             },
             bold = !subtle,
         ).apply {
             gravity = Gravity.CENTER
-            setPadding(14, 0, 14, 0)
+            setPadding(16, 0, 16, 0)
             tag = ACTION_BUTTON_MARK
+            val r = styleButtonRadius()
             background = when {
-                danger -> Ui.round(
-                    pal.withAlpha(pal.danger, 0x22),
-                    BUTTON_RADIUS,
-                    1f,
-                    pal.withAlpha(pal.danger, 0x70),
-                )
-                subtle -> Ui.round(TRANSPARENT, BUTTON_RADIUS, 1f, Skin.GLASS_STROKE)
-                else -> Ui.round(pal.surfaceStrong, BUTTON_RADIUS, 1f, Skin.GLASS_STROKE)
+                danger -> oemCardBg(context, glassPal.dangerSoft, glassPal.dangerBorder, r)
+                subtle -> oemCardBg(context, TRANSPARENT, glassPal.border, r)
+                else -> oemCardBg(context, glassPal.cardBg, glassPal.border, r)
             }
-            Motion.press(this)
+            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
             setOnClickListener { onClick() }
         }
 
-        /** 卡片内水平按钮组（1～2 枚并排均分，高 46/40px，底部留正间距满足按钮规范）。 */
+        /** 卡片内水平按钮组（1～2 枚并排均分，高 52px，底部留正间距）。 */
         fun wpButtonRow(
             vararg buttons: TextView,
-            height: Int = 46,
+            height: Int = 54,
             topGap: Int = 10,
             bottomGap: Int = 6,
         ) {
@@ -3452,7 +3882,7 @@ class SettingsOverlay(
                             if (activeVideoThumb != null) setImageBitmap(activeVideoThumb)
                         }
                         previewHolder.addView(iv, FrameLayout.LayoutParams(-1, -1))
-                        val loadingHint = Ui.text(context, "动态视频封面加载中…", 13f, pal.textDim).apply {
+                        val loadingHint = Ui.text(context, "动态视频封面加载中…", 18f, glassPal.textSub).apply {
                             gravity = Gravity.CENTER
                             visibility = if (activeVideoThumb != null) View.GONE else View.VISIBLE
                         }
@@ -3461,10 +3891,10 @@ class SettingsOverlay(
                             videoThumbViews.add(activeVideoIsNight to iv)
                             videoThumbPlaceholders.add(activeVideoIsNight to loadingHint)
                         }
-                        val videoBadge = Ui.text(context, "▶ 动态视频", 12f, 0xFFF4F8FC.toInt(), bold = true).apply {
+                        val videoBadge = Ui.text(context, "▶ 动态视频", 17f, 0xFFF4F8FC.toInt(), bold = true).apply {
                             gravity = Gravity.CENTER
-                            background = Ui.round(0xB8121826.toInt(), com.cardesk.launcher.core.Shape.PILL)
-                            setPadding(12, 3, 12, 3)
+                            background = Ui.round(0xCC121826.toInt(), com.cardesk.launcher.core.Shape.PILL)
+                            setPadding(14, 5, 14, 5)
                         }
                         previewHolder.addView(
                             videoBadge,
@@ -3560,18 +3990,26 @@ class SettingsOverlay(
                         wpButton(if (hasNightCustom) "更换夜间照片…" else "导入夜间照片…") {
                             (onPickNightWallpaper ?: onImportNightWallpaper)?.invoke()
                         },
-                        height = 46,
+                        height = 54,
                         topGap = 12,
                     )
                     val staticDeletes = ArrayList<TextView>()
                     if (hasDayCustom) {
-                        staticDeletes.add(wpButton("删除自定义壁纸", danger = true) { onDeleteCustomWallpaper?.invoke() })
+                        staticDeletes.add(wpButton("删除自定义壁纸", danger = true) {
+                            showConfirmDialog("删除日间自定义壁纸？", "删除后将清除当前日间槽位的自定义图片。", confirmLabel = "确认删除", danger = true) {
+                                onDeleteCustomWallpaper?.invoke()
+                            }
+                        })
                     }
                     if (hasNightCustom) {
-                        staticDeletes.add(wpButton("删除夜间壁纸", danger = true) { onDeleteCustomNightWallpaper?.invoke() })
+                        staticDeletes.add(wpButton("删除夜间壁纸", danger = true) {
+                            showConfirmDialog("删除夜间自定义壁纸？", "删除后夜间模式将自动沿用日间壁纸。", confirmLabel = "确认删除", danger = true) {
+                                onDeleteCustomNightWallpaper?.invoke()
+                            }
+                        })
                     }
                     if (staticDeletes.isNotEmpty()) {
-                        wpButtonRow(*staticDeletes.toTypedArray(), height = 40, topGap = 4)
+                        wpButtonRow(*staticDeletes.toTypedArray(), height = 50, topGap = 6)
                     }
                     if (galleryItems.isNotEmpty()) {
                         val galHeader = LinearLayout(context).apply {
@@ -3579,28 +4017,29 @@ class SettingsOverlay(
                             gravity = Gravity.CENTER_VERTICAL
                         }
                         galHeader.addView(
-                            Ui.text(context, "已导入壁纸库（${galleryItems.size} 张）", 14f, pal.textDim, bold = true),
+                            Ui.text(context, "已导入壁纸库（${galleryItems.size} 张）", 19f, glassPal.textMain, bold = true),
                             LinearLayout.LayoutParams(0, -2, 1f),
                         )
                         galHeader.addView(
-                            Ui.text(context, "点击即可应用", 12f, pal.textFaint),
+                            Ui.text(context, "点击即可应用", 17f, glassPal.textSub),
                             LinearLayout.LayoutParams(-2, -2),
                         )
                         hostCol.addView(galHeader, LinearLayout.LayoutParams(-1, -2).also {
-                            it.topMargin = 10
-                            it.bottomMargin = 6
+                            it.topMargin = 14
+                            it.bottomMargin = 8
                         })
                         val strip = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                        val cellRadius = styleButtonRadius()
                         galleryItems.forEachIndexed { idx, item ->
                             val isAct = usingCustom && item.id == activeGalleryId
                             val thumbBmp = core.loadThumb(context, item.id)
                             val cell = FrameLayout(context).apply {
-                                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+                                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
                                 setOnClickListener { onSelectCustomGalleryWallpaper?.invoke(item.id) }
                             }
                             val iv = android.widget.ImageView(context).apply {
                                 scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                                background = Ui.round(pal.surfaceSoft, com.cardesk.launcher.core.Shape.INNER, 1f, Skin.GLASS_STROKE)
+                                background = oemCardBg(context, glassPal.cardBg, glassPal.border, cellRadius)
                                 clipToOutline = true
                                 if (thumbBmp != null) setImageBitmap(thumbBmp)
                             }
@@ -3608,9 +4047,9 @@ class SettingsOverlay(
                             val bd = View(context).apply {
                                 background = Ui.round(
                                     0x00000000,
-                                    com.cardesk.launcher.core.Shape.INNER,
-                                    if (isAct) 2.5f else 1f,
-                                    if (isAct) pal.accent else Skin.GLASS_STROKE,
+                                    cellRadius,
+                                    if (isAct) 3f else 1f,
+                                    if (isAct) glassPal.accent else glassPal.border,
                                 )
                             }
                             cell.addView(bd, FrameLayout.LayoutParams(-1, -1))
@@ -3623,22 +4062,26 @@ class SettingsOverlay(
                                     },
                                 )
                             }
-                            val delBtn = Ui.text(context, "×", 14f, 0xFFF4F8FC.toInt(), bold = true).apply {
+                            val delBtn = Ui.text(context, "×", 22f, 0xFFF4F8FC.toInt(), bold = true).apply {
                                 gravity = Gravity.CENTER
-                                background = Ui.round(0xB8121826.toInt(), 12f)
-                                setOnClickListener { onDeleteCustomGalleryWallpaper?.invoke(item.id) }
+                                background = Ui.round(0xCC121826.toInt(), 20f)
+                                setOnClickListener {
+                                    showConfirmDialog("移除这张导入壁纸？", "移除后将从本地壁纸库与轮播列表中删除。", confirmLabel = "确认移除", danger = true) {
+                                        onDeleteCustomGalleryWallpaper?.invoke(item.id)
+                                    }
+                                }
                             }
                             cell.addView(
                                 delBtn,
-                                FrameLayout.LayoutParams(24, 24, Gravity.TOP or Gravity.END).also {
+                                FrameLayout.LayoutParams(40, 40, Gravity.TOP or Gravity.END).also {
                                     it.topMargin = 5
                                     it.rightMargin = 5
                                 },
                             )
                             strip.addView(
                                 cell,
-                                LinearLayout.LayoutParams(132, 78).also {
-                                    if (idx > 0) it.leftMargin = 8
+                                LinearLayout.LayoutParams(164, 98).also {
+                                    if (idx > 0) it.leftMargin = 10
                                 },
                             )
                         }
@@ -3647,7 +4090,7 @@ class SettingsOverlay(
                             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
                             addView(strip, FrameLayout.LayoutParams(-2, -2))
                         }
-                        hostCol.addView(hScroll, LinearLayout.LayoutParams(-1, 82))
+                        hostCol.addView(hScroll, LinearLayout.LayoutParams(-1, 104))
                     }
                 }
 
@@ -3679,27 +4122,28 @@ class SettingsOverlay(
                         gravity = Gravity.CENTER_VERTICAL
                     }
                     intervalRow.addView(
-                        Ui.text(context, "轮播间隔", 16f, pal.text, bold = true),
+                        Ui.text(context, "轮播间隔", 20f, glassPal.textMain, bold = true),
                         LinearLayout.LayoutParams(-2, -2),
                     )
                     intervalRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+                    val pillRadius = if (oemEnhancedMode && glassPal.isMuse) PILL else styleButtonRadius()
                     val pillViews = ArrayList<TextView>()
                     fun paintIntervalPills() {
                         pillViews.forEachIndexed { idx, tv ->
                             val on = idx == selectedIdx
-                            tv.setTextColor(if (on) pal.accent else pal.textDim)
+                            tv.setTextColor(if (on) glassPal.accent else glassPal.textSub)
                             tv.background = if (on) {
-                                Ui.round(pal.accentSoft, PILL, 1f, pal.accent)
+                                oemCardBg(context, glassPal.accentSoft, glassPal.accentBorder, pillRadius)
                             } else {
-                                Ui.round(pal.surfaceStrong, PILL, 1f, Skin.GLASS_STROKE)
+                                oemCardBg(context, glassPal.cardBg, glassPal.border, pillRadius)
                             }
                         }
                     }
                     intervalOptions.forEachIndexed { idx, label ->
-                        val tv = Ui.text(context, label, 13f, pal.textDim, bold = true).apply {
+                        val tv = Ui.text(context, label, 18f, glassPal.textSub, bold = true).apply {
                             gravity = Gravity.CENTER
-                            setPadding(14, 0, 14, 0)
-                            Motion.press(this)
+                            setPadding(16, 0, 16, 0)
+                            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                             setOnClickListener {
                                 if (selectedIdx == idx) return@setOnClickListener
                                 selectedIdx = idx
@@ -3715,14 +4159,14 @@ class SettingsOverlay(
                         pillViews.add(tv)
                         intervalRow.addView(
                             tv,
-                            LinearLayout.LayoutParams(-2, 36).also {
+                            LinearLayout.LayoutParams(-2, 46).also {
                                 if (idx > 0) it.leftMargin = 8
                             },
                         )
                     }
                     paintIntervalPills()
-                    hostCol.addView(intervalRow, LinearLayout.LayoutParams(-1, 48).also {
-                        it.topMargin = 4
+                    hostCol.addView(intervalRow, LinearLayout.LayoutParams(-1, 56).also {
+                        it.topMargin = 6
                     })
 
                     // 轮播来源选择：内置预设 / 已导入壁纸 / 预设 + 已导入
@@ -3733,7 +4177,7 @@ class SettingsOverlay(
                         gravity = Gravity.CENTER_VERTICAL
                     }
                     sourceRow.addView(
-                        Ui.text(context, "轮播来源", 16f, pal.text, bold = true),
+                        Ui.text(context, "轮播来源", 20f, glassPal.textMain, bold = true),
                         LinearLayout.LayoutParams(-2, -2),
                     )
                     sourceRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
@@ -3744,11 +4188,11 @@ class SettingsOverlay(
                         sourceKeys.forEachIndexed { idx, key ->
                             val on = key == activeSource
                             val tv = sourcePills[idx]
-                            tv.setTextColor(if (on) pal.accent else pal.textDim)
+                            tv.setTextColor(if (on) glassPal.accent else glassPal.textSub)
                             tv.background = if (on) {
-                                Ui.round(pal.accentSoft, PILL, 1f, pal.accent)
+                                oemCardBg(context, glassPal.accentSoft, glassPal.accentBorder, pillRadius)
                             } else {
-                                Ui.round(pal.surfaceStrong, PILL, 1f, Skin.GLASS_STROKE)
+                                oemCardBg(context, glassPal.cardBg, glassPal.border, pillRadius)
                             }
                         }
                         customPickerBox.visibility = if (
@@ -3764,19 +4208,18 @@ class SettingsOverlay(
                         val tv = Ui.text(
                             context,
                             com.cardesk.launcher.core.WallpaperCarousel.sourceLabel(key),
-                            13f,
-                            pal.textDim,
+                            18f,
+                            glassPal.textSub,
                             bold = true,
                         ).apply {
                             gravity = Gravity.CENTER
-                            setPadding(12, 0, 12, 0)
-                            Motion.press(this)
+                            setPadding(16, 0, 16, 0)
+                            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                             setOnClickListener {
                                 if (activeSource == key) return@setOnClickListener
                                 val prev = activeSource
                                 activeSource = key
                                 prefs.wallpaperCarouselSource = key
-                                // 首次切到含导入壁纸的模式且尚未手工配置过勾选列表时，默认全选全部导入壁纸
                                 if (key != com.cardesk.launcher.core.WallpaperCarousel.SOURCE_PRESET &&
                                     !prefs.wallpaperCarouselCustomConfigured &&
                                     galleryItems.isNotEmpty()
@@ -3791,16 +4234,15 @@ class SettingsOverlay(
                         sourcePills.add(tv)
                         sourceRow.addView(
                             tv,
-                            LinearLayout.LayoutParams(-2, 36).also {
-                                if (idx > 0) it.leftMargin = 6
+                            LinearLayout.LayoutParams(-2, 46).also {
+                                if (idx > 0) it.leftMargin = 8
                             },
                         )
                     }
-                    hostCol.addView(sourceRow, LinearLayout.LayoutParams(-1, 46).also {
-                        it.topMargin = 2
+                    hostCol.addView(sourceRow, LinearLayout.LayoutParams(-1, 56).also {
+                        it.topMargin = 6
                     })
 
-                    // 参与轮播的导入壁纸勾选区
                     val galleryIdSet = galleryItems.map { it.id }.toSet()
                     val selectedCustomSet = LinkedHashSet<String>().apply {
                         val saved = prefs.wallpaperCarouselCustomIds.filter { it in galleryIdSet }
@@ -3816,7 +4258,7 @@ class SettingsOverlay(
                             gravity = Gravity.CENTER_VERTICAL
                         }
                         emptyRow.addView(
-                            Ui.text(context, "暂无已导入壁纸，请先批量导入照片", 13f, pal.textFaint),
+                            Ui.text(context, "暂无已导入壁纸，请先批量导入照片", 18f, glassPal.textSub),
                             LinearLayout.LayoutParams(0, -2, 1f),
                         )
                         emptyRow.addView(
@@ -3825,10 +4267,11 @@ class SettingsOverlay(
                             },
                             LinearLayout.LayoutParams(-2, -2),
                         )
-                        customPickerBox.addView(emptyRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 8 })
+                        customPickerBox.addView(emptyRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 10 })
                     } else {
-                        val pickCountTv = Ui.text(context, "", 13f, pal.textDim, bold = true)
+                        val pickCountTv = Ui.text(context, "", 18f, glassPal.textSub, bold = true)
                         val tileRefMap = LinkedHashMap<String, Triple<android.widget.ImageView, View, TextView>>()
+                        val cellRadius = styleButtonRadius()
 
                         fun persistAndPaintCustomSelection() {
                             val ordered = galleryItems.map { it.id }.filter { it in selectedCustomSet }
@@ -3841,15 +4284,15 @@ class SettingsOverlay(
                                 ref.first.alpha = if (on) 1f else 0.48f
                                 ref.second.background = Ui.round(
                                     0x00000000,
-                                    com.cardesk.launcher.core.Shape.INNER,
-                                    if (on) 2.5f else 1f,
-                                    if (on) pal.accent else Skin.GLASS_STROKE,
+                                    cellRadius,
+                                    if (on) 3f else 1f,
+                                    if (on) glassPal.accent else glassPal.border,
                                 )
                                 ref.third.text = if (on) "✓" else ""
                                 ref.third.background = if (on) {
-                                    Ui.round(pal.accent, 11f)
+                                    Ui.round(glassPal.accent, 16f)
                                 } else {
-                                    Ui.round(0x88121826.toInt(), 11f, 1f, 0x66FFFFFF)
+                                    Ui.round(0x88121826.toInt(), 16f, 1.5f, 0x77FFFFFF)
                                 }
                             }
                         }
@@ -3859,10 +4302,11 @@ class SettingsOverlay(
                             gravity = Gravity.CENTER_VERTICAL
                         }
                         pickHeader.addView(pickCountTv, LinearLayout.LayoutParams(0, -2, 1f))
-                        val selectAllMini = Ui.text(context, "全选", 12f, pal.accent, bold = true).apply {
-                            setPadding(10, 3, 10, 3)
-                            background = Ui.round(pal.surfaceStrong, PILL, 1f, Skin.GLASS_STROKE)
-                            Motion.press(this)
+                        val selectAllMini = Ui.text(context, "全选", 18f, glassPal.accent, bold = true).apply {
+                            gravity = Gravity.CENTER
+                            setPadding(16, 6, 16, 6)
+                            background = oemCardBg(context, glassPal.cardBg, glassPal.border, pillRadius)
+                            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                             setOnClickListener {
                                 galleryItems.forEach { selectedCustomSet.add(it.id) }
                                 if (activeSource == com.cardesk.launcher.core.WallpaperCarousel.SOURCE_PRESET) {
@@ -3874,46 +4318,47 @@ class SettingsOverlay(
                                 onWallpaperCarouselChange?.invoke(prefs.wallpaperCarousel)
                             }
                         }
-                        val clearMini = Ui.text(context, "清空", 12f, pal.textDim, bold = true).apply {
-                            setPadding(10, 3, 10, 3)
-                            background = Ui.round(pal.surfaceStrong, PILL, 1f, Skin.GLASS_STROKE)
-                            Motion.press(this)
+                        val clearMini = Ui.text(context, "清空", 18f, glassPal.textSub, bold = true).apply {
+                            gravity = Gravity.CENTER
+                            setPadding(16, 6, 16, 6)
+                            background = oemCardBg(context, glassPal.cardBg, glassPal.border, pillRadius)
+                            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                             setOnClickListener {
                                 selectedCustomSet.clear()
                                 persistAndPaintCustomSelection()
                                 onWallpaperCarouselChange?.invoke(prefs.wallpaperCarousel)
                             }
                         }
-                        pickHeader.addView(selectAllMini, LinearLayout.LayoutParams(-2, -2))
-                        pickHeader.addView(clearMini, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 6 })
+                        pickHeader.addView(selectAllMini, LinearLayout.LayoutParams(-2, 42))
+                        pickHeader.addView(clearMini, LinearLayout.LayoutParams(-2, 42).also { it.leftMargin = 8 })
                         customPickerBox.addView(pickHeader, LinearLayout.LayoutParams(-1, -2).also {
-                            it.topMargin = 8
-                            it.bottomMargin = 6
+                            it.topMargin = 12
+                            it.bottomMargin = 8
                         })
 
                         val pickStrip = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
                         galleryItems.forEachIndexed { idx, item ->
                             val thumbBmp = core.loadThumb(context, item.id)
                             val cell = FrameLayout(context).apply {
-                                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+                                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
                             }
                             val iv = android.widget.ImageView(context).apply {
                                 scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                                background = Ui.round(pal.surfaceSoft, com.cardesk.launcher.core.Shape.INNER, 1f, Skin.GLASS_STROKE)
+                                background = oemCardBg(context, glassPal.cardBg, glassPal.border, cellRadius)
                                 clipToOutline = true
                                 if (thumbBmp != null) setImageBitmap(thumbBmp)
                             }
                             val bd = View(context)
-                            val chk = Ui.text(context, "", 13f, pal.accentInk, bold = true).apply {
+                            val chk = Ui.text(context, "", 18f, pal.accentInk, bold = true).apply {
                                 gravity = Gravity.CENTER
                             }
                             cell.addView(iv, FrameLayout.LayoutParams(-1, -1))
                             cell.addView(bd, FrameLayout.LayoutParams(-1, -1))
                             cell.addView(
                                 chk,
-                                FrameLayout.LayoutParams(22, 22, Gravity.TOP or Gravity.END).also {
-                                    it.topMargin = 5
-                                    it.rightMargin = 5
+                                FrameLayout.LayoutParams(32, 32, Gravity.TOP or Gravity.END).also {
+                                    it.topMargin = 6
+                                    it.rightMargin = 6
                                 },
                             )
                             tileRefMap[item.id] = Triple(iv, bd, chk)
@@ -3931,8 +4376,8 @@ class SettingsOverlay(
                             }
                             pickStrip.addView(
                                 cell,
-                                LinearLayout.LayoutParams(120, 72).also {
-                                    if (idx > 0) it.leftMargin = 8
+                                LinearLayout.LayoutParams(148, 88).also {
+                                    if (idx > 0) it.leftMargin = 10
                                 },
                             )
                         }
@@ -3941,8 +4386,7 @@ class SettingsOverlay(
                             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
                             addView(pickStrip, FrameLayout.LayoutParams(-2, -2))
                         }
-                        customPickerBox.addView(pickScroll, LinearLayout.LayoutParams(-1, 76))
-                        // 初次绘制不写盘 configured，只同步 UI
+                        customPickerBox.addView(pickScroll, LinearLayout.LayoutParams(-1, 94))
                         pickCountTv.text = "轮播导入壁纸（已选 ${selectedCustomSet.size}/${galleryItems.size}）"
                         for (item in galleryItems) {
                             val ref = tileRefMap[item.id] ?: continue
@@ -3950,15 +4394,15 @@ class SettingsOverlay(
                             ref.first.alpha = if (on) 1f else 0.48f
                             ref.second.background = Ui.round(
                                 0x00000000,
-                                com.cardesk.launcher.core.Shape.INNER,
-                                if (on) 2.5f else 1f,
-                                if (on) pal.accent else Skin.GLASS_STROKE,
+                                cellRadius,
+                                if (on) 3f else 1f,
+                                if (on) glassPal.accent else glassPal.border,
                             )
                             ref.third.text = if (on) "✓" else ""
                             ref.third.background = if (on) {
-                                Ui.round(pal.accent, 11f)
+                                Ui.round(glassPal.accent, 16f)
                             } else {
-                                Ui.round(0x88121826.toInt(), 11f, 1f, 0x66FFFFFF)
+                                Ui.round(0x88121826.toInt(), 16f, 1.5f, 0x77FFFFFF)
                             }
                         }
                     }
@@ -3967,144 +4411,16 @@ class SettingsOverlay(
                 }
             }
 
-            // ------------------------------------------------------ 右栏：动态视频壁纸 / 默认与预设风景
+            // ------------------------------------------------------ 右栏：默认与预设静态壁纸（已移除动态视频壁纸模块）
             inColumn(right) {
-                // ① 动态视频壁纸（首屏即见：顶栏内嵌开关 + 日/夜双封面略缩图 + 紧凑状态与操作）
                 wpCard(topGap = 4) {
-                    val videoOn = prefs.videoWallpaperEnabled && hasAnyVideo
-                    val videoSwitch = BoardSwitch(context).apply {
-                        tint = pal.accent
-                        checked = videoOn
-                        setOnClickListener {
-                            val next = !checked
-                            if (next && !hasAnyVideo) {
-                                com.cardesk.launcher.core.log.LogTools.toast(context, "请先导入视频")
-                                select("wallpaper")
-                                return@setOnClickListener
-                            }
-                            checked = next
-                            prefs.videoWallpaperEnabled = next
-                            logSetting("design_video_wallpaper_enabled", "视频壁纸", !next, next, LogTags.SETTING)
-                            onVideoWallpaperChange?.invoke(next)
-                        }
-                    }
-                    val switchWrap = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setOnClickListener { videoSwitch.performClick() }
-                    }
-                    switchWrap.addView(
-                        Ui.text(context, "启用视频壁纸", 14f, pal.textDim),
-                        LinearLayout.LayoutParams(-2, -2).also { it.rightMargin = 10 },
-                    )
-                    switchWrap.addView(videoSwitch, LinearLayout.LayoutParams(-2, -2))
-                    wpCardHeader(
-                        title = "动态视频壁纸",
-                        tagText = "随日夜切换",
-                        rightView = switchWrap,
-                    )
-
-                    val dayVideoSizeText = com.cardesk.launcher.core.VideoSpec.formatBytes(
-                        com.cardesk.launcher.core.VideoWallpaper.sizeBytes(context),
-                    )
-                    val nightVideoSizeText = com.cardesk.launcher.core.VideoSpec.formatBytes(
-                        com.cardesk.launcher.core.VideoWallpaper.nightSizeBytes(context),
-                    )
-                    val videoSlotsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-                    val dayVideoSlot = buildVideoSlot(
-                        nightSlot = false,
-                        badgeLabel = if (usingVideo && !activeVideoIsNight) "日间 · 生效" else "日间动态",
-                        hasSlot = hasDayVideo,
-                        sizeText = dayVideoSizeText,
-                        cachedBmp = dayVideoThumb,
-                        isActiveSlot = usingVideo && !activeVideoIsNight,
-                        emptyHint = if (!hasAnyVideo) "还没有导入视频" else "未导入日间视频",
-                        onTap = { onPickVideoWallpaper?.invoke() },
-                    )
-                    val nightVideoSlot = buildVideoSlot(
-                        nightSlot = true,
-                        badgeLabel = if (usingVideo && activeVideoIsNight) "夜间 · 生效" else "夜间动态",
-                        hasSlot = hasNightVideo,
-                        sizeText = nightVideoSizeText,
-                        cachedBmp = nightVideoThumb,
-                        isActiveSlot = usingVideo && activeVideoIsNight,
-                        emptyHint = "未导入 · 夜间沿用日间",
-                        onTap = { onPickNightVideoWallpaper?.invoke() },
-                    )
-                    videoSlotsRow.addView(dayVideoSlot, LinearLayout.LayoutParams(0, 148, 1f))
-                    videoSlotsRow.addView(
-                        nightVideoSlot,
-                        LinearLayout.LayoutParams(0, 148, 1f).also { it.leftMargin = 12 },
-                    )
-                    hostCol.addView(videoSlotsRow, LinearLayout.LayoutParams(-1, -2))
-
-                    // 紧凑一行状态条：左右各对应日间/夜间槽位，省去两行高 kvRow
-                    val metaRow = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                    }
-                    fun buildMetaHalf(label: String, value: String, active: Boolean): LinearLayout =
-                        LinearLayout(context).apply {
-                            orientation = LinearLayout.HORIZONTAL
-                            gravity = Gravity.CENTER_VERTICAL
-                            addView(Ui.text(context, label, 13f, pal.textDim), LinearLayout.LayoutParams(-2, -2))
-                            addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-                            addView(
-                                Ui.text(context, value, 13f, if (active) pal.accent else pal.textDim, bold = active),
-                                LinearLayout.LayoutParams(-2, -2),
-                            )
-                        }
-                    metaRow.addView(
-                        buildMetaHalf("日间视频", if (hasDayVideo) dayVideoSizeText else "未导入", hasDayVideo),
-                        LinearLayout.LayoutParams(0, -2, 1f),
-                    )
-                    metaRow.addView(
-                        buildMetaHalf(
-                            "夜间视频",
-                            if (hasNightVideo) nightVideoSizeText else "未导入 · 沿用日间",
-                            hasNightVideo,
-                        ),
-                        LinearLayout.LayoutParams(0, -2, 1f).also { it.leftMargin = 12 },
-                    )
-                    hostCol.addView(metaRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 10 })
-
-                    wpButtonRow(
-                        wpButton(if (hasDayVideo) "更换日间视频…" else "导入日间视频…") {
-                            onPickVideoWallpaper?.invoke()
-                        },
-                        wpButton(if (hasNightVideo) "更换夜间视频…" else "导入夜间视频…") {
-                            onPickNightVideoWallpaper?.invoke()
-                        },
-                        height = 46,
-                        topGap = 10,
-                    )
-                    wpButtonRow(
-                        wpButton("系统选择日间视频…", subtle = true) { onImportVideoWallpaper?.invoke() },
-                        wpButton("系统选择夜间视频…", subtle = true) { onImportNightVideoWallpaper?.invoke() },
-                        height = 38,
-                        topGap = 4,
-                    )
-                    val videoDeletes = ArrayList<TextView>()
-                    if (hasAnyVideo) {
-                        videoDeletes.add(wpButton("删除视频壁纸", danger = true) { onDeleteVideoWallpaper?.invoke() })
-                    }
-                    if (hasNightVideo) {
-                        videoDeletes.add(wpButton("删除夜间视频", danger = true) { onDeleteNightVideoWallpaper?.invoke() })
-                    }
-                    if (videoDeletes.isNotEmpty()) {
-                        wpButtonRow(*videoDeletes.toTypedArray(), height = 40, topGap = 4)
-                    }
-                }
-
-                // ② 默认日夜壁纸 + 9 款预设风景
-                wpCard(topGap = 14) {
                     wpCardHeader(title = "默认与预设壁纸", tagText = "点选即切换")
                     val dnCard = com.cardesk.launcher.ui.widget.DayNightWallpaperCardView(
                         context,
-                        pal.accent,
+                        glassPal.accent,
                     ).apply {
                         chosen = usingDefaultDayNight
-                        Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+                        if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
                         setOnClickListener {
                             if (usingDefaultDayNight) return@setOnClickListener
                             prefs.wallpaperDefaultDayNight = true
@@ -4117,16 +4433,16 @@ class SettingsOverlay(
                             )
                             refresh(current, defaultMode = true)
                             onUseDefaultDayNightWallpaper?.invoke()
-                            select("wallpaper")
+                            selectKeepingScroll(selectedKey)
                         }
                     }
-                    val dnLbl = Ui.text(context, "默认日夜壁纸 · 自动跟随日间 / 夜间模式", 12f, pal.textDim).apply {
+                    val dnLbl = Ui.text(context, "默认日夜壁纸 · 自动跟随日间 / 夜间模式", 18f, glassPal.textSub).apply {
                         gravity = Gravity.CENTER
                     }
                     defaultCard = dnCard
                     defaultLabel = dnLbl
-                    hostCol.addView(dnCard, LinearLayout.LayoutParams(-1, 74))
-                    hostCol.addView(dnLbl, LinearLayout.LayoutParams(-1, WALLPAPER_THUMB_LABEL_H))
+                    hostCol.addView(dnCard, LinearLayout.LayoutParams(-1, 88))
+                    hostCol.addView(dnLbl, LinearLayout.LayoutParams(-1, WALLPAPER_THUMB_LABEL_H).also { it.topMargin = 4 })
 
                     for (r in 0 until 3) {
                         val line = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
@@ -4134,14 +4450,14 @@ class SettingsOverlay(
                             val index = r * 3 + c
                             val spec = com.cardesk.launcher.core.Wallpapers.spec(index)
                             val cell = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                            val thumb = WallpaperThumbView(context, spec, pal.night, pal.accent).apply {
-                                Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+                            val thumb = WallpaperThumbView(context, spec, pal.night, glassPal.accent).apply {
+                                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
                             }
-                            val label = Ui.text(context, spec.name, 12f, pal.textDim).apply {
+                            val label = Ui.text(context, spec.name, 18f, glassPal.textSub).apply {
                                 gravity = Gravity.CENTER
                             }
-                            cell.addView(thumb, LinearLayout.LayoutParams(-1, 82))
-                            cell.addView(label, LinearLayout.LayoutParams(-1, WALLPAPER_THUMB_LABEL_H))
+                            cell.addView(thumb, LinearLayout.LayoutParams(-1, 92))
+                            cell.addView(label, LinearLayout.LayoutParams(-1, WALLPAPER_THUMB_LABEL_H).also { it.topMargin = 4 })
                             line.addView(cell, LinearLayout.LayoutParams(0, -2, 1f).also {
                                 if (c > 0) it.leftMargin = 12
                             })
@@ -4166,7 +4482,7 @@ class SettingsOverlay(
                             )
                             refresh(next, defaultMode = false)
                             onWallpaperChange?.invoke(next)
-                            select("wallpaper")
+                            selectKeepingScroll(selectedKey)
                         }
                     }
                 }
@@ -4204,17 +4520,33 @@ class SettingsOverlay(
         }
     }
 
-    /** 打开在线壁纸浏览弹窗（静态与动态壁纸均可在弹窗内直接从 R2 下载应用）。 */
+    /** 打开在线壁纸浏览弹窗（自动避让 E03 底栏并支持返回键逐级关闭）。 */
     private fun openOnlineWallpaperDialog() {
+        activeModal?.let { prev ->
+            removeView(prev)
+            activeModal = null
+            activeModalDismiss = null
+        }
         val dlg = com.cardesk.launcher.ui.dialogs.OnlineWallpaperDialog(
             context = context,
             pal = pal,
             onApplied = { kind, night ->
                 onOnlineWallpaperApplied?.invoke(kind, night)
             },
-        )
-        dlg.onClose = {
+        ).apply {
+            bottomReservePx = bottomReserve.toInt()
+        }
+        val closeSelf: () -> Unit = {
+            if (activeModal === dlg) {
+                activeModal = null
+                activeModalDismiss = null
+            }
             dlg.dismissAnimated { removeView(dlg) }
+        }
+        dlg.onClose = closeSelf
+        activeModal = dlg
+        activeModalDismiss = {
+            if (!dlg.handleBackPress()) closeSelf()
         }
         addView(dlg, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
@@ -4296,131 +4628,15 @@ class SettingsOverlay(
         }
     }
 
-    /**
-     * 启停控制（case "autostop"）。
-     *
-     * ## 这一页现在**真的有执行端**
-     *
-     * 以前这里只有一个开关：把 `iss_keep_enabled` 写进 SharedPreferences 就完事，
-     * **全仓没有任何代码读它** —— 开关能切、能持久化，车机的启停一点没变。
-     *
-     * 现在接上了：
-     * - 功能号 `537002240`（`0x20020100`，
-     *   `IVehicle.SETTING_FUNC_ENGINE_STOP_START`），厂商 jar 里读、写都实现
-     *   （见 `com.cardesk.launcher.vehicle.IssControl`）；
-     * - 打开开关 → **立刻**把启停关掉（写完回读确认），开机时再关一次；
-     * - 关闭开关 → **不动车机**（副标写的「关闭则不改动车机逻辑」），
-     *   想改回来用下面的「立即开启启停」。
-     *
-     * ## 读侧有个坑：默认值是 1
-     *
-     * 厂商 `getMappedFunctionValue(PaSsActivation)` 在信号缺失时返回 **1**，
-     * 所以「读到 1」分不清「开着」和「根本读不到」。
-     * 状态行只在**读到 0**（确凿关闭）或**读到 1 且固件确认有这条信号**时才下结论，
-     * 否则老老实实说「读不到」。
-     */
-    private fun pageAutostop() {
-        section("启停")
-
-        // 状态行要在写完之后原地刷新，所以把视图留出来。
-        var stateView: TextView? = null
-        fun refreshState() {
-            stateView?.let { readIssStateAsync(it) }
-        }
-
-        switchRow("开机后自动关闭启停", prefs.issKeepEnabled, "开启后保持 ISS 关闭；关闭则不改动车机逻辑") {
-            val from = prefs.issKeepEnabled
-            prefs.issKeepEnabled = it
-            logSetting("iss_keep_enabled", "开机后自动关闭启停", from, it)
-            if (it) {
-                // 打开 = 用户现在就要关掉启停，立刻下发，不等下次开机。
-                writeIss(false) { refreshState() }
-            } else {
-                Toast.makeText(
-                    context,
-                    "已关闭「开机后自动关闭启停」，车机启停不再被改动",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
-        }
-
-        section("车机当前状态")
-        stateView = kvRow("启停", "读取中…", false)
-        actionButton("立即关闭启停", primary = true, full = true) {
-            writeIss(false) { refreshState() }
-        }
-        actionButton("立即开启启停", full = true) {
-            writeIss(true) { refreshState() }
-        }
-        actionButton("刷新状态", full = true) {
-            refreshState()
-        }
-
-        refreshState()
-    }
-
-    /**
-     * 写一次启停并给用户一个明确说法。
-     *
-     * 写车是同步 binder，放在后台线程；
-     * [com.cardesk.launcher.vehicle.VehicleController.setIssEnabled] 已经负责
-     * 切回主线程，这里只在主线程上弹 Toast + 刷新状态行。
-     */
-    private fun writeIss(on: Boolean, after: () -> Unit) {
-        Logx.event(LogTags.SETTING, "写启停", "target" to if (on) "开启" else "关闭")
-        com.cardesk.launcher.vehicle.VehicleController.setIssEnabled(on) { ok, msg ->
-            // 失败要看得久一点——原因就一句话，短一闪而过等于没说。
-            Toast.makeText(context, msg, if (ok) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
-            after()
-        }
-    }
-
-    /**
-     * 读一次启停状态并写进行里。
-     *
-     * 读也是 binder 调用，必须放后台线程。
-     *
-     * 颜色跟着结论走：确凿关掉是绿的，开着是正常色，**判不了是弱文字**——
-     * 判不了的时候不能给一个看着像「有结论」的颜色。
-     */
-    private fun readIssStateAsync(view: TextView) {
-        Thread {
-            val state = com.cardesk.launcher.vehicle.VehicleController.readIssState()
-            val text: String
-            val color: Int
-            when {
-                state == null -> {
-                    text = "车控通道未就绪"
-                    color = pal.textDim
-                }
-                state.isOn == false -> {
-                    text = state.label()
-                    color = pal.ok
-                }
-                state.isOn == true -> {
-                    text = state.label()
-                    color = pal.text
-                }
-                else -> {
-                    text = state.label()
-                    color = pal.textDim
-                }
-            }
-            post {
-                view.text = text
-                view.setTextColor(color)
-            }
-        }.apply {
-            name = "iss-state"
-            isDaemon = true
-        }.start()
-    }
-
     /** 自动热点（case "hotspot"）。 */
     private fun pageHotspot() {
+        var alive = true
+        var busy = false
+        pageTeardown = { alive = false }
         val statusBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
         fun renderStatus() {
+            if (!alive) return
             statusBox.removeAllViews()
             val prevHost = columnHost
             columnHost = statusBox
@@ -4444,22 +4660,31 @@ class SettingsOverlay(
             }
         }
 
-        switchRow("自动热点", ScheduledTasks.isHotspotAutoEnabled(prefs)) {
-            val from = ScheduledTasks.isHotspotAutoEnabled(prefs)
-            ScheduledTasks.setHotspotAutoEnabled(prefs, it)
-            logSetting(ScheduledTasks.KEY_HOTSPOT_AUTO, "自动热点", from, it)
+        switchRow("自动热点", com.cardesk.launcher.core.HotspotController.isHotspotAutoEnabled(prefs)) {
+            val from = com.cardesk.launcher.core.HotspotController.isHotspotAutoEnabled(prefs)
+            com.cardesk.launcher.core.HotspotController.setHotspotAutoEnabled(prefs, it)
+            logSetting(com.cardesk.launcher.core.HotspotController.KEY_HOTSPOT_AUTO, "自动热点", from, it)
         }
         section("当前状态")
         hostCol.addView(statusBox, LinearLayout.LayoutParams(-1, -2))
         renderStatus()
         section("手动控制")
-        chipRow("立即操作", listOf("开启热点", "关闭热点"), -1) { idx ->
-            val enable = idx == 0
+        fun triggerHotspot(enable: Boolean) {
+            if (busy) return
+            busy = true
             com.cardesk.launcher.core.HotspotController.setEnabledAsync(context, enable, "设置页手动操作") { res ->
+                busy = false
                 Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
-                renderStatus()
+                if (alive) renderStatus()
             }
         }
+        actionPair(
+            left = "开启热点",
+            right = "关闭热点",
+            leftPrimary = true,
+            onLeft = { triggerHotspot(true) },
+            onRight = { triggerHotspot(false) },
+        )
     }
 
     /**
@@ -4552,56 +4777,80 @@ class SettingsOverlay(
             }
             inColumn(right) {
 
-        section("操作")
-        actionButton("开启 USB 调试", primary = true, full = true) {
-            runAdbAction("开启 USB 调试") { controller.enableUsbSession() }
+        val adbButtons = mutableListOf<View>()
+        var adbAlive = true
+        pageTeardown = {
+            adbAlive = false
+            adbOnResult = null
         }
-        actionButton("开启无线 ADB（5555）", primary = true, full = true) {
-            runAdbAction("开启无线 ADB") { controller.enableWirelessSession() }
+        fun setAdbBusy(busy: Boolean) {
+            for (b in adbButtons) {
+                b.isEnabled = !busy
+                b.alpha = if (busy) 0.55f else 1f
+            }
         }
-        actionButton("关闭无线并恢复端口", full = true) {
-            runAdbAction("关闭无线并恢复端口") { controller.restoreWirelessSession() }
+        fun runSafeAdb(label: String, block: () -> AdbOutcome) {
+            setAdbBusy(true)
+            runAdbAction(label, block)
         }
-        actionButton("恢复 USB 接口", full = true) {
-            runAdbAction("恢复 USB 接口") { controller.restoreUsb() }
+
+        section("ADB 与开发者调试")
+        adbButtons += actionButton("开启 ADB（有线 USB 调试）", primary = true, full = true) {
+            runSafeAdb("开启有线 ADB") { controller.enableUsbSession() }
         }
-        actionButton("恢复调试开关", full = true) {
-            runAdbAction("恢复调试开关") { controller.restoreDebug() }
+        adbButtons += actionButton("开启无线 ADB（5555 端口）", primary = true, full = true) {
+            runSafeAdb("开启无线 ADB") { controller.enableWirelessSession() }
         }
-        actionButton("恢复全部设置", danger = true, full = true) {
-            runAdbAction("恢复全部设置") { controller.restoreAll() }
-        }
-        actionButton("打开原生开发者选项", full = true) {
-            Logx.event(LogTags.SETTING, "打开原生开发者选项")
+        adbButtons += actionButton("打开开发者选项（系统调试页）", full = true) {
+            Logx.event(LogTags.SETTING, "打开系统开发者选项")
             val ok = runtime.openDevSettings(context)
             if (!ok) {
-                Logx.w(LogTags.SYS, "打开原生开发者选项失败", "component" to AdbDebug.COMPONENT_ACTIVITY)
-                Toast.makeText(context, "打不开原生开发者选项页", Toast.LENGTH_SHORT).show()
+                Logx.w(LogTags.SYS, "打开系统开发者选项失败", "component" to AdbDebug.COMPONENT_ACTIVITY)
+                Toast.makeText(context, "未找到可用的开发者选项页面", Toast.LENGTH_SHORT).show()
+            }
+        }
+        adbButtons += actionButton("关闭无线并恢复端口", full = true) {
+            runSafeAdb("关闭无线并恢复端口") { controller.restoreWirelessSession() }
+        }
+        adbButtons += actionButton("恢复 USB 接口", full = true) {
+            runSafeAdb("恢复 USB 接口") { controller.restoreUsb() }
+        }
+        adbButtons += actionButton("恢复调试开关", full = true) {
+            runSafeAdb("恢复调试开关") { controller.restoreDebug() }
+        }
+        adbButtons += actionButton("恢复全部设置", danger = true, full = true) {
+            showConfirmDialog(
+                title = "确认恢复全部 ADB 设置？",
+                message = "将关闭无线 ADB 端口并恢复 USB 接口与系统调试开关至默认状态。确定继续吗？",
+                confirmLabel = "确认恢复",
+                danger = true,
+            ) {
+                runSafeAdb("恢复全部设置") { controller.restoreAll() }
             }
         }
 
         section("诊断")
-        // 画板 s20：**折叠态只有一条「展开诊断详情」**。
-        // 结果文本、属性清单、刷新/复制都只在展开后出现 ——
-        // 折叠着还摆一排按钮的话，这页看着像「诊断工具」，
-        // 而它其实是 ADB 调试开关页；诊断只是补充信息。
         val collapsed = if (adbDiagnosticsExpanded) View.VISIBLE else View.GONE
-        val resultView = Ui.text(context, adbLastAction, 16f, pal.text).apply {
-            setLineSpacing(8f, 1f)
-            setTextIsSelectable(true)
+        val diagCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+            setPadding(18, 14, 18, 14)
             visibility = collapsed
         }
-        hostCol.addView(resultView, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 10 })
-        // 诊断详情默认**收起**：整页属性清单 + 崩溃日志有几十行，
-        // 摊开会把这一页糊成一堵字墙（APK 也是默认收起、点一下才展开）。
-        val diagView = Ui.text(context, adbDiagnostics, 14f, pal.textDim).apply {
+        val resultView = Ui.text(context, adbLastAction, 19f, glassPal.textMain).apply {
+            setLineSpacing(8f, 1f)
+            setTextIsSelectable(true)
+            visibility = if (adbLastAction.isNotEmpty()) View.VISIBLE else View.GONE
+        }
+        diagCard.addView(resultView, LinearLayout.LayoutParams(-1, -2))
+        val diagView = Ui.text(context, adbDiagnostics, 17f, glassPal.textSub).apply {
             setLineSpacing(6f, 1f)
             setTextIsSelectable(true)
             typeface = Typeface.MONOSPACE
-            visibility = collapsed
         }
-        hostCol.addView(diagView, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 12 })
-        // 刷新 / 复制：跟着详情一起显隐（折叠态整组不占空间）。
+        diagCard.addView(diagView, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 8 })
+        hostCol.addView(diagCard, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 10; it.bottomMargin = 8 })
+
         val refreshBtn = actionButton("刷新诊断", full = true) {
             adbDiagnostics = runtime.diagnostics(context)
             diagView.text = adbDiagnostics
@@ -4620,30 +4869,37 @@ class SettingsOverlay(
         }
         refreshBtn.visibility = collapsed
         copyBtn.visibility = collapsed
-        actionButton(
+        lateinit var toggleDiagBtn: TextView
+        toggleDiagBtn = actionButton(
             if (adbDiagnosticsExpanded) "收起诊断详情" else "展开诊断详情",
             full = true,
         ) {
             adbDiagnosticsExpanded = !adbDiagnosticsExpanded
+            if (adbDiagnosticsExpanded && adbDiagnostics.isEmpty()) {
+                adbDiagnostics = runtime.diagnostics(context)
+                diagView.text = adbDiagnostics
+            }
             val v = if (adbDiagnosticsExpanded) View.VISIBLE else View.GONE
-            diagView.visibility = v
-            resultView.visibility = v
+            diagCard.visibility = v
             refreshBtn.visibility = v
             copyBtn.visibility = v
-            select(selectedKey)
+            toggleDiagBtn.text = if (adbDiagnosticsExpanded) "收起诊断详情" else "展开诊断详情"
         }
 
-        // 操作完成后回调：原地刷新状态行 + 结果文本 + 诊断文本（不重建页面，滚动位置不跳）
         adbOnResult = { outcome ->
-            adbLastAction = if (outcome.detail.isEmpty()) {
-                outcome.title
-            } else {
-                "${outcome.title}\n${outcome.detail}"
+            if (adbAlive) {
+                setAdbBusy(false)
+                adbLastAction = if (outcome.detail.isEmpty()) {
+                    outcome.title
+                } else {
+                    "${outcome.title}\n${outcome.detail}"
+                }
+                adbDiagnostics = runtime.diagnostics(context)
+                resultView.text = adbLastAction
+                resultView.visibility = View.VISIBLE
+                diagView.text = adbDiagnostics
+                refreshState()
             }
-            adbDiagnostics = runtime.diagnostics(context)
-            resultView.text = adbLastAction
-            diagView.text = adbDiagnostics
-            refreshState()
         }
             }
         }
@@ -4699,8 +4955,8 @@ class SettingsOverlay(
         fun lyricCard(topGap: Int = 16, block: () -> Unit) {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = Ui.round(pal.surfaceSoft, CARD_RADIUS, 1f, Skin.GLASS_STROKE)
-                setPadding(20, 16, 20, 16)
+                background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+                setPadding(20, 18, 20, 18)
             }
             hostCol.addView(card, LinearLayout.LayoutParams(-1, -2).also {
                 it.topMargin = topGap
@@ -4714,30 +4970,30 @@ class SettingsOverlay(
                 gravity = Gravity.CENTER_VERTICAL
             }
             header.addView(
-                Ui.text(context, title, 18f, pal.text, bold = true),
+                Ui.text(context, title, 22f, glassPal.textMain, bold = true),
                 LinearLayout.LayoutParams(-2, -2),
             )
             if (!tagText.isNullOrEmpty()) {
                 header.addView(
-                    Ui.text(context, tagText, 12f, pal.textDim).apply {
-                        setPadding(10, 2, 10, 2)
-                        background = Ui.round(pal.surfaceStrong, com.cardesk.launcher.core.Shape.PILL)
+                    Ui.text(context, tagText, 17f, glassPal.textSub).apply {
+                        setPadding(12, 4, 12, 4)
+                        background = oemCardBg(context, glassPal.cardBg, glassPal.border, com.cardesk.launcher.core.Shape.PILL)
                     },
                     LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 10 },
                 )
             }
             hostCol.addView(header, LinearLayout.LayoutParams(-1, -2).also {
-                it.bottomMargin = 8
+                it.bottomMargin = 10
             })
         }
 
         fun lyricBtn(label: String, onClick: () -> Unit): TextView =
-            Ui.text(context, label, 15f, pal.text, bold = true).apply {
+            Ui.text(context, label, 19f, glassPal.textMain, bold = true).apply {
                 gravity = Gravity.CENTER
-                setPadding(14, 0, 14, 0)
+                setPadding(16, 0, 16, 0)
                 tag = ACTION_BUTTON_MARK
-                background = Ui.round(pal.surfaceStrong, BUTTON_RADIUS, 1f, Skin.GLASS_STROKE)
-                Motion.press(this)
+                background = oemCardBg(context, glassPal.cardBg, glassPal.border, styleButtonRadius())
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                 setOnClickListener { onClick() }
             }
 
@@ -4748,7 +5004,7 @@ class SettingsOverlay(
                 gravity = Gravity.CENTER_VERTICAL
             }
             buttons.forEachIndexed { idx, btn ->
-                row.addView(btn, LinearLayout.LayoutParams(0, 48, 1f).also {
+                row.addView(btn, LinearLayout.LayoutParams(0, 54, 1f).also {
                     it.bottomMargin = 6
                     if (idx > 0) it.leftMargin = 10
                 })
@@ -5021,7 +5277,7 @@ class SettingsOverlay(
                         logSetting("desk_cluster_lyric_main_color", "主歌词颜色", fromMain, 0)
                         logSetting("desk_cluster_lyric_sub_color", "副歌词颜色", fromSub, 0)
                         liveClusterRefresh()
-                        select("lyric")
+                        refreshLyricPage()
                     },
                     topGap = 12,
                 )
@@ -5161,7 +5417,7 @@ class SettingsOverlay(
      *
      * ## 为什么从「仪表歌词」页里搬出来
      *
-     * 胎压数字字号、车模编号、车辆数据源这三项**都不是歌词**，
+     * 胎压数字字号、车模编号等**都不是歌词**，
      * 它们管的是桌面上那块车况卡片（第134~136轮做的车门提醒 / 续航分级配色
      * 也都落在同一块卡片上）。它们混在「仪表歌词」页里，
      * 是这一页名字与内容对不上的根源之一 —— 搬到这里归位。
@@ -5178,170 +5434,13 @@ class SettingsOverlay(
             prefs.deskTpmsValueSp = it
             logSettingDebug("desk_tpms_value_sp", "胎压数字字号", from, it)
         }
-        // 车型编号（：键 `tpms_car_model`，默认 `03`）。
-        // 01 / 02 / 02HB / 05 是 SUV 家族，03 / 03+ 是轿车家族。
+        // 车型编号（键 `tpms_car_model`，默认 `03`）：仅保留 03 / 03+ 标识，
+        // 车模图已内置无拉花纯深灰领克 03 数字孪生（零联网、零写实/车漆/资源包冗余项）。
         chipRow("车模编号", com.cardesk.launcher.core.CarModels.MODEL_IDS, prefs.carModel) { modelId ->
             val from = prefs.carModel
             prefs.carModel = modelId
             logSetting("tpms_car_model", "车模编号", from, modelId)
-            // 换车型可能换掉整套资产（纯俯视 ↔ 多视角），本页的行可见性要立刻跟着变。
-            refreshCarInfoPage()
-            // 桌面那边原本靠车辆数据每秒刷新顺带把 carModel 推下去，最慢要等一拍；
-            // 这里直接走「设置已应用」链路，关上设置页就是新车模，不用等。
             onApply?.invoke()
-        }
-        // 写实车模：离线烘焙图 + 纯 Canvas 合成（`core/car3d`）。
-        // 关掉立刻回到自绘俯视车模；资产缺失/解码失败时无论开关如何都会静默回退。
-        section("写实车模")
-        // 标题跟随当前车模（资产里的 name），切到 03/05 时不要还写「领克 01」。
-        val car3dName = runCatching {
-            com.cardesk.launcher.core.car3d.Car3dAssets
-                .model(context, com.cardesk.launcher.core.CarModels.assetDir(prefs.carModel))
-                ?.name
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "写实车模"
-        switchRow(
-            "写实车模（$car3dName）",
-            com.cardesk.launcher.core.car3d.Car3dSettings.enabled,
-        ) { on ->
-            val from = com.cardesk.launcher.core.car3d.Car3dSettings.enabled
-            com.cardesk.launcher.core.car3d.Car3dSettings.set(prefs, on)
-            logSetting(com.cardesk.launcher.core.car3d.Car3dSettings.KEY, "写实车模", from, on)
-            // 关掉写实车模 = 「车况卡视角」也无意义，立刻重建本页把行收掉。
-            refreshCarInfoPage()
-        }
-        val attribution = runCatching {
-            com.cardesk.launcher.core.car3d.Car3dAssets
-                .model(context, com.cardesk.launcher.core.CarModels.assetDir(prefs.carModel))
-                ?.attribution
-        }.getOrNull()
-        // 授权署名是**法律声明**（设置页仅允许状态/风险/法律三类说明文字），
-        // 文案以「3D 模型：」开头以便设置页文案白名单识别（见 SettingsCopyTest）。
-        note(
-            if (attribution.isNullOrEmpty()) {
-                "3D 模型：占位图（cardesk 自绘），真实模型待替换"
-            } else if (attribution.startsWith("3D 模型：")) {
-                attribution
-            } else {
-                "3D 模型：$attribution"
-            }
-        )
-        // 车漆颜色：深灰 / 白 / 黑，切换立即重绘（chipRow 改完会调 onApply → refresh）。
-        val paintLabels = listOf("深灰", "白", "黑")
-        val paintIds = com.cardesk.launcher.core.car3d.Car3dSettings.PAINTS
-        val currentPaint = paintIds.indexOf(com.cardesk.launcher.core.car3d.Car3dSettings.paint)
-            .coerceAtLeast(0)
-        chipRow("车漆颜色", paintLabels, currentPaint, compact = true) { idx ->
-            val from = com.cardesk.launcher.core.car3d.Car3dSettings.paint
-            val to = paintIds.getOrElse(idx) { com.cardesk.launcher.core.car3d.Car3dSettings.PAINT_DARK }
-            com.cardesk.launcher.core.car3d.Car3dSettings.setPaint(prefs, to)
-            logSetting(com.cardesk.launcher.core.car3d.Car3dSettings.KEY_PAINT, "车漆颜色", from, to)
-        }
-        // 车况卡视角：3/4 侧视 ↔ 俯视，切换立即重绘（chipRow 改完会调 onApply）。
-        //
-        // 三台车都改成纯俯视 32 态后，这个设置**没有意义**（卡固定俯视），
-        // 用户拍板把整行隐藏；写实车模总开关关掉时也不该出现。判定用资产驱动
-        // （topDownOnly），03/05 与 01 一样走隐藏，将来若回到多视角资产会自动恢复。
-        val assetDir = com.cardesk.launcher.core.CarModels.assetDir(prefs.carModel)
-        val topDownOnly = runCatching {
-            com.cardesk.launcher.core.car3d.Car3dAssets.topDownOnly(context, assetDir)
-        }.getOrDefault(false)
-        val showViewRow = showCardViewRow(
-            com.cardesk.launcher.core.car3d.Car3dSettings.enabled,
-            topDownOnly,
-        )
-        if (showViewRow) {
-        val cardViewIds = com.cardesk.launcher.core.car3d.Car3dSettings.CARD_VIEWS
-        val cardViewLabels = listOf("3/4 侧视", "俯视", "正前 3/4")
-        val currentCardView = cardViewIds.indexOf(com.cardesk.launcher.core.car3d.Car3dSettings.cardView)
-            .coerceAtLeast(0)
-        chipRow("车况卡视角", cardViewLabels, currentCardView, compact = true) { idx ->
-            val from = com.cardesk.launcher.core.car3d.Car3dSettings.cardView
-            val to = cardViewIds.getOrElse(idx) { com.cardesk.launcher.core.car3d.Car3dSettings.CARD_VIEW_HERO }
-            com.cardesk.launcher.core.car3d.Car3dSettings.setCardView(prefs, to)
-            logSetting(
-                com.cardesk.launcher.core.car3d.Car3dSettings.KEY_CARD_VIEW,
-                "车况卡视角",
-                from,
-                to,
-            )
-        }
-        // 缺资产时诚实提示（选中也会自动回退 3/4，不崩、不空白）。
-        val missingViews = ArrayList<String>(2)
-        if (!com.cardesk.launcher.core.car3d.Car3dAssets.hasView(
-                context, assetDir, com.cardesk.launcher.core.car3d.Car3dAssets.VIEW_CARDTOP,
-            )
-        ) {
-            missingViews.add("俯视")
-        }
-        if (!com.cardesk.launcher.core.car3d.Car3dAssets.hasView(
-                context, assetDir, com.cardesk.launcher.core.car3d.Car3dAssets.VIEW_CARD,
-            )
-        ) {
-            missingViews.add("正前 3/4")
-        }
-        if (missingViews.isNotEmpty()) {
-            // 以「当前：」开头 —— 设置页文案白名单里「状态」类的既定前缀。
-            note("当前：车模资产不含${missingViews.joinToString("、")}图，选中会先按 3/4 侧视显示")
-        }
-        }  // showViewRow
-        // 车模图支持远端资源包；APK 不再内置车模图
-        // （首次安装/断网先用自绘俯视车模，启动时后台自动补齐，补齐后免重启换写实图）。
-        //
-        // 放在「写实车模」这一页，是因为它改的就是写实车模用的那套图；
-        // 把它塞进「在线更新」会让用户以为整个桌面在升级（那页是换 APK 的）。
-        section("车模资源包")
-        val installed = runCatching {
-            com.cardesk.launcher.core.car3d.CarModelRemote.installedVersions(context)
-        }.getOrDefault(emptyMap())
-        val currentDir = com.cardesk.launcher.core.CarModels.assetDir(prefs.carModel)
-        val currentVer = installed[currentDir] ?: 0
-        kvRow(
-            "本地资源包",
-            if (installed.isEmpty()) {
-                "未安装（启动时自动补齐）"
-            } else {
-                "${installed.size} 个车型 · 当前 v$currentVer"
-            },
-            installed.isNotEmpty(),
-        )
-        actionButton("检查车模资源更新…", full = true) {
-            Logx.event(LogTags.CAR3D, "检查车模资源更新", "dir" to currentDir)
-            // 手动检查要「真的去问远端」：走 force=true 绕过 10 分钟索引缓存，
-            // 否则刚发布的资源包在缓存过期前点了也是「全部最新」。
-            val appCtx = context.applicationContext
-            Thread {
-                val r = com.cardesk.launcher.core.car3d.CarModelAutoSync.syncNow(appCtx)
-                val msg = when {
-                    r.error != null -> "车模资源包：" + r.error
-                    r.updated > 0 -> "已更新 " + r.updated + " 个车模"
-                    r.failedDirs.isNotEmpty() -> "部分车模更新失败"
-                    else -> "车模资源包已是最新"
-                }
-                post {
-                    Logx.i(
-                        LogTags.CAR3D, "车模资源包结果",
-                        "msg" to msg,
-                        "dir" to currentDir,
-                        "updated" to r.updatedDirs.keys.toList(),
-                        "failed" to r.failedDirs,
-                    )
-                    Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
-                    // 真的换了图才清解码缓存：`Car3dAssets` 按车型目录缓存 `model.json` 与位图，
-                    // 不清就一直是旧图（以前要杀进程重启才换）。post 在主线程，reset 安全。
-                    if (r.updatedDirs.isNotEmpty()) {
-                        com.cardesk.launcher.core.car3d.Car3dAssets.reset()
-                        onApply?.invoke()
-                    }
-                    // 装完立刻重建本页（「本地资源包」那行要显示新版本号）。
-                    refreshCarInfoPage()
-                }
-            }.start()
-        }
-        chipRow("车辆数据源", listOf("自动探测", "模拟车辆", "真车通道"), prefs.vehicleSource) { idx ->
-            val from = prefs.vehicleSource
-            prefs.vehicleSource = idx
-            logSetting("vehicle_source", "车辆数据源", from, idx)
-            onVehicleSource?.invoke()
         }
     }
 
@@ -5878,22 +5977,25 @@ class SettingsOverlay(
 
         section("模型与唤醒词配置")
         actionButton("打开小咔 AI 配置面板（含手机扫码配 Key）", primary = true, full = true) {
+            val appCtx = context.applicationContext ?: context
             try {
                 val svc = android.content.Intent().setClassName(
                     "com.ecarx.xiaokagui",
                     "com.ecarx.xiaoka.GUIForegroundService",
                 )
                 if (android.os.Build.VERSION.SDK_INT >= 26) {
-                    context.startForegroundService(svc)
+                    appCtx.startForegroundService(svc)
                 } else {
-                    context.startService(svc)
+                    appCtx.startService(svc)
                 }
             } catch (_: Throwable) {
             }
-            postDelayed({
-                context.sendBroadcast(
-                    android.content.Intent("com.cardesk.xiaoka.AI_CMD").putExtra("op", "ui"),
-                )
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                runCatching {
+                    appCtx.sendBroadcast(
+                        android.content.Intent("com.cardesk.xiaoka.AI_CMD").putExtra("op", "ui"),
+                    )
+                }
             }, 250L)
             onClose?.invoke()
         }
@@ -5920,8 +6022,30 @@ class SettingsOverlay(
         note("• 唤醒小咔直接说「打开AI设置」或「配置大模型」也可随时唤出配置面板与手机扫码二维码\n• 说「进入智能模式」开启连续多轮对话，说「退下」退出")
     }
 
-    /** 系统诊断+ 平台与兼容 + 媒体来源。 */
+    /** 系统诊断 + E03 实时车辆信号核验 + 平台与系统能力。 */
     private fun pageDiagnostics() {
+        section("实时车辆信号核验")
+        val snap = com.cardesk.launcher.vehicle.VehicleSignalSampler.snapshot()
+            ?: com.cardesk.launcher.vehicle.VehicleSignalSampler.ensureSnapshot()
+        kvRow("当前挡位", snap.gear, true)
+        note(com.cardesk.launcher.vehicle.EcarxSignals.gearDebugSnapshot())
+        kvRow("剩余续航", if (snap.rangeKm >= 0) "${snap.rangeKm} km" else "读不到", snap.rangeKm >= 0)
+        kvRow(
+            "平均油耗",
+            snap.avgFuelConsumption?.let { String.format(java.util.Locale.US, "%.1f L/100km", it) } ?: "读不到",
+            snap.avgFuelConsumption != null,
+        )
+        kvRow(
+            "油量 / 电瓶",
+            "${snap.fuelPercent?.let { "$it%" } ?: "--"} · ${snap.batteryVoltage?.let { String.format(java.util.Locale.US, "%.1f V", it) } ?: "--"}",
+            snap.fuelPercent != null || snap.batteryVoltage != null,
+        )
+        note(com.cardesk.launcher.vehicle.EcarxSignals.avgFuelDebugSnapshot())
+        actionButton("刷新实时信号", primary = false, full = true) {
+            com.cardesk.launcher.vehicle.VehicleSignalSampler.requestImmediateRefresh()
+            postDelayed({ if (selectedKey == "diagnostics") select("diagnostics") }, 350L)
+        }
+
         section("设备与分支")
         val metrics = context.resources.displayMetrics
         kvRow("系统", "Android ${android.os.Build.VERSION.RELEASE} · API ${android.os.Build.VERSION.SDK_INT}", true)
@@ -5972,6 +6096,9 @@ class SettingsOverlay(
             com.cardesk.launcher.vehicle.VehicleController.reconnect(context, prefs)
             select(selectedKey)
         }
+        actionButton("前往诊断日志与上报", primary = false, full = true) {
+            select("logs")
+        }
     }
 
     /**
@@ -5992,25 +6119,12 @@ class SettingsOverlay(
      * 「启动后自动播放」： —— 桌面起来后把它拉起来并播放；
      * - 「媒体来源（固定 9 个）」：这 9 个分别装没装（纯状态展示）。
      */
-    private fun pageMedia() {        // 「默认来源」从 **chip 行**改成**下拉**。
-        //
-        // 为什么：9 个选项挤在一排 chip 里，选中项（默认是「通用音乐」）在**中间**，
-        // 打开设置页根本看不出当前选的是谁 —— 得横向滚动去找那个高亮的。
-        // 改成一个下拉行：收起时当前值就写在行上，展开时 9 个选项一次列全。
+    private fun pageMedia() {
         val sources = com.cardesk.launcher.core.media.MediaSources.LIST
-        // 条件提示的引用要在下拉**之前**声明：下拉的回调里要能把它收起来
-        // （选了具体的 App，这条提示就没意义了）。
         var genericNote: TextView? = null
-        // 画板 s05 的纵向节奏（实测：默认媒体源中心 208 / 启动后 328 / 说明 415 /
-        // 媒体来源标题 462 / 首行 498）；旧实现整体高 30~90px，这里用三段定高占位补齐。
-        hostCol.addView(View(context), LinearLayout.LayoutParams(1, 30))
-        // 画板 s05 这一行是**紧凑行（62）**、标签直接叫「默认媒体源」，
-        // 上面不再套一层同名 section —— 实测多出来的 127px 就是那层标题 + 128 行高。
         mediaPopupRow(
             "默认媒体源",
             sources,
-            // 兜底：prefs 里存了不认识的 id 时退回「通用音乐」，
-            // 与旧 chip 行的行为一致（找不到就显示 GENERIC_LABEL）。
             sources.indexOfFirst { it.id == prefs.defaultMusicSource }
                 .let { if (it >= 0) it else sources.indexOfFirst { s -> s.id == com.cardesk.launcher.core.media.MediaSources.GENERIC_ID } },
             height = MEDIA_DEFAULT_ROW_H,
@@ -6022,13 +6136,6 @@ class SettingsOverlay(
             onDefaultMediaSource?.invoke(src.id)
         }
 
-        // 桌面启动完成后唤起默认媒体源 App 并让它播放。
-        //
-        // 默认**关** —— 开机弹出一个音乐 App 挺打扰，而且默认源是「通用音乐」时
-        // 根本没有对应的 App 可拉（`MediaAppLauncher.shouldLaunch` 会挡住）。
-        // 画板 s05 这两行都是**紧凑行**（默认媒体源 62 / 启动后自动播放 62），
-        // 不是其它页 128 的整块行 —— 否则「媒体来源」这一段会被推到 y≈490。
-        hostCol.addView(View(context), LinearLayout.LayoutParams(1, 25))
         switchRow("启动后自动播放", prefs.autoLaunchMediaApp) { on ->
             val from = prefs.autoLaunchMediaApp
             prefs.autoLaunchMediaApp = on
@@ -6045,116 +6152,162 @@ class SettingsOverlay(
                 }
         }
 
-        // 画板 s05：9 个来源排成**两列**（左 5 / 右 4，按列从上往下填），
-        // 每张卡右侧是一个**胶囊状态标签**，且**不显示包名**
-        // （画板只写「已安装 / 未安装 / 兜底来源」；包名对驾驶员没意义，
-        //  真要查候选包，诊断包里已经有了）。
-        // 画板 s05：说明（415..428）之后直接是「媒体来源（固定 9 个）」（462..473），
-        // 中间不再插 40px 占位 —— 那会让整段下移。
-        hostCol.addView(View(context), LinearLayout.LayoutParams(1, 30))
-        section("媒体来源（固定 9 个）")
-        // 先把每张卡的「名字 + 胶囊文案 + 胶囊色」算好，两列共用同一份。
-        val statuses = sources.map { source ->
-            val candidates = com.cardesk.launcher.core.media.MediaSources.packageCandidates(source.label)
-            if (candidates.isEmpty()) {
-                // 兜底来源：没有候选包（通用音乐 / 多媒体 / 蓝牙 / USB），
-                // 由系统当前活跃的媒体会话接管。画板给它蓝色 —— 调色板里没有
-                // info 蓝，这里用项目既有的蓝色 accent（Palettes.ACCENT）。
-                Triple(source.label, "兜底来源", Palettes.ACCENT)
-            } else {
-                val installed = candidates.firstOrNull { pkg ->
-                    runCatching { context.packageManager.getPackageInfo(pkg, 0) != null }.getOrDefault(false)
-                }
-                if (installed != null) {
-                    Triple(source.label, "已安装", pal.ok)
-                } else {
-                    Triple(source.label, "未安装", pal.textDim)
-                }
-            }
-        }
-
-        // 画板 s05 每行右侧是「选取来源」胶囊（点了就把默认源切过去）——
-        // 之前只有状态胶囊、没有这个入口，验收判了「功能缺失」。
-        fun mediaSourceRow(src: com.cardesk.launcher.core.media.MediaSources.Source) {
+        // 将已安装/通路来源置于上方，未安装来源默认折叠收起，减少视觉噪音
+        val availableList = ArrayList<Pair<com.cardesk.launcher.core.media.MediaSources.Source, Pair<String, Int>>>()
+        val uninstalledList = ArrayList<com.cardesk.launcher.core.media.MediaSources.Source>()
+        for (src in sources) {
             val candidates = com.cardesk.launcher.core.media.MediaSources.packageCandidates(src.label)
-            val badge: String
-            val color: Int
             if (candidates.isEmpty()) {
-                badge = "兜底来源"
-                color = Palettes.ACCENT
+                availableList += src to ("系统通路" to glassPal.accent)
             } else if (candidates.any { pkg ->
                     runCatching { context.packageManager.getPackageInfo(pkg, 0) != null }.getOrDefault(false)
                 }
             ) {
-                badge = "已安装"
-                color = pal.ok
+                availableList += src to ("已安装" to glassPal.ok)
             } else {
-                badge = "未安装"
-                color = pal.textDim
+                uninstalledList += src
             }
-            val holder = FrameLayout(context)
-            holder.addView(
-                rowTitleText(src.label, ROW_TITLE, pal.text),
-                FrameLayout.LayoutParams(-2, -1, Gravity.START or Gravity.CENTER_VERTICAL),
-            )
-            // 画板 s05 每行右侧**只有**状态胶囊（已安装 / 未安装 / 兜底来源），
-            // 没有「选取来源」按钮 —— 选默认源走上方的「默认媒体源」下拉。
-            // （我上一轮加过一个「选取来源」胶囊，属自造控件，复核点名，已删。）
-            holder.addView(
-                pillTag(badge, color),
-                FrameLayout.LayoutParams(-2, PILL_TAG_H, Gravity.END or Gravity.CENTER_VERTICAL),
-            )
-            hostCol.addView(holder, LinearLayout.LayoutParams(-1, MEDIA_ROW_H))
-            hairline()
         }
 
-        val half = (sources.size + 1) / 2
-        twoColumns(MEDIA_COL_W) { left, right ->
-            inColumn(left) { for (item in sources.take(half)) mediaSourceRow(item) }
-            inColumn(right) { for (item in sources.drop(half)) mediaSourceRow(item) }
+        fun mediaSourceRow(
+            src: com.cardesk.launcher.core.media.MediaSources.Source,
+            badge: String,
+            color: Int,
+        ) {
+            val holder = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = KV_ROW_H
+                background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+                setPadding(18, 10, 18, 10)
+            }
+            holder.addView(
+                Ui.text(context, src.label, ROW_TITLE, glassPal.textMain, bold = true),
+                LinearLayout.LayoutParams(0, -2, 1f).also { it.rightMargin = 12 },
+            )
+            holder.addView(
+                pillTag(badge, color),
+                LinearLayout.LayoutParams(-2, PILL_TAG_H),
+            )
+            hostCol.addView(holder, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 8 })
+        }
+
+        fun renderTwoCol(
+            items: List<Pair<com.cardesk.launcher.core.media.MediaSources.Source, Pair<String, Int>>>,
+            target: LinearLayout,
+        ) {
+            val half = (items.size + 1) / 2
+            val wrap = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+            }
+            val left = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            val right = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            wrap.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
+            wrap.addView(right, LinearLayout.LayoutParams(0, -2, 1f).also { it.leftMargin = 20 })
+            target.addView(wrap, LinearLayout.LayoutParams(-1, -2))
+            inColumn(left) { for ((s, meta) in items.take(half)) mediaSourceRow(s, meta.first, meta.second) }
+            inColumn(right) { for ((s, meta) in items.drop(half)) mediaSourceRow(s, meta.first, meta.second) }
+        }
+
+        section("可用媒体源（${availableList.size} 项）")
+        renderTwoCol(availableList, body)
+
+        if (uninstalledList.isNotEmpty()) {
+            var expanded = false
+            val foldContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+            renderTwoCol(uninstalledList.map { it to ("未安装" to glassPal.textSub) }, foldContainer)
+            val toggleRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = KV_ROW_H
+                background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+                setPadding(20, 12, 20, 12)
+                if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
+            }
+            val toggleLabel = Ui.text(context, "未安装的媒体源（${uninstalledList.size} 项）", ROW_TITLE, glassPal.textSub, bold = true)
+            val toggleState = Ui.text(context, "展开 ▾", 19f, glassPal.textSub, bold = true)
+            toggleRow.addView(toggleLabel, LinearLayout.LayoutParams(0, -2, 1f))
+            toggleRow.addView(toggleState, LinearLayout.LayoutParams(-2, -2))
+            toggleRow.setOnClickListener {
+                expanded = !expanded
+                foldContainer.visibility = if (expanded) View.VISIBLE else View.GONE
+                toggleState.text = if (expanded) "收起 ▴" else "展开 ▾"
+            }
+            body.addView(toggleRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 14; it.bottomMargin = 10 })
+            body.addView(foldContainer, LinearLayout.LayoutParams(-1, -2))
         }
     }
 
-    /** 重启车机。 */
+    /** 重启（双卡片：重启增强桌面 + 重启车机系统，纯文字零装饰图标）。 */
     private fun pageRestart() {
-        // 画板 s24：整页是一个**居中**的警告块 —— 危险色淡底图标 + 标题 + 一行说明 +
-        // 居中的危险按钮。旧版是「左对齐 section + 满宽按钮」，跟画板完全不是一个东西。
-        val col = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
         }
-        col.addView(
-            restartGlyphTile(),
-            LinearLayout.LayoutParams(RESTART_TILE_W, RESTART_TILE_H),
-        )
-        col.addView(
-            Ui.text(context, "重启车机", 24f, pal.text, bold = true),
-            LinearLayout.LayoutParams(-2, -2).also { it.topMargin = RESTART_TITLE_TOP },
-        )
-        val hint = Ui.text(
-            context,
-            "将关闭所有应用并重新启动系统，约需 40 秒。行驾中请勿操作。",
-            16f,
-            pal.textDim,
-        ).apply { gravity = Gravity.CENTER }
-        // 风险文案仍打 NOTE_MARK：文案测试要能盯着它（白名单里已有这条）。
-        hint.tag = NOTE_MARK
-        col.addView(hint, LinearLayout.LayoutParams(-2, -2).also { it.topMargin = RESTART_NOTE_TOP })
+        fun buildCard(
+            title: String,
+            desc: String,
+            btnLabel: String,
+            primary: Boolean,
+            danger: Boolean,
+            onClick: () -> Unit,
+        ): LinearLayout {
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = settingsSurfaceBg(glassPal.softBg, glassPal.border, stylePanelRadius())
+                setPadding(28, 28, 28, 28)
+            }
+            card.addView(
+                Ui.text(context, title, 28f, glassPal.textMain, bold = true),
+                LinearLayout.LayoutParams(-1, -2),
+            )
+            val noteTv = Ui.text(context, desc, 20f, glassPal.textSub).apply {
+                setLineSpacing(8f, 1f)
+                tag = NOTE_MARK
+            }
+            card.addView(noteTv, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 14; it.bottomMargin = 28 })
+            val btn = makeButton(btnLabel, primary = primary, danger = danger, full = false).apply {
+                setOnClickListener { onClick() }
+            }
+            card.addView(btn, LinearLayout.LayoutParams(-1, 64))
+            return card
+        }
 
-        val reboot = makeButton("立即重启", primary = false, danger = true, full = false)
-        reboot.setOnClickListener {
-            // 排障场景：点了重启没反应 —— 记下打开了确认框
+        val launcherCard = buildCard(
+            title = "重启增强桌面",
+            desc = "仅重载桌面界面、卡片与设置进程，约 1～2 秒自动恢复，不会中断音乐或导航后台运行。",
+            btnLabel = "立即重启桌面",
+            primary = true,
+            danger = false,
+        ) {
+            showConfirmDialog(
+                title = "确认重启增强桌面？",
+                message = "将立即重载增强桌面进程（约 1～2 秒恢复），不影响音乐和导航继续运行。",
+                confirmLabel = "立即重启",
+                danger = false,
+            ) {
+                com.cardesk.launcher.oem.OemMaintenance.restartLauncher(context)
+            }
+        }
+
+        val systemCard = buildCard(
+            title = "重启车机系统",
+            desc = "将关闭车机全部应用并重新启动 Android 系统，约需 40 秒。请确认车辆处于驻车状态。",
+            btnLabel = "立即重启车机",
+            primary = false,
+            danger = true,
+        ) {
             Logx.event(LogTags.SETTING, "打开重启车机确认框")
             onShowRestart?.invoke()
         }
-        col.addView(
-            reboot,
-            LinearLayout.LayoutParams(RESTART_BTN_W, RESTART_BTN_H).also {
-                it.topMargin = RESTART_BTN_TOP
-                it.bottomMargin = 12
-            },
-        )
-        hostCol.addView(col, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = RESTART_TOP })
+
+        row.addView(launcherCard, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(systemCard, LinearLayout.LayoutParams(0, -2, 1f).also { it.leftMargin = 20 })
+        hostCol.addView(row, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 24 })
     }
 
     /**
@@ -6200,8 +6353,8 @@ class SettingsOverlay(
      * - 预览：看最后若干行，确认日志确实在写。
      */
     private fun pageLogs() {
-        // 画板 s25 是**左右两栏**：左栏（通知使用权 / 日志级别 / 收集 + 三枚横排按钮）
-        // 与右侧「最近日志」窄栏。左栏宽 790（面板内 x450..1240），右栏吃掉剩下的 592。
+        var alive = true
+        pageTeardown = { alive = false }
         twoColumns(LOG_LEFT_W) { left, right ->
             inColumn(left) {
                 section("通知使用权")
@@ -6214,8 +6367,6 @@ class SettingsOverlay(
                     LogLevel.INFO to "错误+警告+信息",
                     LogLevel.DEBUG to "全部（含调试）",
                 )
-                // 画板上「日志级别」这个组标题**就是**这行 chips 的标签（下面紧跟一行 chips），
-                // 所以这里不再重复一个「落盘级别」标签，chips 右对齐到左栏右内边。
                 chipRow(
                     "",
                     levels.map { it.second },
@@ -6223,16 +6374,19 @@ class SettingsOverlay(
                     height = LOG_CHIP_ROW_H,
                 ) { idx ->
                     Logx.setLevel(levels[idx].first)
-                    select("logs")
+                    selectKeepingScroll(selectedKey)
                 }
 
-                section("收集")
-                // 占用必须是**真实占用**（画板上的 12.4 MB 只是示意）：读不到就显示读不到，
-                // 绝不写死一个好看的数（旧实现写 /1024 + KB，和画板对不上）。
-                note("导出目录：Download/CarDesk/；当前占用 ${bytesText(com.cardesk.launcher.core.log.Logx.totalBytes())}")
+                section("收集与上传")
+                note(
+                    "云端私有上传：${com.cardesk.launcher.core.log.Diagnostics.UPLOAD_HOST}（含全缓冲 *:W 报错 + 最近 10000 行系统日志）；" +
+                        "本地导出：Download/CarDesk/；当前占用 ${bytesText(com.cardesk.launcher.core.log.Logx.totalBytes())}",
+                )
 
-                // 三枚按钮**横排**（画板 y≈375..425，wrap-content 不是整宽）：
-                // 旧实现三条满宽按钮竖着摞，占满了整列还把日志挤到屏幕外。
+                val uploadStatus = Ui.text(context, "", 20f, glassPal.textSub).apply {
+                    visibility = View.GONE
+                }
+
                 val btnRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -6240,25 +6394,35 @@ class SettingsOverlay(
                 fun addBtn(v: TextView, gap: Int = 0) {
                     btnRow.addView(v, LinearLayout.LayoutParams(-2, LOG_BUTTON_H).also {
                         it.topMargin = 12
-                        // 横排按钮也要留底边距（按钮间距测试对每个按钮都查 bottomMargin）。
                         it.bottomMargin = 12
                         it.leftMargin = gap
                     })
                 }
+                val uploadBtn = makeButton("上传诊断包", primary = true, danger = false, full = false)
+                uploadBtn.setOnClickListener {
+                    uploadBtn.isEnabled = false
+                    uploadBtn.alpha = 0.6f
+                    uploadBtn.text = "上传中…"
+                    uploadStatus.visibility = View.VISIBLE
+                    uploadStatus.setTextColor(glassPal.textSub)
+                    uploadStatus.text = "正在打包桌面日志与系统 logcat 并上传至 ${com.cardesk.launcher.core.log.Diagnostics.UPLOAD_HOST}…"
+                    com.cardesk.launcher.core.log.LogTools.upload(context) { ok, msg ->
+                        com.cardesk.launcher.core.log.LogTools.toast(context, msg)
+                        if (!alive) return@upload
+                        uploadBtn.isEnabled = true
+                        uploadBtn.alpha = 1f
+                        uploadBtn.text = "上传诊断包"
+                        uploadStatus.visibility = View.VISIBLE
+                        uploadStatus.setTextColor(if (ok) glassPal.ok else glassPal.danger)
+                        uploadStatus.text = msg
+                    }
+                }
+                addBtn(uploadBtn)
                 addBtn(
-                    makeButton("导出诊断包", primary = true, danger = false, full = false).apply {
+                    makeButton("导出到本地", primary = false, danger = false, full = false).apply {
                         setOnClickListener {
                             com.cardesk.launcher.core.log.LogTools.export(context) { msg ->
                                 com.cardesk.launcher.core.log.LogTools.toast(context, msg)
-                            }
-                        }
-                    },
-                )
-                addBtn(
-                    makeButton("导出并分享", primary = false, danger = false, full = false).apply {
-                        setOnClickListener {
-                            com.cardesk.launcher.core.log.LogTools.exportAndShare(context) { msg ->
-                                if (msg.isNotEmpty()) com.cardesk.launcher.core.log.LogTools.toast(context, msg)
                             }
                         }
                     },
@@ -6267,15 +6431,23 @@ class SettingsOverlay(
                 addBtn(
                     makeButton("清空日志", primary = false, danger = true, full = false).apply {
                         setOnClickListener {
-                            com.cardesk.launcher.core.log.LogTools.clear(context) { msg ->
-                                com.cardesk.launcher.core.log.LogTools.toast(context, msg)
-                                select("logs")
+                            showConfirmDialog(
+                                title = "确认清空本地日志？",
+                                message = "将删除车机本地保存的所有历史运行日志，不影响已上传的云端诊断包。",
+                                confirmLabel = "确认清空",
+                                danger = true,
+                            ) {
+                                com.cardesk.launcher.core.log.LogTools.clear(context) { msg ->
+                                    com.cardesk.launcher.core.log.LogTools.toast(context, msg)
+                                    if (alive) selectKeepingScroll(selectedKey)
+                                }
                             }
                         }
                     },
                     BUTTON_GAP,
                 )
                 hostCol.addView(btnRow, LinearLayout.LayoutParams(-1, -2))
+                hostCol.addView(uploadStatus, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 4 })
             }
             inColumn(right) {
                 recentLogColumn()
@@ -6379,252 +6551,6 @@ class SettingsOverlay(
         else -> "$bytes B"
     }
 
-    /** 局域网传输。 */
-    private fun pageLan() {
-        val status = Ui.text(context, "", 17f, pal.textDim).apply { setLineSpacing(6f, 1f) }
-        hostCol.addView(status, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 8 })
-
-        // 二维码：手机扫一下就能打开，不用手动敲地址 ——
-        //
-        // 原来只给一行 `http://192.168.x.x:18765/?t=<token>` 文本，
-        // 用户得在电脑上把它敲进去 —— IP + 端口 + token，敲错一个字符就白搭。
-        val qr = QrCodeView(context).apply { preferredSize = QR_SIZE_PX }
-        hostCol.addView(qr, LinearLayout.LayoutParams(QR_SIZE_PX, QR_SIZE_PX).also { it.topMargin = 18 })
-        val qrHint = Ui.text(context, "", 15f, pal.textDim)
-        hostCol.addView(qrHint, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 10 })
-
-        // 第 19 项 Phase 1：打开传输页 / 启动服务时自动拉起车机热点。
-        // alive 同时管「页面是否还在」和「后台轮询还要不要回调」——
-        // 离开这一页（换页或关设置）必须取消轮询，但**绝不关热点**。
-        var alive = true
-
-        // 共享目录运行期不会变：进页面取一次，之后每帧渲染不再做 mkdirs/stat。
-        val rootPath = LanTransferServer.rootDir(context).absolutePath
-
-        // 渲染闸门（第 19 项 Phase 1 闪屏修复）：
-        // 诊断包里一次「进页面 + 点启动」触发了近十次 paint，其中连续多帧画面完全一样，
-        // 每次 paint 都给四个控件无条件 setText（= 4 次 requestLayout），
-        // 还要把网卡枚举两遍。现在同一份状态只画一次，就绪/未就绪的抖动先压住。
-        val gate = LanTransferRenderGate()
-        val renderHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        var suppressedPaints = 0
-        var suppressedLoggedAt = 0L
-        var autoHint = ""
-
-        pageTeardown = {
-            alive = false
-            renderHandler.removeCallbacksAndMessages(null)
-            LanTransferAutoHotspot.cancel()
-        }
-
-        val toggle = actionButton("启动局域网传输", primary = true, full = true) {}
-        val listBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        fun fmtSize(bytes: Long): String = when {
-            bytes >= 1 shl 20 -> String.format("%.1f MB", bytes / 1048576f)
-            bytes >= 1 shl 10 -> String.format("%.0f KB", bytes / 1024f)
-            else -> "$bytes B"
-        }
-
-        /**
-         * 只重建**文件列表这一块**（[listBox]）。
-         *
-         * 以前「刷新文件列表」走的是 `select(selectedKey)` —— 整页 `removeAllViews()`
-         * 重建，连左栏选中态、滚动位置和面板玻璃都一起重做。现在标题/说明/文件行
-         * 都挂在 [listBox] 自己下面，刷新只动这一块。
-         */
-        fun paintFiles() {
-            listBox.removeAllViews()
-            val files = LanTransferServer.rootDir(context).listFiles()
-                ?.filter { it.isFile }
-                ?.sortedByDescending { it.lastModified() }
-                .orEmpty()
-            section("共享目录文件（${files.size} 个）", listBox)
-            // 目录路径**始终**显示 ——
-            // 传输目录搬到了公共 Download 目录，用户得一眼看到文件存哪儿
-            note("保存路径：$rootPath", listBox)
-            if (files.isEmpty()) {
-                return
-            }
-            for (f in files.take(30)) {
-                if (isInstallableLanApk(f)) {
-                    lanApkRow(f, fmtSize(f.length()), listBox)
-                } else {
-                    kvRow(f.name, fmtSize(f.length()), true, parent = listBox)
-                }
-            }
-            if (files.size > 30) note("… 还有 ${files.size - 30} 个文件", listBox)
-        }
-
-        /** 当前这一帧的状态快照（纯数据，交给 [LanTransferRenderGate] 比较）。 */
-        fun snapshot(): LanTransferPageState {
-            if (!LanTransferServer.running) {
-                return LanTransferPageState(false, false, "", autoHint, rootPath)
-            }
-            val ip = LanTransferServer.currentLanIp(context)
-            val ready = LanTransferAutoHotspotPolicy.isLanIpReady(ip)
-            // 已经拿到 IP 就直接用它拼地址：`url(context)` 会把网卡再枚举一遍，
-            // 一次刷新扫两遍 `NetworkInterface` 在车机上是几十毫秒的主线程开销。
-            val address = if (ready) LanTransferServer.url(ip) else ""
-            return LanTransferPageState(true, ready, address, autoHint, rootPath)
-        }
-
-        /**
-         * 把一帧状态写进视图。
-         *
-         * 闸门只保证「两份状态不同」，但不同状态也可能渲染出同一段文案
-         * （比如运行中就绪以后，hint 的差别被地址盖住了）——
-         * 逐控件再比一次，文案没变就不碰这个 TextView，省掉一次 requestLayout。
-         */
-        fun apply(state: LanTransferPageState) {
-            val statusText = state.statusText
-            if (status.text.toString() != statusText) status.text = statusText
-            val toggleText = state.toggleText
-            if (toggle.text.toString() != toggleText) toggle.text = toggleText
-            val qrText = if (state.showQr) state.address else ""
-            if (qr.text != qrText) qr.text = qrText
-            val hintText = state.qrHintText
-            if (qrHint.text.toString() != hintText) qrHint.text = hintText
-        }
-
-        /**
-         * 画一帧。
-         *
-         * @param force 用户直接操作（启动 / 停止）时跳过抖动抑制 ——
-         *              操作反馈必须立刻出现，不能等一个去抖窗口
-         * @param logReady 这一帧是不是「自动热点地址刚就绪」触发的；
-         *                 只有**真的画出来**才记「已就绪」，重复回调不再刷同样的日志
-         */
-        fun paint(force: Boolean = false, logReady: Boolean = false) {
-            if (!alive) return
-            val next = snapshot()
-            val now = android.os.SystemClock.uptimeMillis()
-            if (force) {
-                gate.force(next, now)
-            } else if (!gate.offer(next, now)) {
-                suppressedPaints++
-                // 限频：一次抖动风暴只落一条，日志本身不能变成刷屏源
-                if (now - suppressedLoggedAt >= 2_000L) {
-                    Logx.d(LogTags.LAN, "局域网页：状态未变，跳过重绘", "skipped" to suppressedPaints)
-                    suppressedLoggedAt = now
-                }
-                // 抖动被压住不代表永远不落定：窗口结束时再提交一次，
-                // 避免「真实变化被去抖窗口吞掉」。
-                val wait = gate.recheckInMs(now)
-                if (wait > 0L) {
-                    renderHandler.removeCallbacksAndMessages(null)
-                    renderHandler.postDelayed({ paint() }, wait)
-                }
-                return
-            }
-            apply(next)
-            if (logReady && next.ipReady) {
-                // 排障场景：热点自动拉起后地址终于出现 —— 记下结果（token 不回显）
-                Logx.i(LogTags.LAN, "自动热点：局域网地址已就绪")
-            }
-        }
-
-        val autoListener = object : LanTransferAutoHotspot.Listener {
-            override fun onHint(text: String) {
-                if (!alive) return
-                autoHint = text
-                paint()
-            }
-
-            override fun onReady(url: String) {
-                if (!alive) return
-                autoHint = ""
-                paint(logReady = true)
-            }
-
-            override fun onDegraded(text: String) {
-                if (!alive) return
-                autoHint = text
-                // 排障场景：自动开热点失败 —— 降级为手动，但传输服务继续跑
-                Logx.w(LogTags.LAN, "自动热点：降级为手动开启", "reason" to text)
-                paint()
-            }
-        }
-
-        /**
-         * 准备热点，并画出**首帧**。
-         *
-         * 先把 `ensure()` 同步返回的入口态折算成提示，再统一画一次 ——
-         * 以前是「画一帧 → 再补一条提示」（开页就重排两次）。
-         * `runCatching`：热点状态读不到时也不能让整页没有首帧。
-         */
-        fun ensureHotspot() {
-            when (runCatching { LanTransferAutoHotspot.ensure(context, autoListener) }.getOrNull()) {
-                LanTransferAutoHotspot.EntryState.AUTO_ENABLING -> {
-                    autoHint = LanTransferAutoHotspotPolicy.HINT_ENABLING
-                }
-                LanTransferAutoHotspot.EntryState.WAIT_IP -> {
-                    if (autoHint.isEmpty()) autoHint = LanTransferAutoHotspotPolicy.HINT_WAITING_IP
-                }
-                LanTransferAutoHotspot.EntryState.READY -> {
-                    autoHint = ""
-                }
-                null -> Unit
-            }
-            paint()
-        }
-
-        toggle.setOnClickListener {
-            if (LanTransferServer.running) {
-                // 排障场景：服务停不掉 —— 记下停止动作
-                Logx.event(LogTags.LAN, "停止局域网传输")
-                // 只停自动热点轮询；热点是用户自己开的，关服务不替用户关热点
-                LanTransferAutoHotspot.cancel()
-                autoHint = ""
-                LanTransferServer.stop()
-                paint(force = true)
-                return@setOnClickListener
-            }
-            val root = LanTransferServer.rootDir(context)
-            var wroteWelcome = false
-            if (root.listFiles().isNullOrEmpty()) {
-                File(root, "欢迎使用.txt").writeText("把文件放到这个目录即可在车机与电脑之间传输。")
-                wroteWelcome = true
-                // 排障场景：共享目录是空的 —— 记下已放入的欢迎文件
-                Logx.i(LogTags.LAN, "共享目录为空，已写入欢迎文件", "dir" to root.absolutePath)
-            }
-            // 排障场景：电脑连不上 —— 记下启动动作（端口/token 在 LanTransferServer 里）
-            Logx.event(LogTags.LAN, "启动局域网传输", "dir" to root.absolutePath)
-            LanTransferServer.start(
-                context,
-                onStarted = {
-                    Logx.i(LogTags.LAN, "局域网传输启动回调成功", "url" to it)
-                    // 用户直接操作：立刻落一帧；提示文案按**已经画出来的状态**选，
-                    // 不再为了一个 Toast 把网卡再枚举一遍。
-                    paint(force = true)
-                    val ipReady = gate.current?.ipReady == true
-                    Toast.makeText(
-                        context,
-                        if (ipReady) "已启动：$it" else "服务已启动，正在准备热点与局域网地址…",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    ensureHotspot()
-                    // 空目录启动时会写一个欢迎文件：列表跟着变一次，
-                    // 非空目录则不动（不为了刷新而重建一遍行）。
-                    if (wroteWelcome) paintFiles()
-                },
-                onError = {
-                    // 排障场景：服务起不来 —— 记下失败原因
-                    Logx.w(LogTags.LAN, "局域网传输启动失败", "reason" to it)
-                    Toast.makeText(context, "启动失败：$it", Toast.LENGTH_LONG).show()
-                },
-            )
-            paint()
-        }
-        // 刷新只重建列表本身，不再 `select(selectedKey)` 整页重建。
-        actionButton("刷新文件列表", full = true) { paintFiles() }
-        hostCol.addView(listBox, LinearLayout.LayoutParams(-1, -2))
-        paintFiles()
-        // 一进这一页就自动准备热点（需求：打开局域网传输时热点没开就自动开）；
-        // 服务已经在跑时只接着等地址，不会重复下发开启指令。
-        // 首帧在 ensureHotspot 里画 —— 先算提示再画，开页只重排一次。
-        ensureHotspot()
-    }
-
     /**
  * 云端应用库。
  *
@@ -6652,7 +6578,7 @@ class SettingsOverlay(
  */
     private fun pageApkStore() {
         section("云端应用库")
-        kvRow("应用源", "Cloudflare R2 · file.chuxi.bid", true)
+        kvRow("应用源", ApkStore.SOURCES_SUMMARY, true)
 
         val main = android.os.Handler(android.os.Looper.getMainLooper())
         // 离开这一页就别再往已经不存在的视图上贴东西了（和氛围灯页同一个道理）
@@ -6690,6 +6616,10 @@ class SettingsOverlay(
         fun dismissDialog(animate: Boolean = true) {
             val dialog = openDialog ?: return
             openDialog = null
+            if (activeModal === dialog) {
+                activeModal = null
+                activeModalDismiss = null
+            }
             val sheet = dialog as? com.cardesk.launcher.ui.dialogs.DialogSheet
             if (animate && sheet != null) {
                 sheet.dismissAnimated { removeView(dialog) }
@@ -6700,33 +6630,71 @@ class SettingsOverlay(
 
         /** 打开下载进度弹窗（弹窗自己负责下载、安装和结果提示）。 */
         fun openDownload(entry: ApkEntry) {
-            // 换弹窗：旧的立刻摘（不能跟新的叠在一起）。
             dismissDialog(animate = false)
             val dialog = com.cardesk.launcher.ui.dialogs.CloudDownloadDialog(
                 context, pal, entry,
-                onInstalled = {
+                onInstalled = { parsedPkg ->
                     prefs.markCloudInstalled(entry.sha256, entry.file)
+                    if (!parsedPkg.isNullOrBlank()) {
+                        prefs.saveCloudPackage(entry.sha256, entry.file, parsedPkg)
+                    }
                     if (alive) rerender?.invoke()
                 },
-            )
+            ).apply {
+                bottomReservePx = bottomReserve.toInt()
+            }
             dialog.onClose = { dismissDialog() }
             openDialog = dialog
+            activeModal = dialog
+            activeModalDismiss = { dismissDialog() }
             addView(dialog, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         }
 
+        /** 卸载单个云端应用或将覆盖式系统组件退回原厂版本。 */
+        fun confirmUninstall(entry: ApkEntry, state: ApkStore.CloudAppInstallState) {
+            val titleName = entry.name.ifBlank { entry.file }
+            val actionWord = if (state.isSystemUpdate) "退回原厂版本" else "卸载"
+            val pkgLine = state.packageName?.let { "\n目标包名：$it" }.orEmpty()
+            val detail = if (state.isSystemUpdate) {
+                "将卸载「$titleName」的覆盖更新并恢复原厂默认系统版本，相关服务会短暂重载 1~2 秒。$pkgLine"
+            } else {
+                "将从车机卸载「$titleName」。$pkgLine"
+            }
+            showConfirmDialog(
+                title = "确认$actionWord？",
+                message = detail,
+                confirmLabel = "确认$actionWord",
+                danger = true,
+            ) {
+                if (!alive) return@showConfirmDialog
+                status.text = "状态：正在执行$actionWord…"
+                ApkStore.uninstallEntryAsync(context, entry, state) { _, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    if (alive) {
+                        status.text = "状态：$msg"
+                        rerender?.invoke()
+                    }
+                }
+            }
+        }
+
         /**
-         * 一个应用一张卡：序号 + 名称/文件名/大小/日期/SHA + 状态 + 按钮。
-         *
-         * 那版只有「文件名 + 一行 meta」，几个包都是 `.apk` 结尾时
-         * 很难分辨谁是谁（用户反馈「不清晰」）—— 这里把能区分的字段都摊开，
-         * 序号和状态也让「下载中/已安装」一眼可见。
+         * 一个应用一张卡：序号 + 名称/文件名/大小/日期 + 真实安装状态 + 下载/卸载按钮。
          */
-        fun apkRow(entry: ApkEntry, index: Int): View =
-            com.cardesk.launcher.ui.widget.CloudAppRowView.build(
-                context, pal, entry, index,
-                installed = prefs.isCloudInstalled(entry.sha256, entry.file),
+        fun apkRow(entry: ApkEntry, index: Int): View {
+            val installState = ApkStore.inspectInstalledState(context, entry)
+            return com.cardesk.launcher.ui.widget.CloudAppRowView.build(
+                context = context,
+                pal = pal,
+                entry = entry,
+                index = index,
+                installed = installState.installed,
+                canUninstall = installState.canUninstall,
+                isSystemUpdate = installState.isSystemUpdate,
                 onDownload = { openDownload(it) },
+                onUninstall = { confirmUninstall(it, installState) },
             )
+        }
 
         /** 重新画列表。 */
         fun render(items: List<ApkEntry>) {
@@ -6753,13 +6721,22 @@ class SettingsOverlay(
             }
         }
 
+        var refreshBtnView: TextView? = null
+        var fetching = false
         /** 拉一次清单（后台线程）。 */
         fun refresh() {
-            status.text = "状态：正在拉清单…"
+            if (fetching) return
+            fetching = true
+            refreshBtnView?.isEnabled = false
+            refreshBtnView?.alpha = 0.55f
+            status.text = "状态：正在拉取清单…"
             Thread {
                 val result = ApkStore.fetchIndex(context)
                 main.post {
+                    fetching = false
                     if (!alive) return@post
+                    refreshBtnView?.isEnabled = true
+                    refreshBtnView?.alpha = 1f
                     when (result) {
                         is ApkStore.FetchResult.Ok -> {
                             val filtered = result.index.items.filter { ApkStore.isCompatibleWithE03(it) }
@@ -6773,8 +6750,6 @@ class SettingsOverlay(
                             render(filtered)
                         }
                         is ApkStore.FetchResult.Failed -> {
-                            // 拉不到清单时**不清空列表**：可能只是这一次网络抖了，
-                            // 把刚才看到的包抹掉比不刷新更让人火大
                             status.text = "状态：拉清单失败（${result.reason}）"
                         }
                     }
@@ -6782,8 +6757,7 @@ class SettingsOverlay(
             }.start()
         }
 
-        // 按钮挂在列表上面：先建按钮，再把状态和列表加进 body
-        pillButton(body, "刷新列表", primary = true) { refresh() }
+        refreshBtnView = pillButton(body, "刷新列表", primary = true) { refresh() }
         hostCol.addView(status, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 12 })
         hostCol.addView(listBox, LinearLayout.LayoutParams(-1, -2))
 
@@ -6834,13 +6808,12 @@ class SettingsOverlay(
                 "manifest" to com.cardesk.launcher.core.update.AppUpdate.manifestPath(picked),
             )
             onApply?.invoke()
-            // 「更新源」那行要跟着换 → 重画这一页（下拉此刻已收起，重建最省心）。
-            select(selectedKey)
+            selectKeepingScroll(selectedKey)
         }
         note("正式版只推验证过的稳定包；开发版更新更早、可能不稳（版本号带 -preview）")
         kvRow(
             "更新源",
-            "Cloudflare R2 · " + com.cardesk.launcher.core.update.AppUpdate.manifestPath(currentChannel),
+            com.cardesk.launcher.core.update.AppUpdate.R2_HOST + " · " + com.cardesk.launcher.core.update.AppUpdate.channelLabel(currentChannel),
             true,
         )
         kvRow("当前版本", com.cardesk.launcher.core.update.AppUpdate.versionLabel(context), true)
@@ -6884,557 +6857,16 @@ class SettingsOverlay(
  * 启动时弹窗会打断首屏观感，而用户点进「氛围灯」这一页就说明
  * 他要用这个功能了 —— 这时弹权限框最自然（见 `ensureAmbientAudioPermission`）。
  */
-    private fun pageAmbient() {
-        section("音乐律动氛围灯")
-        switchRow("启用氛围灯", prefs.ambientEnabled) { enabled ->
-            com.cardesk.launcher.core.ambient.AmbientLightController.setEnabled(context, enabled)
-            onApply?.invoke()
-            // 开灯是要采频谱的 → 没权限就在这里要（用户正要开这个功能）
-            if (enabled) ensureAmbientAudioPermission()
-            // 状态文字会变（启用 → 采集 / 关闭 → 未启动）→ 重建这一页
-            select(selectedKey)
-        }
-        switchRow("仅夜间模式启用", prefs.ambientNightOnly) { nightOnly ->
-            val from = prefs.ambientNightOnly
-            prefs.ambientNightOnly = nightOnly
-            logSetting("ambient_night_only", "仅夜间模式启用氛围灯", from, nightOnly)
-            com.cardesk.launcher.core.ambient.AmbientLightController.syncPolicy(context)
-            onApply?.invoke()
-            select(selectedKey)
-        }
-        val statusReadout = kvRow(
-            "频谱状态",
-            com.cardesk.launcher.core.ambient.AmbientLightController.statusText(),
-            true,
-        )
-        val colorReadout = kvRow("当前颜色", "（等待音乐）", true)
-
-        section("频谱预览")
-        val spectrum = SpectrumView(context)
-        bodyField(spectrum, height = 150)
-
-        section("颜色与亮度")
-        chipRow("颜色模式", com.cardesk.launcher.core.ambient.AmbientPalette.MODE_LABELS.toList(), prefs.ambientMode) { index ->
-            val from = prefs.ambientMode
-            prefs.ambientMode = index
-            logSetting("ambient_mode", "氛围灯颜色模式", from, index)
-            // 立刻生效：按新的模式重算颜色并下发
-            com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "颜色模式")
-            onApply?.invoke()
-            // 固定色那一行只在「固定色」模式下出现 → 重建这一页
-            select(selectedKey)
-        }
-        if (prefs.ambientMode == com.cardesk.launcher.core.ambient.AmbientPalette.MODE_FIXED) {
-            val hues = com.cardesk.launcher.core.ambient.AmbientPalette.FIXED_COLORS.map { it.first }
-            val labels = com.cardesk.launcher.core.ambient.AmbientPalette.FIXED_COLOR_LABELS
-            val index = hues.indexOf(prefs.ambientFixedHue).takeIf { it >= 0 } ?: 0
-            chipRow("固定色", labels, index) { picked ->
-                val from = prefs.ambientFixedHue
-                val to = hues.getOrElse(picked) { hues[0] }
-                prefs.ambientFixedHue = to
-                logSetting("ambient_fixed_hue", "氛围灯固定色", from, to)
-                // 立刻生效：按新的固定色重算并下发
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "固定色")
-                onApply?.invoke()
-            }
-        }
-        if (prefs.ambientEngine != Prefs.ENGINE_V2 || prefs.ambientCustomMode) {
-        sliderRow("灵敏度", prefs.ambientSensitivity, 0, 100, "%", format = { "$it" }) { v ->
-            val from = prefs.ambientSensitivity
-            prefs.ambientSensitivity = v
-            logSetting("ambient_sensitivity", "氛围灯灵敏度", from, v)
-            // 立刻生效：灵敏度决定「弱音有多亮」
-            com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "灵敏度")
-        }
-        }
-        // 亮度上下限是**旧版链路**的参数（旧版是「下限 + (上限−下限)×电平^γ」
-        // 的线性映射）。新版用「基础亮度 + 感知明度区间映射」，压根不读这两个值
-        // —— 放在这儿拖了没反应，只能藏起来。
-        if (prefs.ambientEngine == Prefs.ENGINE_LEGACY) {
-            sliderRow("最低亮度", prefs.ambientMinBrightness, 0, 100, "%") { v ->
-                val from = prefs.ambientMinBrightness
-                prefs.ambientMinBrightness = v
-                logSetting("ambient_min_brightness", "氛围灯最低亮度", from, v)
-                // 亮度滑杆走**绝对亮度**（用户拖到哪就是哪），并立刻重算颜色
-                com.cardesk.launcher.core.ambient.AmbientLightController.setBrightness(context, v)
-            }
-            sliderRow("最高亮度", prefs.ambientMaxBrightness, 0, 100, "%") { v ->
-                val from = prefs.ambientMaxBrightness
-                prefs.ambientMaxBrightness = v
-                logSetting("ambient_max_brightness", "氛围灯最高亮度", from, v)
-                // 亮度滑杆走**绝对亮度**（用户拖到哪就是哪），并立刻重算颜色
-                com.cardesk.launcher.core.ambient.AmbientLightController.setBrightness(context, v)
-            }
-        } else {
-        }
-
-        // ————————————————————————————————————————————————
-        // V2：动感引擎
-        // ————————————————————————————————————————————————
-        section("动感引擎")
-        chipRow(
-            "引擎",
-            listOf("新版（流畅）", "旧版（现网观感）"),
-            prefs.ambientEngine,
-        ) { index ->
-            val from = prefs.ambientEngine
-            prefs.ambientEngine = index
-            logSetting("ambient_engine", "氛围灯引擎", from, index)
-            // 立刻生效：换引擎要把运动状态一起重置（别把旧引擎的色相带过来）
-            com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "引擎")
-            onApply?.invoke()
-            // 参数区随引擎显隐 → 重建这一页
-            select(selectedKey)
-        }
-        if (prefs.ambientEngine == Prefs.ENGINE_V2) {
-            val presetIndex = com.cardesk.launcher.core.ambient.AmbientPresets.match(
-                prefs.ambientAttackMs,
-                prefs.ambientDecayMs,
-                prefs.ambientHueTauMs,
-                prefs.ambientHueMaxDeg,
-                prefs.ambientHueMaxAccel,
-                prefs.ambientMaxDeltaETenths,
-                prefs.ambientFloor,
-                prefs.ambientBreathHundredths,
-                prefs.ambientSaturationHundredths,
-                prefs.ambientHueSpanDeg,
-                prefs.ambientCentroidWindowLowHundredths,
-                prefs.ambientCentroidWindowSpanHundredths,
-                prefs.ambientHueRotateDegPerSec,
-                prefs.ambientMaxChromaHundredths,
-                prefs.ambientHueJumpDeg,
-                prefs.ambientPulseGainHundredths,
-                prefs.ambientBeatMinGapMs,
-                prefs.ambientJumpHoldMs,
-            )
-            val customMode = prefs.ambientCustomMode
-            // 改预设 / 开关自定义都要重建这一页（滑杆显隐变了）。
-            // 重建会 `scrollTo(0,0)`，在车上等于「点一下页面就跳回顶部」——
-            // 所以重建前记住位置、重建后滚回原处。
-            fun rebuildKeepingScroll() {
-                val y = bodyScroll.scrollY
-                select(selectedKey)
-                bodyScroll.post { bodyScroll.scrollTo(0, y) }
-            }
-            // 6 个预设 + 标签在 1920 下会超出右边界（「跳跃」被裁半截）⇒ 收紧内边距
-            chipRow(
-                "预设",
-                com.cardesk.launcher.core.ambient.AmbientPresets.NAMES,
-                presetIndex,
-                compact = true,
-            ) { index ->
-                val p = com.cardesk.launcher.core.ambient.AmbientPresets.ALL[index]
-                prefs.ambientAttackMs = p.attackMs
-                prefs.ambientDecayMs = p.decayMs
-                prefs.ambientHueTauMs = p.hueTauMs
-                prefs.ambientHueMaxDeg = p.hueMaxDeg
-                prefs.ambientHueMaxAccel = p.hueMaxAccel
-                prefs.ambientMaxDeltaETenths = p.maxDeltaETenths
-                prefs.ambientFloor = p.floor
-                prefs.ambientBreathHundredths = p.breathHundredths
-                prefs.ambientSaturationHundredths = p.saturationHundredths
-                // 五彩三件套：跨度 / 质心展开窗口 / 彩度上限，外加色相自转
-                prefs.ambientHueSpanDeg = p.hueSpanDeg
-                prefs.ambientCentroidWindowLowHundredths = p.centroidWindowLowHundredths
-                prefs.ambientCentroidWindowSpanHundredths = p.centroidWindowSpanHundredths
-                prefs.ambientHueRotateDegPerSec = p.hueRotateDegPerSec
-                prefs.ambientMaxChromaHundredths = p.maxChromaHundredths
-                // 跳跃三件套：色相跳变档位 / 起拍闪光 / 起拍最短间隔
-                prefs.ambientHueJumpDeg = p.hueJumpDeg
-                prefs.ambientPulseGainHundredths = p.pulseGainHundredths
-                prefs.ambientBeatMinGapMs = p.beatMinGapMs
-                prefs.ambientJumpHoldMs = p.jumpHoldMs
-                // 套预设 = 回到预设页（滑杆收起），自定义开关也关掉
-                prefs.ambientCustomMode = false
-                logSetting("ambient_preset", "氛围灯预设", presetIndex, p.name)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "预设")
-                onApply?.invoke()
-                // 滑杆读数变了 → 重建这一页（保留滚动位置）
-                rebuildKeepingScroll()
-            }
-            // 自定义模式入口：**单独一行**，不塞进预设 chip 行。
-            // 车机屏宽 1920，预设行已经占满（6 个预设 + 一个「自定义」会溢出成横向滚动，
-            // 入口看不见 = 找不到），所以用一个显式的开关行。
-            switchRow(
-                "自定义参数",
-                customMode,
-                "关：只看预设；开：展开全部滑杆（当前参数不变）",
-            ) { on ->
-                prefs.ambientCustomMode = on
-                logSetting("ambient_custom_mode", "氛围灯自定义参数", !on, on)
-                rebuildKeepingScroll()
-            }
-            if (customMode) {
-            sliderRow("亮度起 attack", prefs.ambientAttackMs, 10, 300, "ms", step = 5) { v ->
-                val from = prefs.ambientAttackMs
-                prefs.ambientAttackMs = v
-                logSettingDebug("ambient_attack_ms", "氛围灯亮度起", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "亮度起")
-            }
-            sliderRow("亮度落 decay", prefs.ambientDecayMs, 60, 1200, "ms", step = 20) { v ->
-                val from = prefs.ambientDecayMs
-                prefs.ambientDecayMs = v
-                logSettingDebug("ambient_decay_ms", "氛围灯亮度落", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "亮度落")
-            }
-            sliderRow("色相平滑 τ", prefs.ambientHueTauMs, 60, 1200, "ms", step = 20) { v ->
-                val from = prefs.ambientHueTauMs
-                prefs.ambientHueTauMs = v
-                logSettingDebug("ambient_hue_tau_ms", "氛围灯色相平滑", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "色相平滑")
-            }
-            sliderRow("色相限速", prefs.ambientHueMaxDeg, 10, 180, "°/s") { v ->
-                val from = prefs.ambientHueMaxDeg
-                prefs.ambientHueMaxDeg = v
-                logSettingDebug("ambient_hue_max_deg", "氛围灯色相限速", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "色相限速")
-            }
-            sliderRow("色相限加速", prefs.ambientHueMaxAccel, 30, 800, "°/s²", step = 10) { v ->
-                val from = prefs.ambientHueMaxAccel
-                prefs.ambientHueMaxAccel = v
-                logSettingDebug("ambient_hue_max_accel", "氛围灯色相限加速", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "色相限加速")
-            }
-            sliderRow(
-                "每帧色差上限",
-                prefs.ambientMaxDeltaETenths,
-                2,
-                60,
-                "",
-                format = { "%.1f".format(prefs.ambientMaxDeltaE()) },
-            ) { v ->
-                val from = prefs.ambientMaxDeltaETenths
-                prefs.ambientMaxDeltaETenths = v
-                logSettingDebug("ambient_max_delta_e", "氛围灯每帧色差上限", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "色差上限")
-            }
-            sliderRow("基础亮度", prefs.ambientFloor, 0, 30, "%") { v ->
-                val from = prefs.ambientFloor
-                prefs.ambientFloor = v
-                logSettingDebug("ambient_floor", "氛围灯基础亮度", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "基础亮度")
-            }
-            sliderRow(
-                "饱和度上限",
-                prefs.ambientSaturationHundredths,
-                0,
-                100,
-                "%",
-            ) { v ->
-                val from = prefs.ambientSaturationHundredths
-                prefs.ambientSaturationHundredths = v
-                logSettingDebug("ambient_saturation", "氛围灯饱和度", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "饱和度")
-            }
-            sliderRow(
-                "色相跨度",
-                prefs.ambientHueSpanDeg,
-                150,
-                360,
-                "°",
-                step = 10,
-            ) { v ->
-                val from = prefs.ambientHueSpanDeg
-                prefs.ambientHueSpanDeg = v
-                logSettingDebug("ambient_hue_span_deg", "氛围灯色相跨度", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "色相跨度")
-            }
-            sliderRow(
-                "色相自转",
-                prefs.ambientHueRotateDegPerSec,
-                0,
-                30,
-                "°/s",
-            ) { v ->
-                val from = prefs.ambientHueRotateDegPerSec
-                prefs.ambientHueRotateDegPerSec = v
-                logSettingDebug("ambient_hue_rotate", "氛围灯色相自转", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "色相自转")
-            }
-            sliderRow(
-                "彩度上限",
-                prefs.ambientMaxChromaHundredths,
-                10,
-                40,
-                "",
-                format = { "%.2f".format(prefs.ambientMaxChromaValue()) },
-            ) { v ->
-                val from = prefs.ambientMaxChromaHundredths
-                prefs.ambientMaxChromaHundredths = v
-                logSettingDebug("ambient_max_chroma", "氛围灯彩度上限", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "彩度上限")
-            }
-            sliderRow(
-                "色相跳变",
-                prefs.ambientHueJumpDeg,
-                0,
-                180,
-                "°",
-                step = 15,
-                format = { v -> if (v == 0) "关（连续）" else "${v}° 档" },
-            ) { v ->
-                val from = prefs.ambientHueJumpDeg
-                prefs.ambientHueJumpDeg = v
-                logSettingDebug("ambient_hue_jump_deg", "氛围灯色相跳变", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "色相跳变")
-            }
-            sliderRow(
-                "起拍闪光",
-                prefs.ambientPulseGainHundredths,
-                0,
-                200,
-                "",
-                step = 5,
-                format = { "%.2f×".format(prefs.ambientPulseGainValue()) },
-            ) { v ->
-                val from = prefs.ambientPulseGainHundredths
-                prefs.ambientPulseGainHundredths = v
-                logSettingDebug("ambient_pulse_gain", "氛围灯起拍闪光", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "起拍闪光")
-            }
-            sliderRow(
-                "起拍间隔",
-                prefs.ambientBeatMinGapMs,
-                80,
-                600,
-                "ms",
-                step = 20,
-            ) { v ->
-                val from = prefs.ambientBeatMinGapMs
-                prefs.ambientBeatMinGapMs = v
-                logSettingDebug("ambient_beat_gap_ms", "氛围灯起拍间隔", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "起拍间隔")
-            }
-            sliderRow(
-                "换色间隔",
-                prefs.ambientJumpHoldMs,
-                0,
-                1000,
-                "ms",
-                step = 20,
-                format = { v -> if (v == 0) "只跟拍子" else "${v} ms 强制换" },
-            ) { v ->
-                val from = prefs.ambientJumpHoldMs
-                prefs.ambientJumpHoldMs = v
-                logSettingDebug("ambient_jump_hold_ms", "氛围灯换色间隔", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "换色间隔")
-            }
-            sliderRow(
-                "空闲呼吸",
-                prefs.ambientBreathHundredths,
-                0,
-                40,
-                "%",
-                format = { "%.2f".format(prefs.ambientBreathValue()) },
-            ) { v ->
-                val from = prefs.ambientBreathHundredths
-                prefs.ambientBreathHundredths = v
-                logSettingDebug("ambient_breath", "氛围灯空闲呼吸", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "空闲呼吸")
-            }
-            } else {
-                // 预设页只给一句效果说明：不列参数、不放滑杆。
-                note(
-                    com.cardesk.launcher.core.ambient.AmbientPresets.summaryOf(
-                        if (presetIndex >= 0) com.cardesk.launcher.core.ambient.AmbientPresets.ALL[presetIndex].name
-                        else com.cardesk.launcher.core.ambient.AmbientPresets.CUSTOM_NAME,
-                    ),
-                )
-            }
-        } else {
-        }
-
-        if (prefs.ambientEngine != Prefs.ENGINE_V2 || prefs.ambientCustomMode) {
-        section("分区编排")
-        switchRow("区域巡游", prefs.ambientZoneChoreo) { enabled ->
-            val from = prefs.ambientZoneChoreo
-            prefs.ambientZoneChoreo = enabled
-            logSetting("ambient_zone_choreo", "氛围灯分区编排", from, enabled)
-            com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "分区编排")
-            onApply?.invoke()
-        }
-        if (prefs.ambientZoneChoreo) {
-            sliderRow("分区驻留", prefs.ambientZoneDwellMs, 700, 2000, "ms", step = 50) { v ->
-                val from = prefs.ambientZoneDwellMs
-                prefs.ambientZoneDwellMs = v
-                logSettingDebug("ambient_zone_dwell_ms", "氛围灯分区驻留", from, v)
-                com.cardesk.launcher.core.ambient.AmbientLightController.applySettings(context, "分区驻留")
-            }
-        }
-
-        }
-
-        // 进这一页就把录音权限要到手（不打断首屏，这里才是自然的时机）
-        ensureAmbientAudioPermission()
-
-        // —— 实时刷新（频谱条 / 颜色 / 状态）
-        val listener = object : com.cardesk.launcher.core.ambient.AmbientLightController.Listener {
-            override fun onAmbientColor(color: com.cardesk.launcher.core.ambient.AmbientColor) {
-                colorReadout.text = "${color.toHex()} · 亮度 ${color.brightness}%"
-                spectrum.barColor = android.graphics.Color.rgb(color.r, color.g, color.b)
-            }
-
-            override fun onAmbientSpectrum(bands: FloatArray, level: Float) {
-                spectrum.bands = bands
-                spectrum.level = level
-            }
-
-            override fun onAmbientStatus(text: String) {
-                statusReadout.text = text
-            }
-        }
-        // P0：**注册与退订必须成对**。
-        //
-        // `addListener` 内部会立刻回调一次 `onAmbientStatus`（要改 TextView），
-        // 万一那一步抛异常，监听器**已经进集合**了、而退订的 teardown 还没挂上
-        // ⇒ 监听器泄漏 ⇒ 每进出一次页面就多一个回调者，回调数线性增长，越用越卡。
-        //
-        // 所以：**先挂上 teardown，再注册**；注册失败就把 teardown 撤掉。
-        var registered = false
-        pageTeardown = {
-            if (registered) {
-                runCatching {
-                    com.cardesk.launcher.core.ambient.AmbientLightController.removeListener(listener)
-                }.onFailure { Logx.w(LogTags.SETTING, "氛围灯页退订实时刷新失败", it) }
-            }
-        }
-        runCatching {
-            com.cardesk.launcher.core.ambient.AmbientLightController.addListener(listener)
-            registered = true
-        }.onFailure {
-            Logx.w(LogTags.SETTING, "氛围灯页注册实时刷新失败", it)
-            pageTeardown = null
-        }
-    }
-
-    /**
-     * 要录音权限（频谱采集用）。
-     *
-     * ## 为什么在这一页要，而不是启动时
-     *
-     * 启动就弹权限框会打断首屏观感，而频谱只是「氛围灯」这个可选功能的附属品。
-     * 用户自己点进「氛围灯」设置页，说明他要用这个功能了 —— 这时弹最自然。
-     *
-     * 已经拿到了就什么都不做（不重复弹）。
-     */
-    private fun ensureAmbientAudioPermission() {
-        val activity = context as? Activity ?: return
-        if (com.cardesk.launcher.core.Permissions.hasRecordAudioAppOp(activity)) return
-        runCatching {
-            com.cardesk.launcher.core.Permissions.ensureRecordAudio(activity)
-        }.onFailure { Logx.w(LogTags.SETTING, "申请录音权限失败", it) }
-    }
-
-    /** 局域网传输文件是否为可安装的 `.apk` 或 `.apk.1`（微信等传来的自动加 `.1` 后缀）。 */
-    private fun isInstallableLanApk(file: File): Boolean {
-        val lower = file.name.lowercase(java.util.Locale.ROOT)
-        return lower.endsWith(".apk") || lower.endsWith(".apk.1")
-    }
-
-    /** 局域网传输页的可安装 APK / APK.1 文件行（带手动点击「安装」按钮）。 */
-    private fun lanApkRow(file: File, sizeLabel: String, parent: LinearLayout) {
-        val isApk1 = file.name.lowercase(java.util.Locale.ROOT).endsWith(".apk.1")
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = Ui.round(pal.surfaceSoft, CARD_RADIUS, 1f, Skin.CHIP_STROKE)
-            setPadding(24, 16, 20, 16)
-            isClickable = true
-            setOnClickListener { installLanApkFile(file) }
-        }
-        val infoCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        infoCol.addView(
-            Ui.text(context, file.name, 20f, pal.text, bold = true).apply {
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-            },
-            LinearLayout.LayoutParams(-1, -2),
-        )
-        val tagLabel = if (isApk1) "APK.1 安装包 · $sizeLabel" else "APK 安装包 · $sizeLabel"
-        infoCol.addView(
-            Ui.text(context, tagLabel, 15f, pal.textDim),
-            LinearLayout.LayoutParams(-1, -2).apply { topMargin = 4 },
-        )
-        row.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = 16 })
-
-        val installBtn = Ui.text(context, "安装", 17f, Skin.ACCENT_INK, bold = true).apply {
-            gravity = Gravity.CENTER
-            setPadding(28, 10, 28, 10)
-            background = Skin.solid(Skin.ACCENT, PILL)
-            isClickable = true
-            setOnClickListener { installLanApkFile(file) }
-        }
-        row.addView(installBtn, LinearLayout.LayoutParams(-2, -2))
-        parent.addView(
-            row,
-            LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10 },
-        )
-    }
-
-    /** 手动安装局域网传输过来的 `.apk` 或 `.apk.1` 文件（`.apk.1` 自动转为临时 `.apk` 后提交安装）。 */
-    private fun installLanApkFile(file: File) {
-        if (!file.exists() || !file.isFile) {
-            Toast.makeText(context, "文件不存在：${file.name}", Toast.LENGTH_SHORT).show()
-            return
-        }
-        Logx.event(LogTags.LAN, "手动点击安装局域网 APK", "name" to file.name, "bytes" to file.length())
-        Toast.makeText(context, "正在准备安装：${file.name}", Toast.LENGTH_SHORT).show()
-        val appCtx = context.applicationContext
-        Thread({
-            val targetApk = runCatching {
-                val lower = file.name.lowercase(java.util.Locale.ROOT)
-                if (lower.endsWith(".apk.1")) {
-                    val dir = File(appCtx.cacheDir, "lan_install").apply { mkdirs() }
-                    val cleanName = file.name.dropLast(2) // 去掉末尾 `.1`，保留 `.apk`
-                    val dst = File(dir, cleanName)
-                    file.inputStream().use { input ->
-                        dst.outputStream().use { out -> input.copyTo(out) }
-                    }
-                    dst
-                } else {
-                    file
-                }
-            }.getOrElse { err ->
-                Logx.w(LogTags.LAN, "准备局域网安装包失败", err, "name" to file.name)
-                post { Toast.makeText(context, "读取安装包失败：${err.message}", Toast.LENGTH_LONG).show() }
-                return@Thread
-            }
-
-            val silentOk = com.cardesk.launcher.core.SystemOps.installApk(appCtx, targetApk, allowDowngrade = false)
-            if (silentOk) {
-                post {
-                    Toast.makeText(context, "已提交静默安装：${file.name}，请稍候…", Toast.LENGTH_LONG).show()
-                }
-                return@Thread
-            }
-            // 无静默安装权限时回退系统安装器
-            post {
-                val opened = runCatching {
-                    val uri = com.cardesk.launcher.core.update.ApkFileProvider.uriFor(appCtx, targetApk)
-                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    context.startActivity(intent)
-                    true
-                }.getOrDefault(false)
-                if (!opened) {
-                    Toast.makeText(context, "调起安装器失败，请检查文件完整性", Toast.LENGTH_LONG).show()
-                }
-            }
-        }, "cardesk-lan-apk-install").start()
-    }
-
     /**
      * 一键插件安装（从云端应用库按当前车型 820A / E03 下载并静默安装修改版媒体中心、系统 Dock 插件等）。
      */
     private fun pagePlugins() {
+        var alive = true
+        pageTeardown = { alive = false }
         section("云端一键插件安装")
         kvRow("当前适配车型", com.cardesk.launcher.oem.OemTargetProfile.displayName, true)
-        kvRow("插件下载源", "Cloudflare R2 · ${com.cardesk.launcher.core.apkstore.ApkStore.HOST}", true)
-        val statusText = Ui.text(context, "正在从云端应用库拉取适配插件清单…", 16f, pal.textDim).apply {
+        kvRow("插件下载源", ApkStore.SOURCES_SUMMARY, true)
+        val statusText = Ui.text(context, "正在从云端应用库拉取适配插件清单…", 20f, glassPal.textSub).apply {
             setLineSpacing(6f, 1f)
         }
         hostCol.addView(statusText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8 })
@@ -7446,101 +6878,180 @@ class SettingsOverlay(
         val dynamicStartIdx = hostCol.childCount
 
         fun renderLoaded(result: com.cardesk.launcher.oem.OemPluginInstaller.InspectResult) {
-            if (selectedKey != "plugins") return
+            if (!alive) return
+            val isPluginsVisible = selectedKey == "plugins" ||
+                (selectedKey == "updates_plugins" && (activeSubTabs["updates_plugins"] ?: 0) == 1)
+            if (!isPluginsVisible) return
             while (hostCol.childCount > dynamicStartIdx) {
                 hostCol.removeViewAt(hostCol.childCount - 1)
             }
             val statuses = result.statuses
-                if (result.cloudError != null) {
-                    statusText.text = "云端清单拉取失败：${result.cloudError}（请确认车机已联网后重试）"
-                } else {
-                    statusText.text = "云端适配清单已就绪（共 ${statuses.size} 项适配插件）"
-                }
+            if (result.cloudError != null) {
+                statusText.text = "云端清单拉取失败：${result.cloudError}（请确认车机已联网后重试）"
+            } else {
+                statusText.text = "云端适配清单已就绪（共 ${statuses.size} 项适配插件）"
+            }
 
-                val installable = statuses.filter { it.canInstall }
-                val needInstallCount = installable.count { !it.isUpToDate }
-                val allBtnLabel = when {
-                    installable.isEmpty() -> "暂无可用云端插件（请检查网络）"
-                    needInstallCount > 0 -> "一键从云端安装/更新全部适配插件（待处理 $needInstallCount 项）"
-                    else -> "一键从云端重新安装全部适配插件（均已最新）"
-                }
+            val installable = statuses.filter { it.canInstall }
+            val needInstallCount = installable.count { !it.isUpToDate }
+            val allBtnLabel = when {
+                installable.isEmpty() -> "暂无可用云端插件（请检查网络）"
+                needInstallCount > 0 -> "一键从云端安装/更新全部适配插件（待处理 $needInstallCount 项）"
+                else -> "一键从云端重新安装全部适配插件（均已最新）"
+            }
 
-                val allButtons = mutableListOf<View>()
-                fun setButtonsEnabled(enabled: Boolean) {
-                    for (b in allButtons) {
-                        b.isEnabled = enabled
-                        b.alpha = if (enabled) 1f else 0.55f
+            val allButtons = mutableListOf<View>()
+            fun setButtonsEnabled(enabled: Boolean) {
+                for (b in allButtons) {
+                    b.isEnabled = enabled
+                    b.alpha = if (enabled) 1f else 0.55f
+                }
+            }
+
+            val installAllBtn = actionButton(allBtnLabel, primary = true, full = true) {}
+            allButtons += installAllBtn
+            installAllBtn.isEnabled = installable.isNotEmpty() && !com.cardesk.launcher.oem.OemPluginInstaller.isBusy()
+            if (!installAllBtn.isEnabled) installAllBtn.alpha = 0.55f
+            installAllBtn.setOnClickListener {
+                val forceReinstall = needInstallCount == 0
+                val title = if (forceReinstall) "从云端重新安装全部插件？" else "一键从云端安装适配插件？"
+                val names = installable.joinToString("\n") { "• ${it.spec.title}\n  ${it.sourceLabel}" }
+                showConfirmDialog(
+                    title = title,
+                    message = "将从云端为 ${com.cardesk.launcher.oem.OemTargetProfile.displayName} 下载并静默安装：\n\n$names\n\n" +
+                        "安装完成后底栏或媒体服务可能会短暂重载 1~2 秒，确定继续吗？",
+                    confirmLabel = "开始下载并安装",
+                ) {
+                    if (!alive) return@showConfirmDialog
+                    setButtonsEnabled(false)
+                    statusText.text = "正在准备从云端下载安装…"
+                    com.cardesk.launcher.oem.OemPluginInstaller.installAll(
+                        context = context,
+                        statuses = installable,
+                        forceReinstall = forceReinstall,
+                        onProgress = { msg -> if (alive) statusText.text = msg },
+                        onFinished = { _, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (alive) {
+                                statusText.text = msg
+                                selectKeepingScroll(selectedKey)
+                            }
+                        },
+                    )
+                }
+            }
+
+            section("适配插件清单（${statuses.size} 项）")
+            for (st in statuses) {
+                kvRow(st.spec.title, st.statusLabel, st.isUpToDate)
+                note("${st.spec.description}\n${st.sourceLabel} · 包名：${st.spec.pkg}")
+                val shortName = st.spec.title.substringBefore('（')
+                val singleLabel = when {
+                    !st.canInstall -> "云端暂未匹配（检查网络或稍后重试）"
+                    st.isUpToDate -> "重新安装「$shortName」"
+                    st.installedVersion > 0 -> "升级「$shortName」"
+                    else -> "下载并安装「$shortName」"
+                }
+                val actionRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val isPrimaryInstall = !st.isUpToDate && st.canInstall
+                val singleBtn = Ui.text(
+                    context,
+                    singleLabel,
+                    20f,
+                    if (isPrimaryInstall) pal.accentInk else glassPal.textMain,
+                    bold = true,
+                ).apply {
+                    gravity = Gravity.CENTER
+                    minHeight = 58
+                    setPadding(24, 14, 24, 14)
+                    background = if (isPrimaryInstall) {
+                        oemCardBg(context, glassPal.accent, 0, styleButtonRadius())
+                    } else {
+                        oemCardBg(context, glassPal.softBg, glassPal.border, styleButtonRadius())
                     }
+                    isClickable = true
+                    if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
                 }
+                allButtons += singleBtn
+                singleBtn.isEnabled = st.canInstall && !com.cardesk.launcher.oem.OemPluginInstaller.isBusy()
+                if (!singleBtn.isEnabled) singleBtn.alpha = 0.55f
+                singleBtn.setOnClickListener {
+                    setButtonsEnabled(false)
+                    statusText.text = "正在准备下载 ${st.spec.title}…"
+                    com.cardesk.launcher.oem.OemPluginInstaller.installSingle(
+                        context = context,
+                        status = st,
+                        onProgress = { msg -> if (alive) statusText.text = msg },
+                        onFinished = { _, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (alive) {
+                                statusText.text = msg
+                                selectKeepingScroll(selectedKey)
+                            }
+                        },
+                    )
+                }
+                actionRow.addView(singleBtn, LinearLayout.LayoutParams(0, -2, 1f))
 
-                val installAllBtn = actionButton(allBtnLabel, primary = true, full = true) {}
-                allButtons += installAllBtn
-                installAllBtn.isEnabled = installable.isNotEmpty() && !com.cardesk.launcher.oem.OemPluginInstaller.isBusy()
-                if (!installAllBtn.isEnabled) installAllBtn.alpha = 0.55f
-                installAllBtn.setOnClickListener {
-                    val forceReinstall = needInstallCount == 0
-                    val title = if (forceReinstall) "从云端重新安装全部插件？" else "一键从云端安装适配插件？"
-                    val names = installable.joinToString("\n") { "• ${it.spec.title}\n  ${it.sourceLabel}" }
-                    android.app.AlertDialog.Builder(context)
-                        .setTitle(title)
-                        .setMessage(
-                            "将从云端为 ${com.cardesk.launcher.oem.OemTargetProfile.displayName} 下载并静默安装：\n\n$names\n\n" +
-                                "安装完成后底栏或媒体服务可能会短暂重载 1~2 秒，确定继续吗？",
-                        )
-                        .setNegativeButton("取消", null)
-                        .setPositiveButton("开始下载并安装") { _, _ ->
+                if (st.canUninstall) {
+                    val isRro = st.spec.type == com.cardesk.launcher.oem.OemPluginInstaller.PluginType.DOCK_RRO_OVERLAY
+                    val removeWord = if (isRro) "卸载" else "退回原厂"
+                    val uninstallBtn = Ui.text(context, removeWord, 20f, glassPal.danger, bold = true).apply {
+                        gravity = Gravity.CENTER
+                        minHeight = 58
+                        minWidth = 152
+                        setPadding(24, 14, 24, 14)
+                        background = oemCardBg(context, glassPal.dangerSoft, glassPal.dangerBorder, styleButtonRadius())
+                        isClickable = true
+                        if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
+                    }
+                    allButtons += uninstallBtn
+                    uninstallBtn.isEnabled = !com.cardesk.launcher.oem.OemPluginInstaller.isBusy()
+                    if (!uninstallBtn.isEnabled) uninstallBtn.alpha = 0.55f
+                    uninstallBtn.setOnClickListener {
+                        val confirmMsg = if (isRro) {
+                            "将关闭并卸载「$shortName」（${st.spec.pkg}），恢复原厂实心底栏。确定继续吗？"
+                        } else {
+                            "将卸载「$shortName」（${st.spec.pkg}）的修改版覆盖更新并退回原厂系统版本，对应服务会短暂重载 1~2 秒。确定继续吗？"
+                        }
+                        showConfirmDialog(
+                            title = "确认$removeWord「$shortName」？",
+                            message = confirmMsg,
+                            confirmLabel = "确认$removeWord",
+                            danger = true,
+                        ) {
+                            if (!alive) return@showConfirmDialog
                             setButtonsEnabled(false)
-                            statusText.text = "正在准备从云端下载安装…"
-                            com.cardesk.launcher.oem.OemPluginInstaller.installAll(
+                            statusText.text = "正在$removeWord「$shortName」…"
+                            com.cardesk.launcher.oem.OemPluginInstaller.uninstallSingle(
                                 context = context,
-                                statuses = installable,
-                                forceReinstall = forceReinstall,
-                                onProgress = { msg -> statusText.text = msg },
+                                status = st,
+                                onProgress = { msg -> if (alive) statusText.text = msg },
                                 onFinished = { _, msg ->
-                                    statusText.text = msg
                                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                    select("plugins")
+                                    if (alive) {
+                                        statusText.text = msg
+                                        selectKeepingScroll(selectedKey)
+                                    }
                                 },
                             )
                         }
-                        .show()
-                }
-
-                section("适配插件清单（${statuses.size} 项）")
-                for (st in statuses) {
-                    kvRow(st.spec.title, st.statusLabel, st.isUpToDate)
-                    note("${st.spec.description}\n${st.sourceLabel} · 包名：${st.spec.pkg}")
-                    val shortName = st.spec.title.substringBefore('（')
-                    val singleLabel = when {
-                        !st.canInstall -> "云端暂未匹配（检查网络或稍后重试）"
-                        st.isUpToDate -> "从云端重新安装「$shortName」"
-                        st.installedVersion > 0 -> "从云端升级「$shortName」"
-                        else -> "从云端下载并安装「$shortName」"
                     }
-                    val singleBtn = actionButton(singleLabel, primary = !st.isUpToDate && st.canInstall, full = true) {}
-                    allButtons += singleBtn
-                    singleBtn.isEnabled = st.canInstall && !com.cardesk.launcher.oem.OemPluginInstaller.isBusy()
-                    if (!singleBtn.isEnabled) singleBtn.alpha = 0.55f
-                    singleBtn.setOnClickListener {
-                        setButtonsEnabled(false)
-                        statusText.text = "正在准备下载 ${st.spec.title}…"
-                        com.cardesk.launcher.oem.OemPluginInstaller.installSingle(
-                            context = context,
-                            status = st,
-                            onProgress = { msg -> statusText.text = msg },
-                            onFinished = { _, msg ->
-                                statusText.text = msg
-                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                select("plugins")
-                            },
-                        )
-                    }
+                    actionRow.addView(uninstallBtn, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 12 })
                 }
+                hostCol.addView(actionRow, LinearLayout.LayoutParams(-1, -2).also {
+                    it.topMargin = 8
+                    it.bottomMargin = 14
+                })
+            }
 
-                val refreshBtn = actionButton("刷新云端插件清单", primary = false, full = true) {
-                    select("plugins")
-                }
-                allButtons += refreshBtn
+            val refreshBtn = actionButton("刷新云端插件清单", primary = false, full = true) {
+                selectKeepingScroll(selectedKey)
+            }
+            allButtons += refreshBtn
         }
 
         com.cardesk.launcher.oem.OemPluginInstaller.inspectPluginsAsync(context) { res ->
@@ -7552,6 +7063,8 @@ class SettingsOverlay(
      * 清理与卸载（增强桌面缓存/数据清理 + 一键卸载恢复原厂桌面）。
      */
     private fun pageMaintenance() {
+        var alive = true
+        pageTeardown = { alive = false }
         fun fmtSize(bytes: Long): String = when {
             bytes >= 1 shl 20 -> String.format("%.2f MB", bytes / 1048576f)
             bytes >= 1 shl 10 -> String.format("%.1f KB", bytes / 1024f)
@@ -7561,13 +7074,14 @@ class SettingsOverlay(
         section("缓存与数据清理")
         val cacheRow = kvRow("增强桌面缓存", "计算中…", false)
         val dataRow = kvRow("增强配置与私有数据", "计算中…", false)
-        note("仅清理增强桌面自身的缓存、日志、壁纸/3D 车模缓存与配置数据（cardesk*.xml），不会删除原车桌面卡片布局数据库，也不会删除局域网传输目录中的文件。")
+        note("仅清理增强桌面自身的缓存、日志、自定义壁纸缓存与增强配置，不会删除原车桌面卡片布局数据库。")
 
         fun refreshStorage() {
             val appCtx = context.applicationContext
             Thread({
                 val stats = com.cardesk.launcher.oem.OemMaintenance.inspectStorage(appCtx)
                 post {
+                    if (!alive) return@post
                     cacheRow.text = fmtSize(stats.cacheBytes)
                     dataRow.text = fmtSize(stats.dataBytes)
                 }
@@ -7580,38 +7094,40 @@ class SettingsOverlay(
                 val freed = com.cardesk.launcher.oem.OemMaintenance.clearCache(appCtx)
                 post {
                     Toast.makeText(context, "缓存已清理，释放 ${fmtSize(freed)}", Toast.LENGTH_LONG).show()
-                    refreshStorage()
+                    if (alive) refreshStorage()
                 }
             }, "cardesk-clear-cache").start()
         }
 
         actionButton("清理缓存与增强数据", primary = false, full = true) {
-            android.app.AlertDialog.Builder(context)
-                .setTitle("清理缓存与增强数据")
-                .setMessage("将清空增强桌面的全部缓存、日志、壁纸/车模缓存及增强设置项（恢复默认配置），原车桌面卡片布局不受影响。是否继续？")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("确认清理") { _, _ ->
-                    val appCtx = context.applicationContext
-                    Thread({
-                        val freed = com.cardesk.launcher.oem.OemMaintenance.clearEnhancerData(appCtx)
-                        post {
-                            Toast.makeText(
-                                context,
-                                "已清理缓存与增强数据（释放 ${fmtSize(freed)}），部分设置重启桌面后生效",
-                                Toast.LENGTH_LONG,
-                            ).show()
-                            refreshStorage()
-                        }
-                    }, "cardesk-clear-data").start()
-                }
-                .show()
+            showConfirmDialog(
+                title = "清理缓存与增强数据",
+                message = "将清空增强桌面的全部缓存、日志、自定义壁纸缓存及增强设置项（恢复默认配置），原车桌面卡片布局不受影响。是否继续？",
+                confirmLabel = "确认清理",
+                danger = true,
+            ) {
+                val appCtx = context.applicationContext
+                Thread({
+                    val freed = com.cardesk.launcher.oem.OemMaintenance.clearEnhancerData(appCtx)
+                    OemThemeConfig.reload(appCtx)
+                    post {
+                        Toast.makeText(
+                            context,
+                            "已清理缓存与增强数据（释放 ${fmtSize(freed)}），部分设置重启桌面后生效",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        onThemeOrStyleChanged?.invoke()
+                        if (alive) refreshStorage()
+                    }
+                }, "cardesk-clear-data").start()
+            }
         }
 
         refreshStorage()
 
         section("一键卸载（恢复原厂桌面）")
         val pluginSummaryRow = kvRow("已检测增强插件", com.cardesk.launcher.oem.OemMaintenance.installedPluginSummary(context), true)
-        val uninstallStatus = Ui.text(context, "", 16f, pal.textDim).apply {
+        val uninstallStatus = Ui.text(context, "", 20f, glassPal.textSub).apply {
             setLineSpacing(6f, 1f)
             visibility = View.GONE
         }
@@ -7622,71 +7138,75 @@ class SettingsOverlay(
         )
 
         val uninstallPluginsBtn = actionButton("仅卸载增强插件（保留桌面）", primary = false, full = true) {}
-        val uninstallBtn = actionButton("一键卸载并恢复原厂桌面", primary = true, full = true) {}
-        uninstallBtn.background = Ui.round(0xFFD9383A.toInt(), PILL)
-        uninstallBtn.setTextColor(0xFFFFFFFF.toInt())
+        val uninstallBtn = actionButton("一键卸载并恢复原厂桌面", primary = false, danger = true, full = true) {}
 
         uninstallPluginsBtn.setOnClickListener {
-            android.app.AlertDialog.Builder(context)
-                .setTitle("确认仅卸载增强插件？")
-                .setMessage("将卸载透明 Dock 插件、修改版媒体中心及修改版小咔语音助手并恢复原厂组件，增强桌面与现有设置将保留。确定继续吗？")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("确认卸载插件") { _, _ ->
-                    uninstallPluginsBtn.isEnabled = false
-                    uninstallPluginsBtn.alpha = 0.6f
-                    uninstallBtn.isEnabled = false
-                    uninstallBtn.alpha = 0.6f
-                    uninstallStatus.visibility = View.VISIBLE
-                    uninstallStatus.text = "正在准备卸载插件…"
-                    com.cardesk.launcher.oem.OemMaintenance.uninstallPluginsOnly(
-                        context = context,
-                        onProgress = { msg ->
-                            uninstallStatus.text = msg
-                        },
-                        onFinished = { _, msg ->
+            showConfirmDialog(
+                title = "确认仅卸载增强插件？",
+                message = "将卸载透明 Dock 插件、修改版媒体中心及修改版小咔语音助手并恢复原厂组件，增强桌面与现有设置将保留。确定继续吗？",
+                confirmLabel = "确认卸载插件",
+                danger = true,
+            ) {
+                if (!alive) return@showConfirmDialog
+                uninstallPluginsBtn.isEnabled = false
+                uninstallPluginsBtn.alpha = 0.6f
+                uninstallBtn.isEnabled = false
+                uninstallBtn.alpha = 0.6f
+                uninstallStatus.visibility = View.VISIBLE
+                uninstallStatus.text = "正在准备卸载插件…"
+                com.cardesk.launcher.oem.OemMaintenance.uninstallPluginsOnly(
+                    context = context,
+                    onProgress = { msg ->
+                        if (alive) uninstallStatus.text = msg
+                    },
+                    onFinished = { _, msg ->
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        if (alive) {
                             uninstallStatus.text = msg
                             pluginSummaryRow.text = com.cardesk.launcher.oem.OemMaintenance.installedPluginSummary(context)
-                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                             uninstallPluginsBtn.isEnabled = true
                             uninstallPluginsBtn.alpha = 1f
                             uninstallBtn.isEnabled = true
                             uninstallBtn.alpha = 1f
-                        },
-                    )
-                }
-                .show()
+                        }
+                    },
+                )
+            }
         }
 
         uninstallBtn.setOnClickListener {
-            android.app.AlertDialog.Builder(context)
-                .setTitle("确认一键卸载增强桌面？")
-                .setMessage("将复原方控/按键增强，卸载所有配套插件及增强桌面，并恢复车机原厂默认桌面。确定继续吗？")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("确认卸载") { _, _ ->
-                    uninstallPluginsBtn.isEnabled = false
-                    uninstallPluginsBtn.alpha = 0.6f
-                    uninstallBtn.isEnabled = false
-                    uninstallBtn.alpha = 0.6f
-                    uninstallStatus.visibility = View.VISIBLE
-                    uninstallStatus.text = "正在准备卸载…"
-                    com.cardesk.launcher.oem.OemMaintenance.uninstallAllAndRestoreOem(
-                        context = context,
-                        onProgress = { msg ->
+            showConfirmDialog(
+                title = "确认一键卸载增强桌面？",
+                message = "将复原方控/按键增强，卸载所有配套插件及增强桌面，并恢复车机原厂默认桌面。确定继续吗？",
+                confirmLabel = "确认卸载",
+                danger = true,
+            ) {
+                if (!alive) return@showConfirmDialog
+                uninstallPluginsBtn.isEnabled = false
+                uninstallPluginsBtn.alpha = 0.6f
+                uninstallBtn.isEnabled = false
+                uninstallBtn.alpha = 0.6f
+                uninstallStatus.visibility = View.VISIBLE
+                uninstallStatus.text = "正在准备卸载…"
+                com.cardesk.launcher.oem.OemMaintenance.uninstallAllAndRestoreOem(
+                    context = context,
+                    onProgress = { msg ->
+                        if (alive) uninstallStatus.text = msg
+                    },
+                    onFinished = { ok, msg ->
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        if (alive) {
                             uninstallStatus.text = msg
-                        },
-                        onFinished = { ok, msg ->
-                            uninstallStatus.text = msg
-                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                             if (!ok) {
                                 uninstallPluginsBtn.isEnabled = true
                                 uninstallPluginsBtn.alpha = 1f
                                 uninstallBtn.isEnabled = true
                                 uninstallBtn.alpha = 1f
                             }
-                        },
-                    )
-                }
-                .show()
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -7700,29 +7220,14 @@ class SettingsOverlay(
      * 商业用途需作者书面授权，分发须保留版权声明、`Required Notice` 与 `LICENSE` 文件。
      */
     private fun pageAbout() {
-        section("交流反馈")
-        feedbackGroupCard()
-
-        section("开源信息")
-        kvRow("项目名称", "CarDesk · 车控桌面", true)
-        kvRow("源码仓库", REPO_URL_TEXT, true)
+        section("座舱信息")
+        kvRow("应用名称", "Neon", true)
         kvRow("当前版本", appVersionLabel(), true)
-        kvRow("语言 / 依赖", "Kotlin · 纯 framework API · 无第三方运行时依赖", true)
-        kvRow("开源许可", "PolyForm Noncommercial 1.0.0（附加署名要求）", true)
-        note(
-            "本软件按 PolyForm Noncommercial License 1.0.0 授权，并适用仓库 LICENSE 中的附加署名要求：\n" +
-                "• 非商业用途免费：个人使用、学习研究、改装车机及非商业开源项目可自由使用、修改与分发。\n" +
-                "• 商业用途需授权：用于商业产品或营利分发前须取得作者书面授权（GitHub Issue 或 328576666@qq.com）。\n" +
-                "• 署名与保留：任何形式分发须保留版权声明、Required Notice（CarDesk — https://github.com/Bigcaibird/cardesk）及 LICENSE 文件，并声明来源。",
-        )
-        actionButton("打开项目主页", primary = true, full = true) { openRepoPage() }
+        kvRow("适配平台", "领克 03 · E03（Android 10 · 64 位）", true)
+        kvRow("云端更新与壁纸源", "https://ota.jdoer.com", true)
 
-        section("免责声明")
-        paragraphs(DISCLAIMER_ITEMS)
-
-        section("车辆信息")
-        val vinRow = kvRow("车辆 VIN", "读取中", false)
-        // 进这一页时再读（缓存命中是瞬时的）；读不到如实写「读不到」，不编。
+        section("车辆识别")
+        val vinRow = kvRow("车辆 VIN", "读取中…", false)
         VinReader.refresh(context) { value ->
             val text = value ?: "读不到"
             vinRow.post { vinRow.text = text }
@@ -7734,7 +7239,7 @@ class SettingsOverlay(
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.round(pal.surfaceSoft, CARD_RADIUS, 1f, Skin.CHIP_STROKE)
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
             setPadding(24, 22, 24, 22)
         }
         val qrFrame = FrameLayout(context).apply {
@@ -7754,32 +7259,34 @@ class SettingsOverlay(
             gravity = Gravity.CENTER_VERTICAL
         }
         info.addView(
-            Ui.text(context, QQ_GROUP_NAME, 24f, pal.text, bold = true),
+            Ui.text(context, QQ_GROUP_NAME, 28f, glassPal.textMain, bold = true),
             LinearLayout.LayoutParams(-1, -2),
         )
         info.addView(
-            Ui.text(context, "QQ 群号：$QQ_GROUP_NUMBER", 20f, Skin.ACCENT, bold = true),
+            Ui.text(context, "QQ 群号：$QQ_GROUP_NUMBER", 23f, glassPal.accent, bold = true),
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8 },
         )
         info.addView(
             Ui.text(
                 context,
                 "遇到问题、功能建议或抢先体验开发版，欢迎使用手机 QQ 扫描左侧二维码入群交流。",
-                17f,
-                pal.textDim,
+                20f,
+                glassPal.textSub,
             ).apply { setLineSpacing(6f, 1f) },
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10 },
         )
-        val copyBtn = Ui.text(context, "复制群号", 17f, Skin.ACCENT_INK, bold = true).apply {
+        val copyBtn = Ui.text(context, "复制群号", 21f, pal.accentInk, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(26, 8, 26, 8)
-            background = Skin.solid(Skin.ACCENT, PILL)
+            minHeight = 54
+            setPadding(28, 10, 28, 10)
+            background = oemPillBg(glassPal.accent, styleButtonRadius())
             isClickable = true
+            if (oemEnhancedMode) oemAttachTactilePress(this) { glassPal.uiStyle } else Motion.press(this)
             setOnClickListener { copyQqGroupNumber() }
         }
         info.addView(
             copyBtn,
-            LinearLayout.LayoutParams(-2, 46).apply { topMargin = 16 },
+            LinearLayout.LayoutParams(-2, 54).apply { topMargin = 16 },
         )
         card.addView(
             info,
@@ -7849,7 +7356,7 @@ class SettingsOverlay(
     companion object {
         /** 原车桌面增强模式下隐藏的 CarDesk 独占桌面布局及系统冗余页。 */
         private val OEM_HIDDEN_KEYS = setOf(
-            "dualpip", "dock", "overlays",
+            "boot", "dualpip", "dock", "overlays",
             "oemsettings", "native", "diagnostics",
         )
         // 壳层几何
@@ -7901,27 +7408,27 @@ class SettingsOverlay(
         /** 右栏内容区左右内边距。 */
         const val CONTENT_PAD = 28
 
-        /** 正文滚动区起点（相对内容面板顶，位于 76px 顶栏 + 1px 分隔线之下）。 */
-        const val BODY_TOP = 80
+        /** 正文滚动区起点（相对内容面板顶，位于 84px 顶栏 + 1px 分隔线之下）。 */
+        const val BODY_TOP = 88
 
-        /** 页标题字号（24 粗体，与桌面大卡片标题协调）。 */
-        const val TITLE_SIZE = 24f
+        /** 页标题字号（32 粗体，车载屏幕远距清晰可读）。 */
+        const val TITLE_SIZE = 32f
 
-        /** 组标题字号（15 粗体）。 */
-        const val GROUP_LABEL = 15f
+        /** 组标题字号（20 粗体）。 */
+        const val GROUP_LABEL = 20f
 
         /** 组标题行高。 */
-        const val GROUP_LABEL_H = 22
+        const val GROUP_LABEL_H = 28
 
         /** 交流反馈 QQ 群名称与群号（与 README / 更新弹窗口径一致）。 */
         const val QQ_GROUP_NAME = "CarDesk 交流反馈群"
         const val QQ_GROUP_NUMBER = "170220182"
 
         /** 组间间距。 */
-        const val GROUP_GAP = 18
+        const val GROUP_GAP = 20
 
-        /** 统一行高（对齐桌面紧凑交互热区 82px）。 */
-        const val ROW_H = 82
+        /** 统一行高（适配 24/19px 车载大号字阶）。 */
+        const val ROW_H = 96
 
         /** s05 的「默认媒体源」行高（画板 ~62，是行内下拉而不是整块行）。 */
         const val MEDIA_DEFAULT_ROW_H = 62
@@ -7954,17 +7461,17 @@ class SettingsOverlay(
         const val MEDIA_POPUP_ROW_H = 64
 
         /** 滑杆行标签宽度。 */
-        const val SLIDER_LABEL_W = 220
+        const val SLIDER_LABEL_W = 260
 
-        /** 滑杆行读数宽度（「100%」「24 px」这类 4~6 字）。 */
-        const val SLIDER_READOUT_W = 110
+        /** 滑杆行读数宽度（「100%」「36 sp」这类 4~6 字）。 */
+        const val SLIDER_READOUT_W = 130
 
         /** 两栏正文之间的横向空隙。 */
         const val COLUMN_GAP = 34
 
-        /** s20：画板左栏 450..940（宽 490），两栏间隙 20。 */
-        const val ADB_LEFT_W = 490
-        const val ADB_COL_GAP = 20
+        /** s20：左栏加宽至 660，避免「uid 1000 · 平台签名」等状态值折行拥挤。 */
+        const val ADB_LEFT_W = 660
+        const val ADB_COL_GAP = 24
 
         // s02 按键增强 ------------------------------------------------------
 
@@ -7987,8 +7494,8 @@ class SettingsOverlay(
 
         // s06 日夜模式 ------------------------------------------------------
 
-        /** 三张「同步方式」卡片的高度（画板 y316..406 = 90，不是 96）。 */
-        const val CARD_CHOICE_H = 90
+        /** 三张「同步方式」卡片的高度（适配 24/19px 车载字阶）。 */
+        const val CARD_CHOICE_H = 110
 
         /** 卡片之间的横向空隙（画板 21）。 */
         const val CARD_CHOICE_GAP = 20
@@ -8035,8 +7542,8 @@ class SettingsOverlay(
         /** 歌词页两栏间距（画板 28）。 */
         const val LYRIC_COL_GAP = 28
 
-        /** 歌词预览条高度（画板 618×175；留 180 让三行字放得下）。 */
-        const val LYRIC_PREVIEW_H = 180
+        /** 歌词预览条高度（224px，确保三行大字歌词不裁切）。 */
+        const val LYRIC_PREVIEW_H = 224
 
         // s07 壁纸 ----------------------------------------------------------
 
@@ -8049,9 +7556,9 @@ class SettingsOverlay(
         /** 自定义壁纸那块框的高度（画板空框 318）。 */
         const val WALLPAPER_CUSTOM_BOX_H = 300
 
-        /** 预设壁纸缩略图 / 名字行的高度（画板 107 + 19；右栏 3 行要放得下轮播和视频）。 */
+        /** 预设壁纸缩略图 / 名字行的高度。 */
         const val WALLPAPER_THUMB_H = 100
-        const val WALLPAPER_THUMB_LABEL_H = 22
+        const val WALLPAPER_THUMB_LABEL_H = 34
 
         // ---- s11 Dock 与导航栏 -------------------------------------------------
 
@@ -8064,26 +7571,26 @@ class SettingsOverlay(
         /** 「编辑槽位」小按钮的高度（画板 42；受内边距约束取 48）。 */
         const val DOCK_SLOT_BTN_H = 48
 
-        /** 行标题字号（画板 18 粗体）。 */
-        const val ROW_TITLE = 18f
+        /** 行标题字号（24px 车载清晰粗体）。 */
+        const val ROW_TITLE = 24f
 
-        /** 行说明字号（画板 14 弱字）。 */
-        const val ROW_SUB = 14f
+        /** 行说明字号（19px 车载弱字）。 */
+        const val ROW_SUB = 19f
 
         /** 行内右侧控件与标题之间至少留出的距离。 */
         const val ROW_CONTROL_GAP = 24
 
         /** 紧凑状态行高。 */
-        const val KV_ROW_H = 54
+        const val KV_ROW_H = 68
 
         /** 选择行的标签列宽（「轮播间隔」这种 4 个字的标签要放得下）。 */
         const val CHIP_LABEL_W = 300
 
         /** 胶囊标签高度。 */
-        const val PILL_TAG_H = 30
+        const val PILL_TAG_H = 38
 
         /** 胶囊标签字号。 */
-        const val PILL_TAG_TEXT = 13f
+        const val PILL_TAG_TEXT = 18f
 
         /** 胶囊标签底色透明度（同色 12%）。 */
         const val PILL_TAG_FILL_ALPHA = 0x1F
@@ -8099,42 +7606,42 @@ class SettingsOverlay(
         /** 左栏宽度：面板内 x450..1240（右栏「最近日志」起 x1273）。 */
         const val LOG_LEFT_W = 790
 
-        /** 日志级别那行 chips 的高度（画板 组标题下紧跟一行 chips，约 68）。 */
-        const val LOG_CHIP_ROW_H = 68
+        /** 日志级别那行 chips 的高度。 */
+        const val LOG_CHIP_ROW_H = 84
 
-        /** 日志页三枚横排按钮的高度（画板 50，取 56 兼顾点按）。 */
-        const val LOG_BUTTON_H = 56
+        /** 日志页三枚横排按钮的高度。 */
+        const val LOG_BUTTON_H = 64
 
         /** 最近日志预览取多少行（画板右栏一屏约 20 行，取 40 可滚动看）。 */
         const val LOG_PREVIEW_LINES = 40
 
         /** 日志行内的时间字号 / 时间列宽。 */
-        const val LOG_TIME_TEXT = 12f
-        const val LOG_TIME_W = 66
+        const val LOG_TIME_TEXT = 18f
+        const val LOG_TIME_W = 100
 
         /** 级别徽标字号 / 尺寸 / 圆角。 */
-        const val LOG_BADGE_TEXT = 11f
-        const val LOG_BADGE_W = 18
-        const val LOG_BADGE_H = 18
-        const val BADGE_RADIUS = 5f
+        const val LOG_BADGE_TEXT = 17f
+        const val LOG_BADGE_W = 30
+        const val LOG_BADGE_H = 30
+        const val BADGE_RADIUS = 6f
 
         /** 日志正文字号。 */
-        const val LOG_BODY_TEXT = 13f
+        const val LOG_BODY_TEXT = 18f
 
         /** 单条日志行高（含 1px 分隔线）。 */
-        const val LOG_LINE_H = 26
+        const val LOG_LINE_H = 44
 
         /** 导航内边距。 */
         const val NAV_PAD = 14
 
         /** 导航树起点。 */
-        const val TREE_TOP = 20
+        const val TREE_TOP = 16
 
         /** 导航组标题字号（左对齐弱对比分类头）。 */
-        const val NAV_LABEL = 13f
+        const val NAV_LABEL = 17f
 
-        /** 导航条目字号（配 20dp 线性图标，清爽精致）。 */
-        const val NAV_ITEM = 18f
+        /** 导航条目字号（配 25px 线性图标，车载远距清晰）。 */
+        const val NAV_ITEM = 24f
 
         /** 导航组标题左边距（相对面板）。 */
         const val TREE_GROUP_X = NAV_PAD
@@ -8146,10 +7653,14 @@ class SettingsOverlay(
         const val TREE_ITEM_W = NAV_W - NAV_PAD * 2
 
         /** 导航条目行高。 */
-        const val TREE_ITEM_H = 46
+        const val TREE_ITEM_H = 54
 
         /** 导航条目行距。 */
-        const val TREE_ITEM_STEP = 50
+        const val TREE_ITEM_STEP = 58
+
+        /** OEM 7 页精简导航条目的宽裕盲操行高 / 行距（全 7 页一屏完整显示，零垂直滚动）。 */
+        const val OEM_TREE_ITEM_H = 62
+        const val OEM_TREE_ITEM_STEP = 70
 
         /** 组标题 → 首条目间距。 */
         const val TREE_GROUP_STEP = 30
@@ -8244,8 +7755,7 @@ class SettingsOverlay(
             "3. 本应用按「现状」提供，不作任何明示或默示的担保，包括但不限于适销性、特定用途适用性、" +
                 "不侵权及不受干扰的担保；在法律允许的最大范围内，作者不对使用本应用造成的任何损失承担责任。",
             "4. 使用前请自行确认车辆使用规范、当地法律法规与安全要求；因违反规定或不当使用造成的后果由使用者自行承担。",
-            "5. 本应用的诊断日志只写入车机本地，不会自动上传；但「局域网传输」开启后会在同一局域网内提供这些文件，" +
-                "请自行决定是否开启。发现本应用与车辆系统或其他应用存在冲突时，请停止使用并通过仓库反馈。",
+            "5. 本应用的诊断日志只写入车机本地，不会自动上传。发现本应用与车辆系统或其他应用存在冲突时，请停止使用并通过仓库反馈。",
         )
 
         /**
@@ -8409,13 +7919,4 @@ private class BoardSwitch(context: Context) : View(context) {
         private const val OFF_ALPHA_DAY = 0x1F
     }
 }
-
-/**
- * 「车况卡视角」设置行是否显示。
- *
- * 只有「写实车模开着」且「当前车型资产不是纯俯视」时才有意义：
- * 纯俯视资产下卡片固定俯视，三视角切换无效，整行隐藏（用户拍板）。
- */
-internal fun showCardViewRow(car3dEnabled: Boolean, topDownOnly: Boolean): Boolean =
-    car3dEnabled && !topDownOnly
 

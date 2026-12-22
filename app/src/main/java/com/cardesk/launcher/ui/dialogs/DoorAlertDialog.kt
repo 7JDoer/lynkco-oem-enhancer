@@ -143,27 +143,24 @@ class DoorAlertDialog(
     private val button: TextView = primaryButton("我知道了", BUTTON_SP) { onClose?.invoke() }
 
     init {
-        // 画板圆角 28；`DialogSheet` 默认用 `Shape.CARD`（24，且会被卡片风格改），
-        // 所以这里用同一个 `Skin.flat` 重建一次背景 —— 只有圆角不同，填充/描边照旧。
-        // 面板底：玻璃化之后 `Skin.flat` 用的是 78% 的 `surfaceStrong`，
-        // 而我们的「模糊底」只糊了壁纸、糊不到页面内容 —— 播放中的歌词会**清楚地**
-        // 透在面板上（截图肉眼可见「一起踏…座春秋」）。弹窗只要一张纸的观感，
-        // 所以这里把 alpha 提到 94%，仍保留 sheen/描边/阴影的玻璃质感。
-        sheet.background = Skin.flat(
-            SHEET_RADIUS,
-            fill = (Skin.SHEET_FILL and 0x00FFFFFF) or (0xF2 shl 24),
-        )
-
-        titleView = Ui.text(context, DoorAlert.title(openItems.size), TITLE_SP, pal.text, bold = true)
+        titleView = Ui.text(context, DoorAlert.title(openItems.size), TITLE_SP, glassPal.textMain, bold = true)
         place(titleView, SIDE, TITLE_TOP, ROW_W, -2)
 
-        // 右上角 ✕：画板 ink 14×14、中心在面板内 (817,63) ⇒ 56×56 热区放 (789,36)。
-        // 点击行为和原来的「关闭」胶囊一致（`onClose?.invoke()`）。
-        placeEnd(CloseGlyphView(context, pal), CLOSE_RIGHT, CLOSE_TOP, CLOSE_BOX, CLOSE_BOX)
-            .setOnClickListener { onClose?.invoke() }
+        val closeBtn = CloseGlyphView(context, pal).apply {
+            val gp = glassPal
+            background = com.cardesk.launcher.oem.widgets.oemCardBg(
+                context,
+                gp.softBg,
+                gp.border,
+                com.cardesk.launcher.oem.widgets.oemDp(context, gp.buttonRadiusDp),
+            )
+            com.cardesk.launcher.oem.widgets.oemAttachTactilePress(this)
+            setOnClickListener { onClose?.invoke() }
+        }
+        placeEnd(closeBtn, CLOSE_RIGHT, CLOSE_TOP, CLOSE_BOX, CLOSE_BOX)
 
         place(detail, SIDE, DETAIL_TOP, ROW_W, DETAIL_H)
-        place(row, SIDE, LIST_TOP, ROW_W, CHIP_H)
+        place(row, SIDE, LIST_TOP, ROW_W, LIST_H)
         place(car, CAR_LEFT, CAR_TOP, CAR_W, CAR_H)
         placeEnd(button, BUTTON_RIGHT, BUTTON_TOP, BUTTON_W, BUTTON_H)
 
@@ -208,25 +205,14 @@ class DoorAlertDialog(
         titleView.text = DoorAlert.title(openItems.size)
 
         row.removeAllViews()
+        val gp = glassPal
+        val chipR = com.cardesk.launcher.oem.widgets.oemDp(context, gp.pillRadiusDp)
         openItems.forEach { item ->
-            val chip = Ui.text(context, item.label, CHIP_SP, pal.accent).apply {
+            val chip = Ui.text(context, item.label, CHIP_SP, gp.danger, bold = true).apply {
                 gravity = Gravity.CENTER
-                // 画板里的胶囊是 accent 的面：12% 底 + 40% 描边，**不是** danger 橙。
-                background = Ui.round(
-                    pal.withAlpha(pal.accent, CHIP_FILL_ALPHA),
-                    Shape.PILL,
-                    1f,
-                    pal.withAlpha(pal.accent, CHIP_STROKE_ALPHA),
-                )
+                background = Ui.round(gp.dangerSoft, chipR, 1f, gp.dangerBorder)
                 setPadding(CHIP_PAD_H, 0, CHIP_PAD_H, 0)
-                pressFeedback()
-                // 胶囊是**状态**（这一处还开着），不是可点的操作 ——
-                // 但它有按压反馈，就得给松手之后一个交代：
-                // 鼓一下 = 「收到了，这一处确实还开着」。
-                // 不改变任何业务状态，只是让按压有回音。
-                setOnClickListener { chipView -> Motion.bump(chipView) }
             }
-            // 宽度用 wrap_content（自然宽度）：胶囊不会被压扁，放不下就换行。
             row.addView(chip, ViewGroup.MarginLayoutParams(-2, CHIP_H))
         }
 
@@ -290,42 +276,34 @@ class DoorAlertDialog(
         const val DETAIL_TOP = 90
         const val DETAIL_H = 56
 
-        /** 胶囊行位置（画板 y403..450 ⇒ panel-rel 132）。 */
-        const val LIST_TOP = 156
+        /** 胶囊行位置与双行预留高度（5~6 处未关自动换行不裁切）。 */
+        const val LIST_TOP = 152
+        const val LIST_H = 108
 
-        /** 单个胶囊高度（画板 48）。 */
-        const val CHIP_H = 48
+        /** 单个胶囊高度。 */
+        const val CHIP_H = 46
 
-        /** 胶囊之间、以及两行之间的间距（画板实测 13，取 12）。 */
-        const val CHIP_GAP = 14
+        /** 胶囊间距。 */
+        const val CHIP_GAP = 12
 
-        /** 胶囊字号（画板 20px）。 */
+        /** 胶囊字号。 */
         const val CHIP_SP = 21f
 
-        /** 胶囊左右内边距：3 个汉字 60 + 2×14 = 88，正好等于画板的胶囊宽度。 */
-        const val CHIP_PAD_H = 15
+        /** 胶囊左右内边距。 */
+        const val CHIP_PAD_H = 16
 
-        /** 胶囊底色透明度（画板 (208,232,231) = accent 12% 叠白）。 */
-        const val CHIP_FILL_ALPHA = 0x1F
-
-        /** 胶囊描边透明度（画板描边 ≈ accent 40~50%）。 */
-        const val CHIP_STROKE_ALPHA = 0x66
-
-        /**
-         * 车模槽位：220×250，车身按 54%×92% 画 ⇒ 118.8×230，
-         * 水平和画板一致（panel-rel x380..499）、纵向 196..426（画板 197..425）。
-         */
-        const val CAR_W = 320
-        const val CAR_H = 390
+        /** 车模槽位（避让双行告警胶囊）。 */
+        const val CAR_W = 300
+        const val CAR_H = 340
         const val CAR_LEFT = (PANEL_W - CAR_W) / 2
-        const val CAR_TOP = 214
+        const val CAR_TOP = 266
 
-        /** 底部按钮（画板 rel x620..839 / y400..455 ⇒ 220×56，右边距 41）。 */
+        /** 底部按钮。 */
         const val BUTTON_W = 220
         const val BUTTON_H = 58
         const val BUTTON_RIGHT = 50
-        const val BUTTON_TOP = 620
-        const val BUTTON_SP = 28f
+        const val BUTTON_TOP = 626
+        const val BUTTON_SP = 24f
 
         /** 右上 ✕ 的热区（画板 ink 只有 14×14，热区放大到 56×56）。 */
         const val CLOSE_BOX = 56
@@ -343,9 +321,9 @@ class DoorAlertDialog(
 private class CloseGlyphView(context: Context, private val pal: Palette) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2f
+        strokeWidth = 2.8f
         strokeCap = Paint.Cap.ROUND
-        color = pal.textDim
+        color = pal.text
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -354,8 +332,7 @@ private class CloseGlyphView(context: Context, private val pal: Palette) : View(
         if (w <= 0f || h <= 0f) return
         val cx = w / 2f
         val cy = h / 2f
-        // 56 的盒子 × 0.13 = 7.3 ⇒ ink 14.6px，和画板的 14×14 对齐。
-        val arm = minOf(w, h) * 0.13f
+        val arm = minOf(w, h) * 0.18f
         canvas.drawLine(cx - arm, cy - arm, cx + arm, cy + arm, paint)
         canvas.drawLine(cx + arm, cy - arm, cx - arm, cy + arm, paint)
     }

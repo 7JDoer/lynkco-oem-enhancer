@@ -10,13 +10,21 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import com.cardesk.launcher.core.Design
 import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.Shape
 import com.cardesk.launcher.core.Skin
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import com.cardesk.launcher.oem.widgets.OemGlassPalette
+import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
+import com.cardesk.launcher.oem.widgets.oemCardBg
+import com.cardesk.launcher.oem.widgets.oemDp
+import com.cardesk.launcher.oem.widgets.oemPillBg
+import com.cardesk.launcher.oem.widgets.oemSurfaceBg
 import com.cardesk.launcher.ui.Ui
 import com.cardesk.launcher.ui.anim.Motion
 import com.cardesk.launcher.ui.anim.MotionSpec
@@ -47,14 +55,23 @@ abstract class DialogSheet(
 
     var onClose: (() -> Unit)? = null
 
+    /** 点击面板外半透明遮罩是否关闭弹窗（阻塞式下载中可由子类置为 false）。 */
+    var dismissOnBackdropTap: Boolean = true
+
+    /** 底部安全留白（适配 E03 原厂底栏 / 增强导航栏，避免弹窗底部被遮挡）。 */
+    var bottomReservePx: Int = defaultBottomReservePx
+
+    /** 当前生效的双风格 × 4 主题调色板。 */
+    protected val glassPal: OemGlassPalette
+        get() = OemGlassPalette.of(pal.night)
+
+    private val hasExplicitTop: Boolean = panelTop != null
+
     /** 面板本体。 */
     protected val sheet: FrameLayout
 
     /**
      * 背景板（`.bgwash` + `.scrim`）。
-     *
-     * 之前是个局部 `val`，取不出来 —— 统一进出场动画需要同时动
-     * 「面板」和「背景板」，所以提成字段。
      */
     protected val backdrop: OverlayBackdrop
 
@@ -69,22 +86,28 @@ abstract class DialogSheet(
     private var dismissing = false
 
     init {
-        // 排障场景：对话框「没弹出来 / 弹了两次」—— 开合都留一条
         Logx.event(LogTags.SETTING, "打开对话框", "dialog" to panelTitle, "type" to this.javaClass.simpleName)
         isClickable = true
-        // 浮层背景板 = `.bgwash` + `.scrim`（**不透明**），与~s12 一致 ——
-        // 遮罩下面是干净的背景，不会把桌面卡片从后面透出来。
         backdrop = OverlayBackdrop(context).apply {
             palette = pal
             withScrim = true
+            isClickable = true
+            setOnClickListener {
+                if (dismissOnBackdropTap) onClose?.invoke()
+            }
         }
         addView(backdrop, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        val gp = glassPal
+        val opaqueFill = (gp.cardBg and 0x00FFFFFF) or 0xF6000000.toInt()
         sheet = FrameLayout(context).apply {
-            // = var(--surface) 纯色面 + 1px 描边 + 圆角 28。
-            // 修正：之前误传 `strong = true`（= `--surfaceStrong`），
-            // 面板底色比深一档（日 #E8EBF1 vs #FFFFFF / 夜 #2A2F3B vs #1F232D）。
-            // 这里必须走默认分支（`GLASS_STRONG_FILL` = `pal.surface`）。
-            background = Skin.flat(Shape.CARD, fill = pal.surface)
+            background = oemSurfaceBg(
+                ctx = context,
+                p = gp,
+                radiusDp = gp.cardRadiusDp,
+                fillOverride = opaqueFill,
+                strokeOverride = gp.border,
+                specular = gp.isMuse,
+            )
             isClickable = true
             setOnClickListener { }
         }
@@ -98,7 +121,6 @@ abstract class DialogSheet(
         addView(sheet, lp)
         body = FrameLayout(context)
         sheet.addView(body, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        // 先隐掉首帧透明度，待 attach 后布局就绪再启动进场动画，防止首帧未就绪闪现。
         sheet.alpha = 0f
         backdrop.alpha = 0f
     }
@@ -120,17 +142,39 @@ abstract class DialogSheet(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        // 进场：等首帧布局就绪再上滑 + 淡入 + 轻微放大，避免布局与动画同帧抢占导致闪烁。
         post {
             if (isAttachedToWindow && !dismissing) {
                 Motion.enterSheet(sheet, backdrop)
             }
         }
-        val clearance = dockClearancePx()
+        val clearance = maxOf(dockClearancePx(), bottomReservePx)
         if (clearance <= 0) return
-        val lp = layoutParams as? FrameLayout.LayoutParams ?: return
-        lp.bottomMargin = clearance
-        layoutParams = lp
+        val lp = layoutParams as? FrameLayout.LayoutParams
+        if (lp != null && lp.bottomMargin < clearance) {
+            lp.bottomMargin = clearance
+            layoutParams = lp
+        }
+        // 同时校准固定 topMargin 或超高面板，确保 E03 原厂底栏永不遮挡弹窗底边
+        val sheetLp = sheet.layoutParams as? LayoutParams ?: return
+        val availH = (Design.H.toInt() - clearance).coerceAtLeast(480)
+        val safeTop = 44
+        val maxPanelH = (availH - safeTop - 16).coerceAtLeast(320)
+        var changed = false
+        if (sheetLp.height > maxPanelH) {
+            sheetLp.height = maxPanelH
+            changed = true
+        }
+        if (hasExplicitTop) {
+            val effH = sheetLp.height.coerceAtLeast(panelHeight)
+            val maxTop = (availH - effH - 16).coerceAtLeast(safeTop)
+            if (sheetLp.topMargin > maxTop) {
+                sheetLp.topMargin = maxTop
+                changed = true
+            }
+        }
+        if (changed) {
+            sheet.layoutParams = sheetLp
+        }
     }
 
     /**
@@ -208,40 +252,47 @@ abstract class DialogSheet(
         placeEnd(closePill(sizePx), right, top, 150, 66)
 
     /** 「关闭」胶囊本体（不自动摆放，方便放到面板的其它位置）。 */
-    protected fun closePill(sizePx: Float = 24f): TextView = Ui.text(context, "关闭", sizePx, pal.textDim).apply {
-        gravity = Gravity.CENTER
-        background = Ui.round(pal.surfaceSoft, Shape.PILL, 1f, Skin.NAV_STROKE)
-        pressFeedback()
-        setOnClickListener { onClose?.invoke() }
+    protected fun closePill(sizePx: Float = 22f): TextView {
+        val gp = glassPal
+        return Ui.text(context, "关闭", sizePx, gp.textMain, bold = true).apply {
+            gravity = Gravity.CENTER
+            minHeight = 54
+            background = oemCardBg(context, gp.softBg, gp.border, oemDp(context, gp.pillRadiusDp))
+            oemAttachTactilePress(this)
+            setOnClickListener { onClose?.invoke() }
+        }
     }
 
     /** 1px 分割线。 */
     protected fun addHairline(left: Int, top: Int, width: Int): View =
-        place(View(context).apply { setBackgroundColor(pal.stroke) }, left, top, width, 1)
+        place(View(context).apply { setBackgroundColor(glassPal.divider) }, left, top, width, 1)
 
     /**
-     * 分段控件：surfaceSoft 底 + 1px 描边 + 圆角 999 + padding 5 + gap 6；
-     * 每项 20px、padding 9px 22px、圆角 999、字色 textDim；选中项 accent 底 + accentInk 字 + 粗体。
+     * 分段控件（跟随 灵动 / 极简 双风格与 4 套主题色）。
      */
     protected fun segmented(
         items: List<Pair<String, Boolean>>,
         sizePx: Float = 20f,
         onPick: ((Int) -> Unit)? = null,
     ): LinearLayout {
+        val gp = glassPal
+        val trackR = oemDp(context, if (gp.isMuse) 999 else 12)
+        val itemR = oemDp(context, if (gp.isMuse) 999 else 9)
         val seg = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = Ui.round(pal.surfaceSoft, Shape.PILL, 1f, Skin.NAV_STROKE)
+            background = oemCardBg(context, gp.softBg, gp.border, trackR)
             setPadding(5, 5, 5, 5)
         }
         items.forEachIndexed { index, entry ->
             val label = entry.first
             val selected = entry.second
-            val item = Ui.text(context, label, sizePx, if (selected) pal.accentInk else pal.textDim, bold = selected).apply {
+            val item = Ui.text(context, label, sizePx, if (selected) gp.accentInk else gp.textSub, bold = selected).apply {
                 gravity = Gravity.CENTER
-                if (selected) background = Ui.round(pal.accent, Shape.PILL)
-                setPadding(22, 9, 22, 9)
+                minHeight = 46
+                if (selected) background = oemPillBg(gp.accent, itemR)
+                setPadding(24, 10, 24, 10)
                 if (onPick != null) {
-                    pressFeedback()
+                    oemAttachTactilePress(this)
                     setOnClickListener { onPick(index) }
                 }
             }
@@ -250,67 +301,96 @@ abstract class DialogSheet(
         return seg
     }
 
-    /** 胶囊按钮。 */
+    /** 胶囊按钮（双风格圆角 + 车载热区 >= 52px + 触感反馈）。 */
     protected fun chip(
         label: String,
         active: Boolean = false,
         sizePx: Float = 20f,
         padH: Int = 22,
-        padV: Int = 12,
+        padV: Int = 13,
         onClick: () -> Unit,
-    ): TextView =
-        Ui.text(context, label, sizePx, if (active) pal.accentInk else pal.textDim, bold = active).apply {
+    ): TextView {
+        val gp = glassPal
+        val r = oemDp(context, gp.pillRadiusDp)
+        return Ui.text(context, label, sizePx, if (active) gp.accentInk else gp.textMain, bold = active).apply {
             background = if (active) {
-                Ui.round(pal.accent, Shape.PILL)
+                oemPillBg(gp.accent, r)
             } else {
-                Ui.round(pal.surfaceSoft, Shape.PILL, 1f, Skin.NAV_STROKE)
+                oemCardBg(context, gp.softBg, gp.border, r)
             }
             gravity = Gravity.CENTER
+            minHeight = 52
             setPadding(padH, padV, padH, padV)
-            pressFeedback()
+            oemAttachTactilePress(this)
             setOnClickListener { onClick() }
         }
+    }
 
-    /** 主按钮（accent 实底 + accentInk 字，胶囊）。 */
-    protected fun primaryButton(label: String, sizePx: Float = 24f, onClick: () -> Unit): TextView =
-        Ui.text(context, label, sizePx, pal.accentInk, bold = true).apply {
-            background = Ui.round(pal.accent, Shape.PILL)
+    /** 主按钮（accent 实底 + 白色粗字，双风格圆角）。 */
+    protected fun primaryButton(label: String, sizePx: Float = 22f, onClick: () -> Unit): TextView {
+        val gp = glassPal
+        return Ui.text(context, label, sizePx, gp.accentInk, bold = true).apply {
+            background = oemPillBg(gp.accent, oemDp(context, gp.pillRadiusDp))
             gravity = Gravity.CENTER
+            minHeight = 56
             setPadding(36, 14, 36, 14)
-            pressFeedback()
+            oemAttachTactilePress(this)
             setOnClickListener { onClick() }
         }
+    }
 
-    /** 分组小标题。 */
-    protected fun section(label: String): View = Ui.text(context, label, 20f, pal.textFaint)
-        .also { it.layoutParams = Ui.linear(-1, 32) }
+    /** 危险确认按钮（danger 实底 + 白色粗字，用于重启/清除/卸载等不可逆操作）。 */
+    protected fun dangerButton(label: String, sizePx: Float = 22f, onClick: () -> Unit): TextView {
+        val gp = glassPal
+        return Ui.text(context, label, sizePx, 0xFFFFFFFF.toInt(), bold = true).apply {
+            background = oemPillBg(gp.danger, oemDp(context, gp.pillRadiusDp))
+            gravity = Gravity.CENTER
+            minHeight = 56
+            setPadding(36, 14, 36, 14)
+            oemAttachTactilePress(this)
+            setOnClickListener { onClick() }
+        }
+    }
 
-    /** 说明文字（19px textFaint）。 */
-    protected fun note(label: String): View = Ui.text(context, label, 19f, pal.textFaint)
-        .also { it.layoutParams = Ui.linear(-1, 30) }
+    /** 分组小标题（自动撑高不裁切）。 */
+    protected fun section(label: String): View = Ui.text(context, label, 22f, glassPal.textSub, bold = true).apply {
+        minimumHeight = 32
+        layoutParams = Ui.linear(-1, -2)
+    }
+
+    /** 说明文字（20px 自动换行不裁切）。 */
+    protected fun note(label: String): View = Ui.text(context, label, 20f, glassPal.textSub).apply {
+        setLineSpacing(5f, 1f)
+        layoutParams = Ui.linear(-1, -2)
+    }
 
     /**
-     * 没有规格的旧对话框（在线更新 / 重启确认 / 仪表歌词）用的纵向流式容器：
-     * 标题 + 关闭键 + 可滚动内容。
+     * 纵向流式容器：标题 + 关闭键 + 真·可滚动内容区（超长内容自动滚动，绝不裁切底边）。
      */
     protected fun flowContent(): LinearLayout {
-        addTitle()
+        addTitle(sizePx = 34f)
         addClose()
         val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        place(column, 40, 120, panelWidth - 80, panelHeight - 120 - 32)
+        val scroll = ScrollView(context).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(column, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        place(scroll, 40, 118, panelWidth - 80, (panelHeight - 118 - 28).coerceAtLeast(180))
         return column
     }
 
-    protected fun skinAccentSoft(): Int = pal.withAlpha(pal.accent, 0x40)
+    protected fun skinAccentSoft(): Int = glassPal.accentSoft
 
     companion object {
-        /**
-         * 对话框遮罩统一色。
-         *
-         * 「浮屿」改用 [Skin.SCRIM]（夜 `0xA808090C` / 日 `0x61181A20`），
-         * 与~ 的遮罩保持一致。
-         */
-        val OVERLAY_SCRIM_COLOR: Int = Skin.SCRIM
+        /** E03 宿主写入的默认底部安全留白（px），供全站弹窗自动避让原厂空调 Dock。 */
+        @Volatile
+        var defaultBottomReservePx: Int = 0
+
+        /** 对话框遮罩统一色（动态读取，日夜切换即时生效）。 */
+        val OVERLAY_SCRIM_COLOR: Int
+            get() = Skin.SCRIM
     }
 }
 
@@ -345,8 +425,7 @@ internal class FlatSwitch(context: Context) : View(context) {
 
     init {
         isClickable = true
-        // 按下也要有反馈，否则「点开关」和「点普通文字」手感一样。
-        Motion.press(this, MotionSpec.PRESS_SCALE_ICON)
+        oemAttachTactilePress(this)
     }
 
     /**
@@ -366,36 +445,32 @@ internal class FlatSwitch(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        val gp = OemGlassPalette.of(Skin.isNight)
         val w = width.toFloat()
         val h = height.toFloat()
-        val radius = h / 2f
+        val radius = if (gp.isMuse) h / 2f else 12f
 
         paint.style = Paint.Style.FILL
-        paint.color = if (on) accent else Skin.dialogSurfaceStrong
+        paint.color = if (on) accent else gp.softBg
         canvas.drawRoundRect(0f, 0f, w, h, radius, radius, paint)
 
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 1f
-        paint.color = if (on) accent else Skin.NAV_STROKE
+        paint.color = if (on) accent else gp.border
         canvas.drawRoundRect(0.5f, 0.5f, w - 0.5f, h - 0.5f, radius, radius, paint)
 
         paint.style = Paint.Style.FILL
-        paint.color = if (on) 0xFFFFFFFF.toInt() else Skin.dialogSurface
-        val knob = KNOB.toFloat()
-        canvas.drawCircle(knobCx, 4f + knob / 2f, knob / 2f, paint)
+        paint.color = if (on) 0xFFFFFFFF.toInt() else gp.textSub
+        val knob = KNOB
+        canvas.drawCircle(knobCx, h / 2f, knob / 2f, paint)
     }
 
     companion object {
-        /** 尺寸。 */
-        const val SWITCH_W = 84
-        const val SWITCH_H = 48
-        private const val KNOB = 38f
-
-        /** 关闭态圆点圆心。 */
-        private const val OFF_CX = 4f + KNOB / 2f
-
-        /** 开启态圆点圆心。 */
-        private const val ON_CX = 40f + KNOB / 2f
+        const val SWITCH_W = 88
+        const val SWITCH_H = 52
+        private const val KNOB = 42f
+        private const val OFF_CX = 5f + KNOB / 2f
+        private const val ON_CX = 41f + KNOB / 2f
     }
 }
 
@@ -482,9 +557,9 @@ internal class IconView(
  */
 internal class DashBox(context: Context) : FrameLayout(context) {
 
-    var fill: Int = Skin.dialogSurfaceSoft
-    var stroke: Int = Skin.NAV_STROKE
-    var corner: Float = 22f
+    var fill: Int = OemGlassPalette.of(Skin.isNight).softBg
+    var stroke: Int = OemGlassPalette.of(Skin.isNight).border
+    var corner: Float = OemGlassPalette.of(Skin.isNight).tileRadiusDp.toFloat()
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 

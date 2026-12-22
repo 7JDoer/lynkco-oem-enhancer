@@ -14,6 +14,16 @@ object SceneQuickApps {
 
     const val SLOTS = 4
 
+    /** 虚拟系统快捷入口：蓝牙设置（非包名，由启动层转到系统蓝牙页）。 */
+    const val SHORTCUT_BLUETOOTH = "shortcut:bluetooth_settings"
+
+    fun isVirtualShortcut(id: String): Boolean = id == SHORTCUT_BLUETOOTH
+
+    fun virtualLabel(id: String): String = when (id) {
+        SHORTCUT_BLUETOOTH -> "蓝牙设置"
+        else -> ""
+    }
+
     /** 持久化键：逗号分隔的 4 个槽位包名（空串代表空槽）。 */
     const val KEY = "scene_quick_apps"
 

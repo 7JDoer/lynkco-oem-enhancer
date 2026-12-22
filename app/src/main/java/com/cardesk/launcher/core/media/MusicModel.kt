@@ -388,32 +388,48 @@ object LyricMatch {
     fun hasVersionNoise(input: String?): Boolean =
         VERSION_NOISE.matches(input?.lowercase() ?: "")
 
+    /** 播客期数 / 章节 / 结构化标题特征（如 `134. 甘肃往事：…`、`第12期…`、`EP08 …`、`《…》`、`【…】`），绝不当成滚动歌词。 */
+    private val STRUCTURED_OR_PODCAST_TITLE = Regex(
+        """^(\d{1,4}[\.、\s：:｜|\-]|第\s*[0-9一二三四五六七八九十百千万]+\s*[期集话讲回章节卷]|(ep|vol|no)\.?\s*\d+)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun looksLikeEpisodeOrStructuredTitle(t: String): Boolean {
+        if (STRUCTURED_OR_PODCAST_TITLE.containsMatchIn(t)) return true
+        return t.contains("：") || t.contains(":") || t.contains("｜") || t.contains("|") ||
+            t.contains("《") || t.contains("【")
+    }
+
     fun looksLikeLyricLine(input: String?): Boolean {
         if (input == null) return false
         val t = input.trim()
         if (t.length < 6) return false
         if (t.contains(" - ") || t.contains(" – ") || t.contains(" — ")) return false
+        if (looksLikeEpisodeOrStructuredTitle(t)) return false
         if (cjkCount(t) < 6) return false
         return t.contains("，") || t.contains("。") || t.contains("？") || t.contains("！") ||
             t.contains(",") || t.contains("...") || t.contains("…") || t.contains("、")
     }
 
     /**
-     *
      * 「这串文字更像一句歌词而不是歌名」→ 视为**不稳定标题**。
+     *
+     * 注意避免误杀播客期数标题（如 `134. 甘肃往事：留在时间缝隙里的十一人`）和正常中文长歌名：
+     * 命中播客/结构化标题特征的一律放行；无句末/句中标点时仅把超长句子（≥24字且≥16汉字）视作歌词。
      */
     fun isLikelyLyricTitle(input: String?): Boolean {
         if (input == null || input.trim().isEmpty()) return true
-        if (looksLikeLyricLine(input)) return true
         val t = input.trim()
+        if (looksLikeEpisodeOrStructuredTitle(t)) return false
+        if (looksLikeLyricLine(t)) return true
         val hasPunctuation = t.contains("，") || t.contains("。") || t.contains("；") ||
             t.contains("！") || t.contains("、") || t.contains("…") || t.contains("...") ||
             t.contains(",")
         if (!hasPunctuation) {
-            if (t.length >= 16 && !t.contains(" - ") && !t.contains(" – ") &&
+            if (t.length >= 24 && !t.contains(" - ") && !t.contains(" – ") &&
                 !t.contains(" — ") && !t.contains("-")
             ) {
-                if (cjkCount(t) >= 10) return true
+                if (cjkCount(t) >= 16) return true
             }
             return false
         }
@@ -698,15 +714,15 @@ object MediaText {
     }
 
     fun firstStableSongTitle(primary: String?, secondary: String?): String? {
-        if (!primary.isNullOrEmpty() && !unstableTitle(primary)) return primary
-        if (secondary.isNullOrEmpty() || unstableTitle(secondary)) return null
+        if (!primary.isNullOrEmpty() && !isPlaceholderTrackTitle(primary) && !unstableTitle(primary)) return primary
+        if (secondary.isNullOrEmpty() || isPlaceholderTrackTitle(secondary) || unstableTitle(secondary)) return null
         return secondary
     }
 
     /**
      *
-     * - 普通来源：MediaDescription.title → TITLE；
-     * - 「歌词型来源」（本地/蓝牙/USB 等）：DISPLAY_TITLE → TITLE（跳过不稳定标题），
+     * - 普通来源：MediaDescription.title → TITLE（跳过 `Not Provided` 等占位标题）；
+     * - 「歌词型来源」（本地/蓝牙/USB 等）：DISPLAY_TITLE → TITLE（跳过占位标题与不稳定标题），
      *   并且在允许回退时保留上一首歌名。
      */
     fun resolveTrackName(
@@ -717,14 +733,25 @@ object MediaText {
     ): String? {
         if (meta == null) return if (lastTitle.isNullOrEmpty()) null else lastTitle
         if (!lyricTitleSource) {
-            if (meta.descriptionTitle.isNotEmpty()) return meta.descriptionTitle
-            return meta.title
+            if (meta.descriptionTitle.isNotEmpty() && !isPlaceholderTrackTitle(meta.descriptionTitle)) {
+                return meta.descriptionTitle
+            }
+            if (meta.title.isNotEmpty() && !isPlaceholderTrackTitle(meta.title)) {
+                return meta.title
+            }
+            return meta.descriptionTitle.ifEmpty { meta.title }
         }
-        if (!allowFallback && !lastTitle.isNullOrEmpty()) return lastTitle
+        if (!allowFallback && !lastTitle.isNullOrEmpty() && !isPlaceholderTrackTitle(lastTitle)) return lastTitle
         val first = firstStableSongTitle(meta.displayTitle, meta.title)
         if (!first.isNullOrEmpty()) return first
-        if (lastTitle.isNullOrEmpty()) {
-            return if (meta.displayTitle.isNotEmpty()) meta.displayTitle else meta.title
+        if (lastTitle.isNullOrEmpty() || isPlaceholderTrackTitle(lastTitle)) {
+            if (meta.displayTitle.isNotEmpty() && !isPlaceholderTrackTitle(meta.displayTitle)) {
+                return meta.displayTitle
+            }
+            if (meta.title.isNotEmpty() && !isPlaceholderTrackTitle(meta.title)) {
+                return meta.title
+            }
+            return meta.displayTitle.ifEmpty { meta.title }
         }
         return lastTitle
     }

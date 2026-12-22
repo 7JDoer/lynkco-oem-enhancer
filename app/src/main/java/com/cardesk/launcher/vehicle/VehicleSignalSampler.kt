@@ -5,9 +5,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
-import com.cardesk.launcher.core.AutomationEngine
 import com.cardesk.launcher.core.Prefs
-import com.cardesk.launcher.core.WEATHER_KEY_TEMP
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 
@@ -145,31 +143,11 @@ object VehicleSignalSampler {
             }
         }
         task = r
-        // 订阅电源/点火事件回调：熄火/离车锁车瞬间立刻触发自动任务评估，不等 1 秒轮询
-        AdaptapiSensors.onIgnitionChanged = { ignEvent ->
-            h.post {
-                appContext?.let { ctx ->
-                    runCatching {
-                        AutomationEngine.tick(
-                            ctx,
-                            Prefs(ctx),
-                            AutomationEngine.Snapshot(ignitionState = ignEvent),
-                        )
-                    }.onFailure { e ->
-                        Logx.w(LogTags.TASK, "电源状态回调自动任务评估异常", e)
-                    }
-                    // 点火状态跳变是启停被重置的高发时刻（发动机重启后 ISS 会自己回到「开」），
-                    // 这里顺手评估一次；节流在 guard 内部。
-                    runCatching {
-                        IssAutoStart.guard(ctx, trigger = "点火状态变化", ignitionState = ignEvent)
-                    }.onFailure { e ->
-                        Logx.w(LogTags.TASK, "电源状态回调启停评估异常", e)
-                    }
-                }
-            }
-        }
-        // 订阅车身开合实时回调：车门 / 机盖 / 后备箱变化时立即在后台快采一次，不等 2 秒轮询
+        // 订阅电源/点火、车身开合与挡位实时回调：变化时立即在后台快采一次，不等 2 秒轮询
+        AdaptapiSensors.onIgnitionChanged = { requestImmediateRefresh() }
         EcarxSignals.onBodySignalChanged = { requestImmediateRefresh() }
+        EcarxSignals.onGearChanged = { requestImmediateRefresh() }
+        AdaptapiSensors.onGearSensorChanged = { requestImmediateRefresh() }
         // 立刻采一轮（不等 1 秒）—— 冷启动时桌面马上就有真实信号
         h.post(r)
         Logx.i(LogTags.SIGNAL, "车控信号采样已启动（后台线程）", "periodMs" to PERIOD_MS)
@@ -179,7 +157,9 @@ object VehicleSignalSampler {
     @Synchronized
     fun stop() {
         AdaptapiSensors.onIgnitionChanged = null
+        AdaptapiSensors.onGearSensorChanged = null
         EcarxSignals.onBodySignalChanged = null
+        EcarxSignals.onGearChanged = null
         val h = handler
         val r = task
         if (h != null && r != null) {
@@ -216,52 +196,12 @@ object VehicleSignalSampler {
         if (prev == null || !info.sameContentAs(prev)) {
             runCatching { onSnapshotUpdated?.invoke(info) }
         }
-        // 后台持续评估自动任务（日夜态在这里一并喂进去，见下面的 isNight），
-        // 确保高德导航等应用在前台时，熄火 / 离车锁车 / 日夜切换等状态变化依然能够及时触发。
         appContext?.let { ctx ->
             val prefs = Prefs(ctx)
             // 仅在开启日夜切换时于后台线程刷新车机光感与日间模式缓存，
             // 主线程 1Hz refresh() 只读快照，不再触发同步 Binder IPC 或固件异常堆栈刷屏。
             if (prefs.dayNightEnabled) {
                 runCatching { com.cardesk.launcher.core.NightResolver.refreshBackgroundSignals() }
-            }
-            runCatching {
-                // 温度：车机环温读不到时退到桌面已经缓存的**天气温度**。
-                //
-                // 真机上 `ISensor` 的环温传感器没实现、属性通道也未必注册了环温
-                // （诊断包里就是「环温=不可读」），而后台这条路以前**没有**天气兜底 ——
-                // 于是温度类自动任务（温度联动座椅加热/通风）永远拿不到温度、永远不触发。
-                val weatherTemp = prefs.intValue(WEATHER_KEY_TEMP, Int.MIN_VALUE)
-                    .takeIf { it != Int.MIN_VALUE }
-                // 日夜态必须在这里喂：桌面主线程那条路（LauncherView）在成品里不存在，
-                // 只喂主线程的话「进入夜间模式 / 进入日间模式」两条条件永远不会触发。
-                // 取的是系统 uiMode —— 和桌面卡片配色、以及车机自己的日夜切换是同一个值。
-                AutomationEngine.tick(
-                    ctx,
-                    prefs,
-                    AutomationEngine.Snapshot(
-                        tempC = info.ambientTemp.takeIf { !it.isNaN() } ?: weatherTemp?.toFloat(),
-                        aqiIndoor = info.aqiIndoor,
-                        pm25Indoor = info.pm25Indoor,
-                        speedKmh = info.speedKmh,
-                        batteryVoltage = info.batteryVoltage,
-                        // 日夜态必须在这里喂：桌面主线程那条路（LauncherView）在成品里不存在，
-                        // 只喂主线程的话「进入夜间模式 / 进入日间模式」两条条件永远不会触发。
-                        // 取的是系统 uiMode —— 和桌面卡片配色、以及车机自己的日夜切换是同一个值。
-                        // 读不出来时保持 null（未知，不触发），不能退成 false。
-                        isNight = AutomationEngine.currentNightState(ctx),
-                        ignitionState = info.ignitionState,
-                    ),
-                )
-            }.onFailure { e ->
-                Logx.w(LogTags.TASK, "后台自动任务评估异常", e)
-            }
-            // 「开机后自动关闭启停」的低频兜底（20 秒节流，见 [IssAutoStart.guard]）：
-            // 冷启动那一次要是被冷却挡住、或者指令被车机丢了，这里还有机会补一刀。
-            runCatching {
-                IssAutoStart.guard(ctx, ignitionState = info.ignitionState)
-            }.onFailure { e ->
-                Logx.w(LogTags.TASK, "后台启停自动保持评估异常", e)
             }
         }
     }

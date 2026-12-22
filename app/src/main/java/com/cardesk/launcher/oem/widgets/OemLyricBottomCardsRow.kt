@@ -3,45 +3,35 @@ package com.cardesk.launcher.oem.widgets
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.drawable.GradientDrawable
-import android.os.Handler
-import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
-import android.view.MotionEvent
 import android.view.View
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.cardesk.launcher.core.HotspotController
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SceneQuickApps
-import com.cardesk.launcher.core.SceneQuickControls
-import com.cardesk.launcher.core.log.LogTags
-import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MediaActions
 import com.cardesk.launcher.core.media.MediaSources
+import com.cardesk.launcher.core.media.MediaText
 import com.cardesk.launcher.core.media.TrackInfo
+import com.cardesk.launcher.core.nav.AmapTrafficLight
+import com.cardesk.launcher.core.nav.DesktopGuide
+import com.cardesk.launcher.core.nav.NavGuideText
 import com.cardesk.launcher.vehicle.HvacState
 import com.cardesk.launcher.vehicle.VehicleInfo
-import kotlin.math.abs
-import kotlin.math.hypot
-import kotlin.math.roundToInt
 
 /**
- * 桌面歌词页（-1 页）底部 4 张均匀铺开的紧凑磨砂玻璃小卡片：
- * 1. 媒体播放（封面、歌名/歌手、音源、进度条、切歌/播放控制）
- * 2. 快捷车控（1~4 项可自定义一键车控磁贴，支持长按自定义）
- * 3. 续航与车况（续航里程、油量进度条、胎压摘要、四门状态，点击进车辆详情页）
- * 4. 快捷应用（1×4 常用应用图标直达，支持长按自定义）
- *
- * 交互：
- * - 长按任意卡片后左右拖动可实时调整 4 张卡片的排列顺序并自动持久化；
- * - 长按「快捷应用」或「快捷车控」卡片松手（未拖动）立即进入自定义编辑面板；
- * - 短按直接触发卡内按钮，快速横向滑动不拦截外层桌面翻页。
+ * 桌面歌词页（-1 页）底部 `1 : 2 : 1` 黄金比例三卡布局（无毛玻璃，文字优先、图标极度克制）：
+ * 1. 左（权重 1）：**导航卡片**（实时 TBT 导航引导 / 高德巡航路名与红绿灯 / 待机快捷回家·去公司）
+ * 2. 中（权重 2，双倍宽）：**宽幅音乐控制器 + 顶右三态音源一键切换 `[ QQ音乐 · 蓝牙 · CarPlay ]`**
+ * 3. 右（权重 1）：**快捷应用**（无多余计数角标，默认高德 / QQ音乐 / EasyPlay / 蓝牙设置，长按自定义）
  */
 class OemLyricBottomCardsRow(
     context: Context,
@@ -51,62 +41,27 @@ class OemLyricBottomCardsRow(
     private val onNext: () -> Unit,
     private val onFavoriteToggle: () -> Unit,
     private val onOpenMusic: () -> Unit,
-    private val onOpenVehicleDetail: () -> Unit,
+    private val onSelectAudioSource: (AudioSourceSlot) -> Unit,
+    private val onLongPressCarSource: () -> Unit,
+    private val onCarPlayArmPrompt: () -> Unit = {},
+    private val onOpenNav: () -> Unit,
+    private val onNavQuickDest: (isCompany: Boolean) -> Unit,
     private val onLaunchApp: (String) -> Unit,
-    private val onQuickControl: (String) -> Unit,
     private val onEditQuickApps: () -> Unit,
-    private val onEditQuickControls: () -> Unit,
 ) : LinearLayout(context) {
 
+    enum class AudioSourceSlot { CAR, BLUETOOTH, CARPLAY }
+
     private val prefs = Prefs(context.applicationContext)
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val cardGapPx = oemDpInt(context, 14)
-    private val touchSlopPx = oemDp(context, 16)
-    private val dragMoveSlopPx = oemDp(context, 18)
-    private val dragLiftZ = oemDp(context, 16)
 
     private var night: Boolean = initialNight
-    private val mediaCard: CompactMediaMiniCard = CompactMediaMiniCard(context)
-    private val controlCard: CompactQuickControlMiniCard = CompactQuickControlMiniCard(context)
-    private val rangeCard: CompactRangeStatusMiniCard = CompactRangeStatusMiniCard(context)
-    private val appsCard: CompactQuickAppsMiniCard = CompactQuickAppsMiniCard(context)
-    private val cardsById: Map<String, View> = linkedMapOf(
-        CARD_MEDIA to mediaCard,
-        CARD_CONTROL to controlCard,
-        CARD_RANGE to rangeCard,
-        CARD_APPS to appsCard,
-    )
-    private var cardOrder: MutableList<String> = loadCardOrder().toMutableList()
+    private var themeVersion: Int = OemThemeConfig.version
     private var lastMarginKey: String = ""
 
-    // —— 长按 / 拖拽排序状态机 ——
-    private var pendingCardId: String? = null
-    private var downRawX: Float = 0f
-    private var downRawY: Float = 0f
-    private var draggingId: String? = null
-    private var dragMoved: Boolean = false
-    private var dragAnchorRawX: Float = 0f
-
-    private val longPressRunnable = Runnable {
-        val id = pendingCardId ?: return@Runnable
-        if (!isAttachedToWindow) return@Runnable
-        val card = cardsById[id] ?: return@Runnable
-        draggingId = id
-        dragMoved = false
-        dragAnchorRawX = downRawX
-        parent?.requestDisallowInterceptTouchEvent(true)
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        // 向子控件派发一次合成 CANCEL，取消按钮按压态，确保松手不误触发点击
-        val now = android.os.SystemClock.uptimeMillis()
-        val cancelEv = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
-        try {
-            super.dispatchTouchEvent(cancelEv)
-        } finally {
-            cancelEv.recycle()
-        }
-        setCardDragVisual(id, card, lifted = true)
-        Logx.event(LogTags.SCENE, "负一屏卡片长按激活", "card" to id)
-    }
+    private val navCard: CompactNavMiniCard = CompactNavMiniCard(context)
+    private val mediaCard: WideMediaControllerCard = WideMediaControllerCard(context)
+    private val appsCard: CompactQuickAppsMiniCard = CompactQuickAppsMiniCard(context)
 
     init {
         orientation = HORIZONTAL
@@ -114,249 +69,33 @@ class OemLyricBottomCardsRow(
         clipChildren = false
         clipToPadding = false
 
-        mountCardsInOrder()
+        addView(navCard, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(
+            mediaCard,
+            LayoutParams(0, LayoutParams.MATCH_PARENT, 2f).apply {
+                leftMargin = cardGapPx
+            },
+        )
+        addView(
+            appsCard,
+            LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                leftMargin = cardGapPx
+            },
+        )
 
         applyTheme(night, force = true)
-        controlCard.refreshControls(force = true)
         appsCard.refreshApps(force = true)
     }
 
-    override fun onDetachedFromWindow() {
-        mainHandler.removeCallbacks(longPressRunnable)
-        val active = draggingId
-        if (active != null) {
-            cardsById[active]?.let { setCardDragVisual(active, it, lifted = false) }
-            draggingId = null
-            dragMoved = false
-        }
-        pendingCardId = null
-        super.onDetachedFromWindow()
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                mainHandler.removeCallbacks(longPressRunnable)
-                val hitId = findCardIdAt(ev.x, ev.y)
-                pendingCardId = hitId
-                downRawX = ev.rawX
-                downRawY = ev.rawY
-                draggingId = null
-                dragMoved = false
-                if (hitId != null) {
-                    mainHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
-                }
-                val handled = super.dispatchTouchEvent(ev)
-                // 即使点在卡片空白/标题区也要接收后续 MOVE/UP，确保全卡任意位置均可长按拖动或编辑；
-                // 未调用 requestDisallowInterceptTouchEvent 前，外层 Workspace 仍可正常拦截左右翻页。
-                return handled || hitId != null
-            }
-
-            MotionEvent.ACTION_MOVE -> {
-                val activeId = draggingId
-                if (activeId != null) {
-                    handleDragMove(activeId, ev.rawX)
-                    return true
-                }
-                if (pendingCardId != null) {
-                    val dist = hypot(ev.rawX - downRawX, ev.rawY - downRawY)
-                    if (dist > touchSlopPx) {
-                        mainHandler.removeCallbacks(longPressRunnable)
-                        pendingCardId = null
-                    }
-                }
-                return super.dispatchTouchEvent(ev)
-            }
-
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                mainHandler.removeCallbacks(longPressRunnable)
-                pendingCardId = null
-                val activeId = draggingId
-                if (activeId != null) {
-                    val moved = dragMoved
-                    val isUp = ev.actionMasked == MotionEvent.ACTION_UP
-                    draggingId = null
-                    dragMoved = false
-                    parent?.requestDisallowInterceptTouchEvent(false)
-                    val card = cardsById[activeId]
-                    if (card != null) {
-                        setCardDragVisual(activeId, card, lifted = false)
-                    }
-                    if (moved) {
-                        saveCardOrder(cardOrder)
-                        Logx.event(
-                            LogTags.SCENE,
-                            "负一屏底部卡片顺序变更",
-                            "card" to activeId,
-                            "order" to cardOrder.joinToString(","),
-                        )
-                    } else if (isUp) {
-                        when (activeId) {
-                            CARD_APPS -> onEditQuickApps()
-                            CARD_CONTROL -> onEditQuickControls()
-                        }
-                    }
-                    return true
-                }
-                return super.dispatchTouchEvent(ev)
-            }
-        }
-        return super.dispatchTouchEvent(ev)
-    }
-
-    private fun handleDragMove(activeId: String, rawX: Float) {
-        val card = cardsById[activeId] ?: return
-        if (!dragMoved && abs(rawX - downRawX) > dragMoveSlopPx) {
-            dragMoved = true
-        }
-        val rawDx = rawX - dragAnchorRawX
-        val minTx = (-card.left).toFloat() - oemDp(context, 12)
-        val maxTx = (width - card.right).toFloat() + oemDp(context, 12)
-        card.translationX = rawDx.coerceIn(minTx, maxTx)
-
-        val currentIdx = cardOrder.indexOf(activeId)
-        if (currentIdx !in cardOrder.indices) return
-        val count = cardOrder.size
-        val slotW = ((width - cardGapPx * (count - 1)).toFloat() / count).coerceAtLeast(1f)
-        val pitch = slotW + cardGapPx
-        val cardCenterX = currentIdx * pitch + slotW * 0.5f + card.translationX
-        val targetIdx = (cardCenterX / pitch).toInt().coerceIn(0, count - 1)
-
-        if (targetIdx != currentIdx) {
-            val stepDir = if (targetIdx > currentIdx) 1 else -1
-            val nextIdx = currentIdx + stepDir
-            val siblingId = cardOrder[nextIdx]
-            val sibling = cardsById[siblingId]
-            val stepPx = pitch * stepDir
-
-            cardOrder.removeAt(currentIdx)
-            cardOrder.add(nextIdx, activeId)
-            reorderChildViews(cardOrder)
-
-            // 保持被拖卡片紧贴手指无跳动
-            dragAnchorRawX += stepPx
-            card.translationX = (rawX - dragAnchorRawX)
-
-            // 兄弟卡片反向补偿后平滑滑入新槽位
-            if (sibling != null) {
-                sibling.animate().cancel()
-                sibling.translationX = stepPx
-                sibling.animate()
-                    .translationX(0f)
-                    .setDuration(180L)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
-            }
-            dragMoved = true
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        }
-    }
-
-    private fun findCardIdAt(x: Float, y: Float): String? {
-        if (y < 0f || y > height) return null
-        for (id in cardOrder) {
-            val v = cardsById[id] ?: continue
-            if (x >= v.left && x <= v.right && y >= v.top && y <= v.bottom) {
-                return id
-            }
-        }
-        return null
-    }
-
-    private fun setCardDragVisual(id: String, card: View, lifted: Boolean) {
-        val p = OemGlassPalette.of(night)
-        card.animate().cancel()
-        if (lifted) {
-            card.translationZ = dragLiftZ
-            card.animate()
-                .scaleX(1.035f)
-                .scaleY(1.035f)
-                .alpha(0.95f)
-                .setDuration(130L)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
-            card.background = oemCardBg(context, p.cardBg, p.accent, oemDp(context, 16), strokeDp = 2)
-        } else {
-            card.animate()
-                .translationX(0f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .alpha(1f)
-                .setDuration(180L)
-                .setInterpolator(DecelerateInterpolator())
-                .withEndAction {
-                    card.translationZ = 0f
-                    card.background = oemCardBg(context, OemGlassPalette.of(night).cardBg, OemGlassPalette.of(night).border, oemDp(context, 16))
-                }
-                .start()
-        }
-        // 避免无意义告警
-        if (id.isEmpty()) return
-    }
-
-    private fun mountCardsInOrder() {
-        removeAllViews()
-        cardOrder.forEachIndexed { idx, id ->
-            val card = cardsById[id] ?: return@forEachIndexed
-            addView(
-                card,
-                LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                    leftMargin = if (idx > 0) cardGapPx else 0
-                },
-            )
-        }
-    }
-
-    private fun reorderChildViews(order: List<String>) {
-        // 避免 removeAllViews 导致重绘闪烁；逐个移到对应位置并同步 leftMargin
-        order.forEachIndexed { idx, id ->
-            val card = cardsById[id] ?: return@forEachIndexed
-            val cur = indexOfChild(card)
-            if (cur != idx) {
-                if (cur >= 0) removeViewAt(cur)
-                addView(
-                    card,
-                    idx,
-                    LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                        leftMargin = if (idx > 0) cardGapPx else 0
-                    },
-                )
-            } else {
-                val lp = card.layoutParams as? LayoutParams
-                val wantLeft = if (idx > 0) cardGapPx else 0
-                if (lp != null && lp.leftMargin != wantLeft) {
-                    lp.leftMargin = wantLeft
-                    card.layoutParams = lp
-                }
-            }
-        }
-    }
-
-    private fun loadCardOrder(): List<String> = parseCardOrder(prefs.stringValue(PREF_KEY_CARD_ORDER, ""))
-
-    private fun saveCardOrder(order: List<String>) {
-        prefs.setStringValue(PREF_KEY_CARD_ORDER, normalizeCardOrder(order).joinToString(","))
-    }
-
-    /** 外部（如 reloadStyleAndLayout）同步已持久化的卡片顺序。 */
-    fun refreshOrder() {
-        if (draggingId != null) return
-        val saved = loadCardOrder()
-        if (saved != cardOrder) {
-            cardOrder = saved.toMutableList()
-            reorderChildViews(cardOrder)
-        }
-    }
-
-    /** 根据宿主尺寸动态适配 820A（host 1920×904）与 E03（host 1830×1080，含底栏+页码点）边距。 */
+    /** 根据宿主尺寸动态适配 E03（host 1830×1080，含底栏+页码点）边距。 */
     fun updateHostMargins(hostW: Int, hostH: Int, winW: Int) {
         if (hostW <= 0 || hostH <= 0) return
         val lp = layoutParams as? FrameLayout.LayoutParams ?: return
         val isFullHeightHost = hostH > 960
-        val bottomMargin = oemDpInt(context, if (isFullHeightHost) 184 else 22)
+        val bottomMargin = oemDpInt(context, if (isFullHeightHost) 176 else 20)
         val isFullWidthHost = winW <= 0 || hostW >= (winW * 0.96f).toInt()
         val horizMargin = oemDpInt(context, if (isFullWidthHost) 42 else 2)
-        val wantH = oemDpInt(context, 188)
+        val wantH = oemDpInt(context, 232)
         val key = "$horizMargin:$bottomMargin:$wantH"
         if (key == lastMarginKey) return
         lastMarginKey = key
@@ -368,13 +107,18 @@ class OemLyricBottomCardsRow(
     }
 
     fun applyTheme(isNight: Boolean, force: Boolean = false) {
-        if (!force && night == isNight) return
+        val nowVer = OemThemeConfig.version
+        if (!force && night == isNight && themeVersion == nowVer) return
         night = isNight
+        themeVersion = nowVer
         val p = OemGlassPalette.of(isNight)
+        navCard.applyPalette(p)
         mediaCard.applyPalette(p)
-        controlCard.applyPalette(p)
-        rangeCard.applyPalette(p)
         appsCard.applyPalette(p)
+    }
+
+    fun bindNavGuide(guide: DesktopGuide?) {
+        navCard.bind(guide)
     }
 
     fun bindTrack(track: TrackInfo?) {
@@ -385,55 +129,340 @@ class OemLyricBottomCardsRow(
         mediaCard.bindFavorite(favorite)
     }
 
-    fun bindHvac(state: HvacState) {
-        controlCard.bindHvac(state)
-    }
-
-    fun bindVehicleInfo(info: VehicleInfo) {
-        rangeCard.bind(info)
-        controlCard.bindVehicleInfo(info)
-    }
-
-    fun bindControlExtras(issOn: Boolean? = null, ambientOn: Boolean? = null, hotspotOn: Boolean? = null) {
-        controlCard.bindExtras(issOn, ambientOn, hotspotOn)
-    }
-
-    fun refreshControls(force: Boolean = false) {
-        controlCard.refreshControls(force)
+    fun setActiveAudioSlot(slot: AudioSourceSlot, carLabel: String? = null) {
+        mediaCard.setSelectedSlot(slot, carLabel)
     }
 
     fun refreshApps(force: Boolean = false) {
         appsCard.refreshApps(force)
     }
 
+    // —— 保留外部兼容调用桩 ——
+    fun refreshOrder() = Unit
+    fun refreshControls(force: Boolean = false) = Unit
+    fun bindHvac(state: HvacState) = Unit
+    fun bindVehicleInfo(info: VehicleInfo) = Unit
+    fun bindControlExtras(hotspotOn: Boolean? = null) = Unit
+
     // =========================================================================
-    // 1. 媒体播放迷你卡片（左大封面 + 行内进度条 + 底部全宽 4 键磨砂控制坞）
+    // 1. 左侧导航卡片（权重 1 · 实时导航 / 巡航路名+红绿灯 / 待机快捷目的地）
     // =========================================================================
 
-    private inner class CompactMediaMiniCard(ctx: Context) : LinearLayout(ctx) {
+    private inner class CompactNavMiniCard(ctx: Context) : LinearLayout(ctx) {
+        private val headerTitle = oemText(ctx, "导航", 21f, bold = true)
+        private val statusCaption = oemText(ctx, "待机", 17f, bold = false).apply {
+            maxLines = 1
+            gravity = Gravity.END
+        }
+
+        private val mainZone = LinearLayout(ctx).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            oemAttachTactilePress(this)
+            setOnClickListener { onOpenNav() }
+        }
+        private val arrowView = NavTurnGlyphView(ctx)
+        private val textCol = LinearLayout(ctx).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        private val primaryTv = oemText(ctx, "高德地图", 26f, bold = true, tabularNums = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        private val secondaryTv = oemText(ctx, "点击打开地图或选择目的地", 17f, bold = false).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        // 导航态底部摘要行（剩余里程/ETA + 红绿灯倒计时）
+        private val navFooterRow = LinearLayout(ctx).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        private val remainTv = oemText(ctx, "", 17f, bold = false, tabularNums = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        private val lightPill = oemText(ctx, "", 16f, bold = true, tabularNums = true).apply {
+            maxLines = 1
+            visibility = View.GONE
+            setPadding(oemDpInt(ctx, 10), oemDpInt(ctx, 4), oemDpInt(ctx, 10), oemDpInt(ctx, 4))
+        }
+
+        // 巡航/待机态底部双快捷按钮（回家 / 去公司，纯文字无图标）
+        private val quickDestRow = LinearLayout(ctx).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        private val homeBtn = oemText(ctx, "回家", 19f, bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            oemAttachTactilePress(this)
+            setOnClickListener { onNavQuickDest(false) }
+        }
+        private val workBtn = oemText(ctx, "去公司", 19f, bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            oemAttachTactilePress(this)
+            setOnClickListener { onNavQuickDest(true) }
+        }
+
+        private var lastPalette: OemGlassPalette = OemGlassPalette.of(night)
+        private var currentGuide: DesktopGuide? = null
+
+        init {
+            orientation = VERTICAL
+            val padH = oemDpInt(ctx, 18)
+            val padV = oemDpInt(ctx, 14)
+            setPadding(padH, padV, padH, padV)
+
+            val header = LinearLayout(ctx).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            header.addView(headerTitle, LayoutParams(0, -2, 1f))
+            header.addView(statusCaption, LayoutParams(-2, -2))
+            addView(header, LayoutParams(-1, -2))
+
+            textCol.addView(primaryTv, LayoutParams(-1, -2))
+            textCol.addView(secondaryTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 4) })
+
+            val arrowSz = oemDpInt(ctx, 46)
+            mainZone.addView(arrowView, LayoutParams(arrowSz, arrowSz))
+            mainZone.addView(
+                textCol,
+                LayoutParams(0, -2, 1f).apply {
+                    leftMargin = oemDpInt(ctx, 12)
+                },
+            )
+            addView(mainZone, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(ctx, 8) })
+
+            navFooterRow.addView(remainTv, LayoutParams(0, -2, 1f))
+            navFooterRow.addView(lightPill, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(ctx, 8) })
+            addView(navFooterRow, LayoutParams(-1, oemDpInt(ctx, 44)).apply { topMargin = oemDpInt(ctx, 6) })
+
+            val gap = oemDpInt(ctx, 10)
+            quickDestRow.addView(homeBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            quickDestRow.addView(workBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = gap })
+            addView(quickDestRow, LayoutParams(-1, oemDpInt(ctx, 50)).apply { topMargin = oemDpInt(ctx, 6) })
+        }
+
+        fun applyPalette(p: OemGlassPalette) {
+            lastPalette = p
+            background = oemSurfaceBg(context, p)
+            headerTitle.setTextColor(p.textMain)
+            primaryTv.setTextColor(p.textMain)
+            secondaryTv.setTextColor(p.textSub)
+            remainTv.setTextColor(p.textSub)
+            val btnR = oemDp(context, p.buttonRadiusDp)
+            homeBtn.background = oemCardBg(context, p.softBg, p.border, btnR)
+            homeBtn.setTextColor(p.textMain)
+            workBtn.background = oemCardBg(context, p.softBg, p.border, btnR)
+            workBtn.setTextColor(p.textMain)
+            render(currentGuide)
+        }
+
+        fun bind(guide: DesktopGuide?) {
+            currentGuide = guide
+            render(guide)
+        }
+
+        private fun render(guide: DesktopGuide?) {
+            val p = lastPalette
+            val pillR = oemDp(context, if (p.isMuse) 999 else 8)
+            if (guide == null) {
+                statusCaption.text = "待机"
+                statusCaption.setTextColor(p.textMuted)
+                arrowView.setDirection(NavGuideText.GuideIcon.STRAIGHT, p.textMuted, idle = true)
+                primaryTv.text = "高德地图"
+                secondaryTv.text = "点击打开地图或一键出发"
+                navFooterRow.visibility = View.GONE
+                quickDestRow.visibility = View.VISIBLE
+                return
+            }
+
+            if (guide.cruise) {
+                statusCaption.text = "巡航"
+                statusCaption.setTextColor(p.accent)
+                arrowView.setDirection(guide.icon, p.accent, idle = false)
+                primaryTv.text = guide.road.ifBlank { "高德巡航中" }
+                val firstLight = guide.cruiseLights.firstOrNull()
+                if (firstLight != null) {
+                    val lampName = NavGuideText.trafficLampText(firstLight.lamp)
+                    val sec = firstLight.countdownSeconds?.takeIf { it > 0 }?.let { " ${it}s" }.orEmpty()
+                    secondaryTv.text = "前方路口 · $lampName$sec"
+                } else {
+                    secondaryTv.text = "高德后台巡航 · 点击打开地图"
+                }
+                navFooterRow.visibility = View.GONE
+                quickDestRow.visibility = View.VISIBLE
+                return
+            }
+
+            // 正在导航
+            statusCaption.text = "导航中"
+            statusCaption.setTextColor(p.accent)
+            arrowView.setDirection(guide.icon, p.accent, idle = false)
+            primaryTv.text = "${guide.segmentText} ${guide.segmentUnit}".trim()
+            secondaryTv.text = guide.road.ifBlank { "沿当前道路行驶" }
+            val parts = listOfNotNull(
+                guide.remainKm.takeIf { it.isNotBlank() }?.let { "${it}km" },
+                guide.remainTime.takeIf { it.isNotBlank() },
+                guide.etaTime.takeIf { it.isNotBlank() }?.let { "${it}到达" },
+            )
+            remainTv.text = parts.joinToString(" · ")
+            val light = guide.trafficLight
+            if (light != null && light.lamp != AmapTrafficLight.Lamp.UNKNOWN) {
+                val sec = light.countdownSeconds?.takeIf { it > 0 }?.let { "${it}s" }
+                    ?: NavGuideText.trafficLampText(light.lamp)
+                val (fg, bg) = when (light.lamp) {
+                    AmapTrafficLight.Lamp.RED -> p.danger to p.dangerSoft
+                    AmapTrafficLight.Lamp.GREEN -> p.ok to p.okSoft
+                    AmapTrafficLight.Lamp.AMBER -> p.warm to p.warmSoft
+                    AmapTrafficLight.Lamp.UNKNOWN -> p.textSub to p.softBg
+                }
+                lightPill.text = sec
+                lightPill.setTextColor(fg)
+                lightPill.background = oemPillBg(bg, pillR)
+                lightPill.visibility = View.VISIBLE
+            } else {
+                lightPill.visibility = View.GONE
+            }
+            navFooterRow.visibility = View.VISIBLE
+            quickDestRow.visibility = View.GONE
+        }
+    }
+
+    /** 导航功能性转向箭头（纯空间指示，非装饰图标）。 */
+    private class NavTurnGlyphView(ctx: Context) : View(ctx) {
+        private var dir: NavGuideText.GuideIcon = NavGuideText.GuideIcon.STRAIGHT
+        private var color: Int = 0xFF4F8CFF.toInt()
+        private var isIdle: Boolean = true
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val path = Path()
+
+        fun setDirection(direction: NavGuideText.GuideIcon, tint: Int, idle: Boolean) {
+            if (dir == direction && color == tint && isIdle == idle) return
+            dir = direction
+            color = tint
+            isIdle = idle
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val s = minOf(w, h)
+            paint.color = color
+            paint.strokeWidth = (s * 0.10f).coerceAtLeast(3f)
+            path.reset()
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            if (isIdle) {
+                // 极简方向指针（指南针箭头）
+                path.moveTo(cx, h * 0.16f)
+                path.lineTo(w * 0.78f, h * 0.78f)
+                path.lineTo(cx, h * 0.62f)
+                path.lineTo(w * 0.22f, h * 0.78f)
+                path.close()
+                paint.style = Paint.Style.STROKE
+                canvas.drawPath(path, paint)
+                return
+            }
+            paint.style = Paint.Style.STROKE
+            when (dir) {
+                NavGuideText.GuideIcon.STRAIGHT -> {
+                    path.moveTo(cx, h * 0.84f)
+                    path.lineTo(cx, h * 0.20f)
+                    path.moveTo(w * 0.28f, h * 0.42f)
+                    path.lineTo(cx, h * 0.20f)
+                    path.lineTo(w * 0.72f, h * 0.42f)
+                }
+                NavGuideText.GuideIcon.LEFT -> {
+                    path.moveTo(w * 0.66f, h * 0.84f)
+                    path.lineTo(w * 0.66f, h * 0.44f)
+                    path.quadTo(w * 0.66f, h * 0.34f, w * 0.52f, h * 0.34f)
+                    path.lineTo(w * 0.22f, h * 0.34f)
+                    path.moveTo(w * 0.38f, h * 0.18f)
+                    path.lineTo(w * 0.22f, h * 0.34f)
+                    path.lineTo(w * 0.38f, h * 0.50f)
+                }
+                NavGuideText.GuideIcon.RIGHT -> {
+                    path.moveTo(w * 0.34f, h * 0.84f)
+                    path.lineTo(w * 0.34f, h * 0.44f)
+                    path.quadTo(w * 0.34f, h * 0.34f, w * 0.48f, h * 0.34f)
+                    path.lineTo(w * 0.78f, h * 0.34f)
+                    path.moveTo(w * 0.62f, h * 0.18f)
+                    path.lineTo(w * 0.78f, h * 0.34f)
+                    path.lineTo(w * 0.62f, h * 0.50f)
+                }
+                NavGuideText.GuideIcon.UTURN -> {
+                    path.moveTo(w * 0.68f, h * 0.84f)
+                    path.lineTo(w * 0.68f, h * 0.38f)
+                    path.cubicTo(w * 0.68f, h * 0.16f, w * 0.32f, h * 0.16f, w * 0.32f, h * 0.38f)
+                    path.lineTo(w * 0.32f, h * 0.66f)
+                    path.moveTo(w * 0.18f, h * 0.52f)
+                    path.lineTo(w * 0.32f, h * 0.66f)
+                    path.lineTo(w * 0.46f, h * 0.52f)
+                }
+            }
+            canvas.drawPath(path, paint)
+        }
+    }
+
+    // =========================================================================
+    // 2. 中央宽幅音乐控制器（权重 2 · 封面 + 三态音源切换胶囊 + 进度条 + 4 键播控）
+    // =========================================================================
+
+    private inner class WideMediaControllerCard(ctx: Context) : LinearLayout(ctx) {
         private val coverFrame = FrameLayout(ctx)
         private val coverPlaceholder = OemIconView(ctx, OemIcon.DISC)
         private val coverImage = ImageView(ctx).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             visibility = View.GONE
         }
-        private val sourcePill = oemText(ctx, "音乐", 11f, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(oemDpInt(ctx, 8), oemDpInt(ctx, 3), oemDpInt(ctx, 8), oemDpInt(ctx, 3))
-        }
-        private val eqBars = OemEqBarsView(ctx)
-        private val titleTv = oemText(ctx, "暂无播放", 18f, bold = true).apply {
+        private val titleTv = oemText(ctx, "暂无播放", 25f, bold = true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        private val artistTv = oemText(ctx, "点击打开音乐应用", 13f, bold = false).apply {
+        private val artistTv = oemText(ctx, "点击打开音乐或切换音源", 18f, bold = false).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+
+        // 顶右三态音源一键切换胶囊：[ QQ音乐 ] [ 蓝牙 ] | [ CarPlay（防误触二步确认） ]
+        private val pillCar = sourcePillView(ctx, "QQ音乐") {
+            disarmCarPlay()
+            onSelectAudioSource(AudioSourceSlot.CAR)
+        }.apply {
+            setOnLongClickListener {
+                disarmCarPlay()
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onLongPressCarSource()
+                true
+            }
+        }
+        private val pillBt = sourcePillView(ctx, "蓝牙") {
+            disarmCarPlay()
+            onSelectAudioSource(AudioSourceSlot.BLUETOOTH)
+        }
+        private val carPlayDivider = View(ctx)
+        private val pillCarPlay = sourcePillView(ctx, "CarPlay") { handleCarPlayTap() }
+        private var carPlayArmed = false
+        private val disarmCarPlayRunnable = Runnable { disarmCarPlay() }
+
         private val progressBar = OemPillProgressBar(ctx).apply { max = 1000 }
-        private val posTv = oemText(ctx, "00:00", 11f, bold = false)
-        private val durTv = oemText(ctx, "00:00", 11f, bold = false)
+        private val posTv = oemText(ctx, "00:00", 17f, bold = false, tabularNums = true)
+        private val durTv = oemText(ctx, "00:00", 17f, bold = false, tabularNums = true)
 
         private val favBtn = FrameLayout(ctx)
         private val favIcon = OemIconView(ctx, OemIcon.HEART)
@@ -441,16 +470,15 @@ class OemLyricBottomCardsRow(
         private val prevIcon = OemIconView(ctx, OemIcon.PREV)
         private val playBtn = LinearLayout(ctx)
         private val playIcon = OemIconView(ctx, OemIcon.PLAY)
-        private val playLabelTv = oemText(ctx, "播放", 14f, bold = true).apply {
-            maxLines = 1
-        }
+        private val playLabelTv = oemText(ctx, "播放", 19f, bold = true).apply { maxLines = 1 }
         private val nextBtn = FrameLayout(ctx)
         private val nextIcon = OemIconView(ctx, OemIcon.NEXT)
 
         private var lastPalette: OemGlassPalette = OemGlassPalette.of(night)
+        private var selectedSlot: AudioSourceSlot = AudioSourceSlot.CAR
+        private var carSourceLabel: String = resolveCarSourceLabel()
         private var lastTitle: String? = null
         private var lastArtist: String? = null
-        private var lastSource: String? = null
         private var lastPlaying: Boolean? = null
         private var lastArtworkRef: Bitmap? = null
         private var lastPosSec: Long = -1L
@@ -459,22 +487,23 @@ class OemLyricBottomCardsRow(
 
         init {
             orientation = VERTICAL
-            val padH = oemDpInt(ctx, 16)
-            val padV = oemDpInt(ctx, 12)
+            val padH = oemDpInt(ctx, 20)
+            val padV = oemDpInt(ctx, 14)
             setPadding(padH, padV, padH, padV)
 
             val topRow = LinearLayout(ctx).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                isClickable = true
-                setOnClickListener { onOpenMusic() }
             }
-            val coverSz = oemDpInt(ctx, 72)
+            val coverSz = oemDpInt(ctx, 84)
             coverFrame.apply {
                 clipToOutline = true
+                isClickable = true
+                oemAttachTactilePress(this)
+                setOnClickListener { onOpenMusic() }
                 addView(
                     coverPlaceholder,
-                    FrameLayout.LayoutParams(oemDpInt(ctx, 30), oemDpInt(ctx, 30), Gravity.CENTER),
+                    FrameLayout.LayoutParams(oemDpInt(ctx, 34), oemDpInt(ctx, 34), Gravity.CENTER),
                 )
                 addView(coverImage, FrameLayout.LayoutParams(-1, -1))
             }
@@ -484,20 +513,47 @@ class OemLyricBottomCardsRow(
                 orientation = VERTICAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val badgeRow = LinearLayout(ctx).apply {
+
+            // 第一行：曲名（左侧弹性） + 三态音源切换胶囊（右侧紧凑）
+            val headRow = LinearLayout(ctx).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            badgeRow.addView(sourcePill, LayoutParams(-2, -2))
-            badgeRow.addView(View(ctx), LayoutParams(0, 1, 1f))
-            badgeRow.addView(eqBars, LayoutParams(oemDpInt(ctx, 16), oemDpInt(ctx, 12)))
-            metaCol.addView(badgeRow, LayoutParams(-1, -2))
-            metaCol.addView(titleTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 5) })
-            metaCol.addView(artistTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 2) })
+            titleTv.apply {
+                isClickable = true
+                setOnClickListener { onOpenMusic() }
+            }
+            headRow.addView(titleTv, LayoutParams(0, -2, 1f).apply { rightMargin = oemDpInt(ctx, 12) })
+
+            val pillGap = oemDpInt(ctx, 8)
+            val sourceGroup = LinearLayout(ctx).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(pillCar, LayoutParams(-2, -2))
+                addView(pillBt, LayoutParams(-2, -2).apply { leftMargin = pillGap })
+                // 用细分隔线与宽安全间距隔离 CarPlay 外部投屏入口，防止点按蓝牙时误触跳屏
+                addView(
+                    carPlayDivider,
+                    LayoutParams(oemDpInt(ctx, 1).coerceAtLeast(1), oemDpInt(ctx, 18)).apply {
+                        leftMargin = oemDpInt(ctx, 12)
+                        rightMargin = oemDpInt(ctx, 12)
+                    },
+                )
+                addView(pillCarPlay, LayoutParams(-2, -2))
+            }
+            headRow.addView(sourceGroup, LayoutParams(-2, -2))
+
+            metaCol.addView(headRow, LayoutParams(-1, -2))
+            artistTv.apply {
+                isClickable = true
+                setOnClickListener { onOpenMusic() }
+            }
+            metaCol.addView(artistTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 6) })
+
             topRow.addView(
                 metaCol,
                 LayoutParams(0, -2, 1f).apply {
-                    leftMargin = oemDpInt(ctx, 14)
+                    leftMargin = oemDpInt(ctx, 16)
                 },
             )
             addView(topRow, LayoutParams(-1, -2))
@@ -509,28 +565,30 @@ class OemLyricBottomCardsRow(
             progressRow.addView(posTv, LayoutParams(-2, -2))
             progressRow.addView(
                 progressBar,
-                LayoutParams(0, oemDpInt(ctx, 6), 1f).apply {
-                    leftMargin = oemDpInt(ctx, 8)
-                    rightMargin = oemDpInt(ctx, 8)
+                LayoutParams(0, oemDpInt(ctx, 7), 1f).apply {
+                    leftMargin = oemDpInt(ctx, 12)
+                    rightMargin = oemDpInt(ctx, 12)
                 },
             )
             progressRow.addView(durTv, LayoutParams(-2, -2))
-            addView(progressRow, LayoutParams(-1, oemDpInt(ctx, 18)).apply { topMargin = oemDpInt(ctx, 10) })
+            addView(progressRow, LayoutParams(-1, oemDpInt(ctx, 26)).apply { topMargin = oemDpInt(ctx, 10) })
 
             val ctrlRow = LinearLayout(ctx).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val iconSz = oemDpInt(ctx, 18)
-            val gap = oemDpInt(ctx, 8)
+            val iconSz = oemDpInt(ctx, 22)
+            val gap = oemDpInt(ctx, 10)
 
             favBtn.apply {
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { onFavoriteToggle() }
                 addView(favIcon, FrameLayout.LayoutParams(iconSz, iconSz, Gravity.CENTER))
             }
             prevBtn.apply {
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { onPrev() }
                 addView(prevIcon, FrameLayout.LayoutParams(iconSz, iconSz, Gravity.CENTER))
             }
@@ -538,34 +596,115 @@ class OemLyricBottomCardsRow(
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { onPlayPause() }
                 addView(playIcon, LayoutParams(iconSz, iconSz))
-                addView(playLabelTv, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(ctx, 6) })
+                addView(playLabelTv, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(ctx, 8) })
             }
             nextBtn.apply {
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { onNext() }
                 addView(nextIcon, FrameLayout.LayoutParams(iconSz, iconSz, Gravity.CENTER))
             }
 
-            ctrlRow.addView(favBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.85f))
+            ctrlRow.addView(favBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 0.8f))
             ctrlRow.addView(prevBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = gap })
-            ctrlRow.addView(playBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.65f).apply { leftMargin = gap })
+            ctrlRow.addView(playBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.8f).apply { leftMargin = gap })
             ctrlRow.addView(nextBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = gap })
             addView(ctrlRow, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(ctx, 10) })
         }
 
+        private fun handleCarPlayTap() {
+            if (carPlayArmed) {
+                disarmCarPlay()
+                onSelectAudioSource(AudioSourceSlot.CARPLAY)
+                return
+            }
+            carPlayArmed = true
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            applySourcePillStyles(lastPalette)
+            onCarPlayArmPrompt()
+            removeCallbacks(disarmCarPlayRunnable)
+            postDelayed(disarmCarPlayRunnable, 3_000L)
+        }
+
+        private fun disarmCarPlay() {
+            removeCallbacks(disarmCarPlayRunnable)
+            if (!carPlayArmed) return
+            carPlayArmed = false
+            applySourcePillStyles(lastPalette)
+        }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(disarmCarPlayRunnable)
+            carPlayArmed = false
+            super.onDetachedFromWindow()
+        }
+
+        private fun sourcePillView(ctx: Context, label: String, onClick: () -> Unit): TextView =
+            oemText(ctx, label, 16f, bold = true).apply {
+                maxLines = 1
+                gravity = Gravity.CENTER
+                setPadding(oemDpInt(ctx, 13), oemDpInt(ctx, 7), oemDpInt(ctx, 13), oemDpInt(ctx, 7))
+                isClickable = true
+                oemAttachTactilePress(this)
+                setOnClickListener { onClick() }
+            }
+
+        private fun resolveCarSourceLabel(): String {
+            val id = prefs.defaultMusicSource.ifBlank { prefs.musicSource }
+            return when (id) {
+                "kugou" -> "酷狗"
+                "netease" -> "网易云"
+                "kuwo" -> "酷我"
+                "soda" -> "汽水"
+                "jimu" -> "积木"
+                else -> "QQ音乐"
+            }
+        }
+
+        fun setSelectedSlot(slot: AudioSourceSlot, carLabel: String? = null) {
+            selectedSlot = slot
+            if (!carLabel.isNullOrBlank()) carSourceLabel = carLabel
+            if (slot != AudioSourceSlot.CARPLAY) disarmCarPlay()
+            pillCar.text = carSourceLabel
+            applySourcePillStyles(lastPalette)
+        }
+
+        private fun applySourcePillStyles(p: OemGlassPalette) {
+            val r = oemDp(context, if (p.isMuse) 999 else 8)
+            fun style(tv: TextView, active: Boolean) {
+                if (active) {
+                    tv.background = oemPillBg(p.accent, r)
+                    tv.setTextColor(p.accentInk)
+                } else {
+                    tv.background = oemCardBg(context, p.softBg, p.border, r)
+                    tv.setTextColor(p.textSub)
+                }
+            }
+            pillCar.text = carSourceLabel
+            style(pillCar, selectedSlot == AudioSourceSlot.CAR)
+            style(pillBt, selectedSlot == AudioSourceSlot.BLUETOOTH)
+            carPlayDivider.setBackgroundColor(p.divider)
+            if (carPlayArmed) {
+                pillCarPlay.text = "再点确认"
+                pillCarPlay.background = oemCardBg(context, p.accentSoft, p.accent, r)
+                pillCarPlay.setTextColor(p.accent)
+            } else {
+                pillCarPlay.text = "CarPlay"
+                style(pillCarPlay, selectedSlot == AudioSourceSlot.CARPLAY)
+            }
+        }
+
         fun applyPalette(p: OemGlassPalette) {
             lastPalette = p
-            val tileRadius = oemDp(context, 12)
-            background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
-            coverFrame.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+            val tileRadius = oemDp(context, p.buttonRadiusDp)
+            background = oemSurfaceBg(context, p)
+            coverFrame.background = oemCardBg(context, p.softBg, p.border, oemDp(context, p.tileRadiusDp))
             coverPlaceholder.setColor(p.accent)
             titleTv.setTextColor(p.textMain)
             artistTv.setTextColor(p.textSub)
-            sourcePill.setTextColor(p.accent)
-            sourcePill.background = oemPillBg(p.accentSoft, oemDp(context, 10))
-            eqBars.setState(lastPlaying == true, if (lastPlaying == true) p.accent else p.textSub)
             progressBar.setColors(p.divider, p.accent)
             posTv.setTextColor(p.textSub)
             durTv.setTextColor(p.textSub)
@@ -574,20 +713,16 @@ class OemLyricBottomCardsRow(
             prevIcon.setColor(p.textMain)
             nextIcon.setColor(p.textMain)
             playBtn.background = oemPillBg(p.accent, tileRadius)
-            playIcon.setColor(0xFFFFFFFF.toInt())
-            playLabelTv.setTextColor(0xFFFFFFFF.toInt())
+            playIcon.setColor(p.accentInk)
+            playLabelTv.setTextColor(p.accentInk)
+            applySourcePillStyles(p)
             applyFavoriteStyle(lastFav == true, p)
         }
 
         private fun applyFavoriteStyle(favorited: Boolean, p: OemGlassPalette) {
-            val tileRadius = oemDp(context, 12)
+            val tileRadius = oemDp(context, p.buttonRadiusDp)
             if (favorited) {
-                favBtn.background = oemCardBg(
-                    context,
-                    (p.danger and 0x00FFFFFF) or 0x22000000,
-                    (p.danger and 0x00FFFFFF) or 0x99000000.toInt(),
-                    tileRadius,
-                )
+                favBtn.background = oemCardBg(context, p.dangerSoft, p.dangerBorder, tileRadius)
                 favIcon.setIcon(OemIcon.HEART_FILLED)
                 favIcon.setColor(p.danger)
             } else {
@@ -605,11 +740,50 @@ class OemLyricBottomCardsRow(
         }
 
         fun bind(track: TrackInfo?) {
-            val valid = track != null && track.title.isNotBlank()
-            val title = if (valid) track!!.title else "暂无播放"
-            val artist = if (valid) track!!.artist.ifBlank { "未知歌手" } else "点击打开音乐应用"
-            val source = if (valid) MediaSources.labelForPackage(track!!.pkg) else "音乐"
+            val rawTitle = track?.title?.trim().orEmpty()
+            val resolvedTitle = when {
+                track == null -> ""
+                !MediaText.isPlaceholderTrackTitle(rawTitle) -> rawTitle
+                track.playerCurrentLine.isNotBlank() && !MediaText.isPlaceholderTrackTitle(track.playerCurrentLine) ->
+                    track.playerCurrentLine.trim()
+                track.album.isNotBlank() && !MediaText.isPlaceholderTrackTitle(track.album) -> track.album.trim()
+                track.artist.isNotBlank() && !MediaText.isPlaceholderTrackTitle(track.artist) -> track.artist.trim()
+                else -> ""
+            }
+            val valid = track != null && (resolvedTitle.isNotBlank() || track.playing)
+            val title = when {
+                resolvedTitle.isNotBlank() -> resolvedTitle
+                valid -> MediaSources.labelForPackage(track!!.pkg)
+                else -> "暂无播放"
+            }
+            val rawArtist = track?.artist?.trim().orEmpty()
+            val artist = if (valid) {
+                rawArtist.takeIf { it.isNotBlank() && !MediaText.isPlaceholderTrackTitle(it) } ?: "未知歌手"
+            } else {
+                "点击打开音乐或点右上切换音源"
+            }
             val playing = valid && track!!.playing
+
+            if (valid) {
+                val pkg = track!!.pkg
+                val inferredSlot = when {
+                    pkg == "com.android.bluetooth" -> AudioSourceSlot.BLUETOOTH
+                    pkg == EASYPLAY_PKG -> AudioSourceSlot.CARPLAY
+                    else -> AudioSourceSlot.CAR
+                }
+                if (inferredSlot == AudioSourceSlot.CAR) {
+                    val label = shortCarLabelForPkg(pkg)
+                    if (label != null && label != carSourceLabel) {
+                        carSourceLabel = label
+                    }
+                }
+                if (inferredSlot != selectedSlot) {
+                    selectedSlot = inferredSlot
+                    applySourcePillStyles(lastPalette)
+                } else {
+                    pillCar.text = carSourceLabel
+                }
+            }
 
             if (title != lastTitle) {
                 lastTitle = title
@@ -619,15 +793,10 @@ class OemLyricBottomCardsRow(
                 lastArtist = artist
                 artistTv.text = artist
             }
-            if (source != lastSource) {
-                lastSource = source
-                sourcePill.text = source
-            }
             if (playing != lastPlaying) {
                 lastPlaying = playing
                 playIcon.setIcon(if (playing) OemIcon.PAUSE else OemIcon.PLAY)
                 playLabelTv.text = if (playing) "暂停" else "播放"
-                eqBars.setState(playing, if (playing) lastPalette.accent else lastPalette.textSub)
             }
 
             val art = if (valid) track!!.artwork?.takeIf { !it.isRecycled } else null
@@ -661,570 +830,27 @@ class OemLyricBottomCardsRow(
             }
         }
 
+        private fun shortCarLabelForPkg(pkg: String): String? = when (pkg) {
+            "com.tencent.qqmusiccar" -> "QQ音乐"
+            "com.kugou.android.auto" -> "酷狗"
+            "com.netease.cloudmusic.iot" -> "网易云"
+            "cn.kuwo.kwmusiccar", "cn.kuwo.kwmusiccarclone" -> "酷我"
+            "com.luna.music.car" -> "汽水"
+            else -> null
+        }
+
         private fun formatTime(sec: Long): String {
             val s = sec.coerceAtLeast(0L)
-            val m = s / 60L
-            val r = s % 60L
-            return "%02d:%02d".format(m, r)
+            return "%02d:%02d".format(s / 60L, s % 60L)
         }
     }
 
     // =========================================================================
-    // 2. 快捷车控迷你卡片（动态渲染 1~4 项用户自定义一键车控，长按可自定义）
-    // =========================================================================
-
-    private inner class CompactQuickControlMiniCard(ctx: Context) : LinearLayout(ctx) {
-        private val headerBadge = OemHeaderBadge(ctx, OemIcon.CAR, sizeDp = 26, iconDp = 15)
-        private val titleTv = oemText(ctx, "快捷车控", 17f, bold = true)
-        private val hvacPill = oemText(ctx, "空调已关", 12f, bold = true).apply {
-            maxLines = 1
-            setPadding(oemDpInt(ctx, 8), oemDpInt(ctx, 3), oemDpInt(ctx, 8), oemDpInt(ctx, 3))
-        }
-        private val tilesContainer = LinearLayout(ctx).apply {
-            orientation = VERTICAL
-        }
-
-        private var lastPalette: OemGlassPalette = OemGlassPalette.of(night)
-        private var lastState: HvacState = HvacState()
-        private var lastVehicleInfo: VehicleInfo = VehicleInfo()
-        private var lastIssOn: Boolean? = null
-        private var lastAmbientOn: Boolean = prefs.ambientEnabled
-        private var lastHotspotOn: Boolean = HotspotController.isEnablingOrEnabled(ctx)
-        private var lastHvacText: String? = null
-        private var lastHvacOn: Boolean? = null
-        private var configuredIds: List<String> = emptyList()
-        private val activeTiles = LinkedHashMap<String, DynamicControlTile>()
-
-        init {
-            orientation = VERTICAL
-            val padH = oemDpInt(ctx, 16)
-            val padV = oemDpInt(ctx, 12)
-            setPadding(padH, padV, padH, padV)
-
-            val header = LinearLayout(ctx).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            header.addView(headerBadge)
-            header.addView(titleTv, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(ctx, 8) })
-            header.addView(hvacPill, LayoutParams(-2, -2))
-            addView(header, LayoutParams(-1, -2))
-
-            addView(tilesContainer, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(ctx, 10) })
-        }
-
-        fun applyPalette(p: OemGlassPalette) {
-            lastPalette = p
-            background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
-            headerBadge.applyPalette(p)
-            titleTv.setTextColor(p.textMain)
-            lastHvacOn = null
-            bindAll(force = true)
-        }
-
-        fun refreshControls(force: Boolean = false) {
-            val ids = SceneQuickControls.normalize(SceneQuickControls.PrefsStore(prefs).load())
-            lastAmbientOn = prefs.ambientEnabled
-            lastHotspotOn = HotspotController.isEnablingOrEnabled(context)
-            if (!force && ids == configuredIds && activeTiles.size == ids.size) {
-                bindAll(force = false)
-                return
-            }
-            configuredIds = ids
-            tilesContainer.removeAllViews()
-            activeTiles.clear()
-
-            val gap = oemDpInt(context, 8)
-            val rows: List<List<String>> = when (ids.size) {
-                1 -> listOf(ids)
-                2 -> listOf(listOf(ids[0]), listOf(ids[1]))
-                3 -> listOf(listOf(ids[0], ids[1]), listOf(ids[2]))
-                else -> listOf(ids.subList(0, 2), ids.subList(2, minOf(4, ids.size)))
-            }
-
-            rows.forEachIndexed { rowIdx, rowIds ->
-                val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-                rowIds.forEachIndexed { colIdx, id ->
-                    val tile = DynamicControlTile(context, id) { onQuickControl(id) }
-                    activeTiles[id] = tile
-                    row.addView(
-                        tile,
-                        LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                            if (colIdx > 0) leftMargin = gap
-                        },
-                    )
-                }
-                tilesContainer.addView(
-                    row,
-                    LayoutParams(-1, 0, 1f).apply {
-                        if (rowIdx > 0) topMargin = gap
-                    },
-                )
-            }
-            bindAll(force = true)
-        }
-
-        fun bindHvac(state: HvacState) {
-            lastState = state
-            bindAll(force = false)
-        }
-
-        fun bindVehicleInfo(info: VehicleInfo) {
-            lastVehicleInfo = info
-            bindAll(force = false)
-        }
-
-        fun bindExtras(issOn: Boolean?, ambientOn: Boolean?, hotspotOn: Boolean?) {
-            if (issOn != null) lastIssOn = issOn
-            if (ambientOn != null) lastAmbientOn = ambientOn
-            if (hotspotOn != null) lastHotspotOn = hotspotOn
-            bindAll(force = false)
-        }
-
-        private fun bindAll(force: Boolean) {
-            val p = lastPalette
-            val state = lastState
-            val hvacOn = state.power
-            val hvacLabel = if (hvacOn) {
-                val t = if (state.tempDriver in 15f..35f) "%.1f°".format(state.tempDriver) else "已开启"
-                val tag = when {
-                    state.auto -> " AUTO"
-                    state.ac -> " A/C"
-                    else -> ""
-                }
-                "$t$tag"
-            } else {
-                "空调已关"
-            }
-            if (force || hvacLabel != lastHvacText) {
-                lastHvacText = hvacLabel
-                hvacPill.text = hvacLabel
-            }
-            if (force || hvacOn != lastHvacOn) {
-                lastHvacOn = hvacOn
-                if (hvacOn) {
-                    hvacPill.setTextColor(p.accent)
-                    hvacPill.background = oemPillBg(p.accentSoft, oemDp(context, 10))
-                } else {
-                    hvacPill.setTextColor(p.textSub)
-                    hvacPill.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
-                }
-            }
-            for ((id, tile) in activeTiles) {
-                tile.bind(resolveControlVisual(id), p, force)
-            }
-        }
-
-        private fun resolveControlVisual(id: String): ControlTileState {
-            val s = lastState
-            val info = lastVehicleInfo
-            val defLabel = SceneQuickControls.defOf(id)?.label ?: id
-            return when (id) {
-                SceneQuickControls.SEAT_HEAT_DRIVER -> ControlTileState(
-                    icon = OemIcon.SEAT_HEAT,
-                    label = defLabel,
-                    active = s.seatHeatDriver > 0,
-                    level = s.seatHeatDriver.coerceIn(0, 3),
-                    tone = TileTone.WARM,
-                )
-                SceneQuickControls.SEAT_VENT_DRIVER -> ControlTileState(
-                    icon = OemIcon.SEAT_VENT,
-                    label = defLabel,
-                    active = s.seatVentDriver > 0,
-                    level = s.seatVentDriver.coerceIn(0, 3),
-                    tone = TileTone.COOL,
-                )
-                SceneQuickControls.SEAT_HEAT_PASSENGER -> ControlTileState(
-                    icon = OemIcon.SEAT_HEAT,
-                    label = defLabel,
-                    active = s.seatHeatPassenger > 0,
-                    level = s.seatHeatPassenger.coerceIn(0, 3),
-                    tone = TileTone.WARM,
-                )
-                SceneQuickControls.SEAT_VENT_PASSENGER -> ControlTileState(
-                    icon = OemIcon.SEAT_VENT,
-                    label = defLabel,
-                    active = s.seatVentPassenger > 0,
-                    level = s.seatVentPassenger.coerceIn(0, 3),
-                    tone = TileTone.COOL,
-                )
-                SceneQuickControls.MAX_FAN -> ControlTileState(
-                    icon = OemIcon.WIND,
-                    label = defLabel,
-                    active = s.power && s.fanLevel >= 7,
-                    tone = TileTone.COOL,
-                )
-                SceneQuickControls.HVAC_POWER -> ControlTileState(
-                    icon = OemIcon.BOLT,
-                    label = defLabel,
-                    active = s.power,
-                    tone = TileTone.ACCENT,
-                )
-                SceneQuickControls.HVAC_AC -> ControlTileState(
-                    icon = OemIcon.SNOWFLAKE,
-                    label = defLabel,
-                    active = s.ac,
-                    tone = TileTone.ACCENT,
-                )
-                SceneQuickControls.HVAC_AUTO -> ControlTileState(
-                    icon = OemIcon.GAUGE,
-                    label = defLabel,
-                    active = s.auto,
-                    tone = TileTone.ACCENT,
-                )
-                SceneQuickControls.HVAC_CIRC -> {
-                    val inner = s.circulation == 0
-                    ControlTileState(
-                        icon = OemIcon.CIRCULATION,
-                        label = if (inner) "内循环" else "外循环",
-                        active = inner,
-                        tone = TileTone.ACCENT,
-                    )
-                }
-                SceneQuickControls.DEFROST_FRONT -> ControlTileState(
-                    icon = OemIcon.DEFROST_FRONT,
-                    label = defLabel,
-                    active = s.defrostFront,
-                    tone = TileTone.WARM,
-                )
-                SceneQuickControls.DEFROST_REAR -> ControlTileState(
-                    icon = OemIcon.DEFROST_REAR,
-                    label = defLabel,
-                    active = s.defrostRear,
-                    tone = TileTone.WARM,
-                )
-                SceneQuickControls.HVAC_SYNC -> ControlTileState(
-                    icon = OemIcon.REFRESH,
-                    label = defLabel,
-                    active = s.tempSynced,
-                    tone = TileTone.ACCENT,
-                )
-                SceneQuickControls.WINDOWS_CLOSE -> ControlTileState(
-                    icon = OemIcon.WINDOW_UP,
-                    label = defLabel,
-                    active = info.windowsAllClosed == true,
-                    tone = TileTone.ACCENT,
-                )
-                SceneQuickControls.WINDOWS_OPEN -> ControlTileState(
-                    icon = OemIcon.WINDOW_DOWN,
-                    label = defLabel,
-                    active = info.windowsAllClosed == false || info.windowsOpen?.any { it } == true,
-                    tone = TileTone.COOL,
-                )
-                SceneQuickControls.ISS_TOGGLE -> ControlTileState(
-                    icon = OemIcon.BOLT,
-                    label = defLabel,
-                    active = lastIssOn == true,
-                    tone = TileTone.WARM,
-                )
-                SceneQuickControls.DRIVE_MODE_CYCLE -> {
-                    val mode = info.driveModeLabel?.takeIf { it.isNotBlank() }
-                    ControlTileState(
-                        icon = OemIcon.CAR,
-                        label = mode ?: defLabel,
-                        active = mode != null,
-                        tone = TileTone.ACCENT,
-                    )
-                }
-                SceneQuickControls.AMBIENT_TOGGLE -> ControlTileState(
-                    icon = OemIcon.SUN_MOON,
-                    label = defLabel,
-                    active = lastAmbientOn,
-                    tone = TileTone.ACCENT,
-                )
-                SceneQuickControls.HOTSPOT_TOGGLE -> ControlTileState(
-                    icon = OemIcon.PIN,
-                    label = defLabel,
-                    active = lastHotspotOn,
-                    tone = TileTone.ACCENT,
-                )
-                else -> ControlTileState(
-                    icon = OemIcon.CAR,
-                    label = defLabel,
-                    active = false,
-                    tone = TileTone.ACCENT,
-                )
-            }
-        }
-    }
-
-    private enum class TileTone { ACCENT, WARM, COOL }
-
-    private data class ControlTileState(
-        val icon: OemIcon,
-        val label: String,
-        val active: Boolean,
-        val level: Int = -1,
-        val tone: TileTone = TileTone.ACCENT,
-    )
-
-    private inner class DynamicControlTile(
-        ctx: Context,
-        controlId: String,
-        onClick: () -> Unit,
-    ) : LinearLayout(ctx) {
-        private val hasLevels = SceneQuickControls.defOf(controlId)?.hasLevels == true
-        private val iconView = OemIconView(ctx, OemIcon.CAR)
-        private val labelTv = oemText(ctx, SceneQuickControls.defOf(controlId)?.label ?: controlId, 14f, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        private val dotsView = if (hasLevels) OemSeatDotsView(ctx) else null
-        private var lastKey: String = ""
-
-        init {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val padH = oemDpInt(ctx, 10)
-            val padV = oemDpInt(ctx, 6)
-            setPadding(padH, padV, padH, padV)
-            isClickable = true
-            setOnClickListener { onClick() }
-
-            val iSz = oemDpInt(ctx, 20)
-            addView(iconView, LayoutParams(iSz, iSz))
-            addView(
-                labelTv,
-                LayoutParams(0, -2, 1f).apply {
-                    leftMargin = oemDpInt(ctx, 6)
-                    if (hasLevels) rightMargin = oemDpInt(ctx, 4)
-                },
-            )
-            if (dotsView != null) {
-                addView(dotsView, LayoutParams(oemDpInt(ctx, 30), oemDpInt(ctx, 10)))
-            }
-        }
-
-        fun bind(st: ControlTileState, p: OemGlassPalette, force: Boolean) {
-            val key = "${st.icon.ordinal}:${st.label}:${st.active}:${st.level}:${st.tone.ordinal}"
-            if (!force && key == lastKey) return
-            lastKey = key
-
-            iconView.setIcon(st.icon)
-            labelTv.text = st.label
-
-            val fg = when (st.tone) {
-                TileTone.WARM -> p.warm
-                TileTone.COOL -> p.cool
-                TileTone.ACCENT -> p.accent
-            }
-            val bg = when (st.tone) {
-                TileTone.WARM -> p.warmSoft
-                TileTone.COOL -> p.coolSoft
-                TileTone.ACCENT -> p.accentSoft
-            }
-            val bd = when (st.tone) {
-                TileTone.WARM -> p.warmBorder
-                TileTone.COOL -> p.coolBorder
-                TileTone.ACCENT -> p.accentBorder
-            }
-
-            if (st.active) {
-                background = oemCardBg(context, bg, bd, oemDp(context, 12))
-                iconView.setColor(fg)
-                labelTv.setTextColor(fg)
-                dotsView?.setState(st.level.coerceIn(0, 3), fg, (fg and 0x00FFFFFF) or 0x40000000)
-            } else {
-                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
-                iconView.setColor(p.textSub)
-                labelTv.setTextColor(p.textMain)
-                dotsView?.setState(0, p.textSub, (p.textSub and 0x00FFFFFF) or 0x35000000)
-            }
-        }
-    }
-
-    // =========================================================================
-    // 3. 续航与车况迷你卡片
-    // =========================================================================
-
-    private inner class CompactRangeStatusMiniCard(ctx: Context) : LinearLayout(ctx) {
-        private val headerBadge = OemHeaderBadge(ctx, OemIcon.FUEL, sizeDp = 26, iconDp = 15)
-        private val titleTv = oemText(ctx, "续航与车况", 17f, bold = true)
-        private val statusPill = oemText(ctx, "正常", 12f, bold = true).apply {
-            maxLines = 1
-            setPadding(oemDpInt(ctx, 8), oemDpInt(ctx, 3), oemDpInt(ctx, 8), oemDpInt(ctx, 3))
-        }
-
-        private val rangeNumTv = oemText(ctx, "--", 30f, bold = true)
-        private val rangeUnitTv = oemText(ctx, " km", 14f, bold = true)
-        private val fuelTv = oemText(ctx, "油量 --%", 13f, bold = true)
-        private val fuelBar = OemPillProgressBar(ctx).apply { max = 100 }
-
-        private val tireChip = LinearLayout(ctx)
-        private val tireIcon = OemIconView(ctx, OemIcon.TIRE)
-        private val tireTv = oemText(ctx, "胎压 --", 12f, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-
-        private val doorChip = LinearLayout(ctx)
-        private val doorIcon = OemIconView(ctx, OemIcon.CHECK)
-        private val doorTv = oemText(ctx, "四门已关", 12f, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-
-        private var lastPalette: OemGlassPalette = OemGlassPalette.of(night)
-        private var lastInfo: VehicleInfo = VehicleInfo()
-        private var lastRenderKey: String = ""
-
-        init {
-            orientation = VERTICAL
-            val padH = oemDpInt(ctx, 16)
-            val padV = oemDpInt(ctx, 12)
-            setPadding(padH, padV, padH, padV)
-            isClickable = true
-            setOnClickListener { onOpenVehicleDetail() }
-
-            val header = LinearLayout(ctx).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            header.addView(headerBadge)
-            header.addView(titleTv, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(ctx, 8) })
-            header.addView(statusPill, LayoutParams(-2, -2))
-            addView(header, LayoutParams(-1, -2))
-
-            val rangeRow = LinearLayout(ctx).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.BOTTOM
-            }
-            rangeRow.addView(rangeNumTv, LayoutParams(-2, -2))
-            rangeRow.addView(
-                rangeUnitTv,
-                LayoutParams(-2, -2).apply { bottomMargin = oemDpInt(ctx, 3) },
-            )
-            rangeRow.addView(View(ctx), LayoutParams(0, 1, 1f))
-            rangeRow.addView(
-                fuelTv,
-                LayoutParams(-2, -2).apply { bottomMargin = oemDpInt(ctx, 4) },
-            )
-            addView(rangeRow, LayoutParams(-1, -2).apply { topMargin = oemDpInt(ctx, 8) })
-
-            addView(fuelBar, LayoutParams(-1, oemDpInt(ctx, 6)).apply { topMargin = oemDpInt(ctx, 6) })
-
-            val chipsRow = LinearLayout(ctx).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val iconSz = oemDpInt(ctx, 15)
-            val chipPadH = oemDpInt(ctx, 10)
-            val chipPadV = oemDpInt(ctx, 6)
-
-            tireChip.apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(chipPadH, chipPadV, chipPadH, chipPadV)
-                addView(tireIcon, LayoutParams(iconSz, iconSz))
-                addView(tireTv, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(ctx, 6) })
-            }
-            doorChip.apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(chipPadH, chipPadV, chipPadH, chipPadV)
-                addView(doorIcon, LayoutParams(iconSz, iconSz))
-                addView(doorTv, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(ctx, 6) })
-            }
-
-            chipsRow.addView(tireChip, LayoutParams(0, -2, 1f))
-            chipsRow.addView(
-                doorChip,
-                LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(ctx, 8) },
-            )
-            addView(chipsRow, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(ctx, 10) })
-        }
-
-        fun applyPalette(p: OemGlassPalette) {
-            lastPalette = p
-            background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
-            headerBadge.applyPalette(p)
-            titleTv.setTextColor(p.textMain)
-            rangeNumTv.setTextColor(p.accent)
-            rangeUnitTv.setTextColor(p.textSub)
-            fuelTv.setTextColor(p.textSub)
-            lastRenderKey = ""
-            bind(lastInfo)
-        }
-
-        fun bind(info: VehicleInfo) {
-            lastInfo = info
-            val p = lastPalette
-            val rangeVal = info.rangeKm.takeIf { it >= 0 }
-            val fuelPct = info.fuelPercent?.coerceIn(0, 100)
-                ?: rangeVal?.let { ((it / 600f) * 100f).roundToInt().coerceIn(5, 100) }
-                ?: 0
-            val validTires = info.tires.filter { !it.isNaN() && it > 50f && it < 500f }
-            val avgTire = if (validTires.isNotEmpty()) validTires.average().roundToInt() else -1
-            val tireWarn = validTires.any { it < 190f || it > 300f }
-            val doorsOpen = info.doorsAllClosed == false ||
-                info.doorsClosed?.any { it == false } == true ||
-                info.trunkClosed == false ||
-                info.hoodClosed == false
-            val lowFuel = (info.fuelPercent != null && info.fuelPercent <= 15) ||
-                (rangeVal != null && rangeVal in 0..50)
-            val hasAlert = tireWarn || doorsOpen || lowFuel
-
-            val key = "$rangeVal:$fuelPct:$avgTire:$tireWarn:$doorsOpen:$lowFuel:${info.fuelPercent != null}"
-            if (key == lastRenderKey) return
-            lastRenderKey = key
-
-            rangeNumTv.text = rangeVal?.toString() ?: "--"
-            fuelTv.text = if (info.fuelPercent != null) "油量 ${info.fuelPercent}%" else "估算 ${fuelPct}%"
-            val barColor = if (lowFuel) p.warm else p.accent
-            fuelBar.setColors(p.divider, barColor)
-            fuelBar.progress = fuelPct
-
-            if (hasAlert) {
-                statusPill.text = "告警"
-                statusPill.setTextColor(p.danger)
-                statusPill.background = oemPillBg((p.danger and 0x00FFFFFF) or 0x26000000, oemDp(context, 10))
-            } else {
-                statusPill.text = "正常"
-                statusPill.setTextColor(p.accent)
-                statusPill.background = oemPillBg(p.accentSoft, oemDp(context, 10))
-            }
-
-            tireTv.text = if (avgTire > 0) "胎压 ${avgTire} kPa" else "胎压 --"
-            if (tireWarn) {
-                tireChip.background = oemCardBg(
-                    context,
-                    (p.danger and 0x00FFFFFF) or 0x22000000,
-                    (p.danger and 0x00FFFFFF) or 0x99000000.toInt(),
-                    oemDp(context, 10),
-                )
-                tireIcon.setColor(p.danger)
-                tireTv.setTextColor(p.danger)
-            } else {
-                tireChip.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
-                tireIcon.setColor(p.accent)
-                tireTv.setTextColor(p.textMain)
-            }
-
-            if (doorsOpen) {
-                doorTv.text = "车门未关"
-                doorChip.background = oemCardBg(context, p.warmSoft, p.warmBorder, oemDp(context, 10))
-                doorIcon.setColor(p.warm)
-                doorTv.setTextColor(p.warm)
-            } else {
-                doorTv.text = "四门已关"
-                doorChip.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
-                doorIcon.setColor(p.accent)
-                doorTv.setTextColor(p.textMain)
-            }
-        }
-    }
-
-    // =========================================================================
-    // 4. 快捷应用迷你卡片（1×4 横向图标直达，长按自定义槽位）
+    // 3. 右侧快捷应用卡片（权重 1 · 纯文字标题无计数角标 · 1×4 应用直达，长按编辑）
     // =========================================================================
 
     private inner class CompactQuickAppsMiniCard(ctx: Context) : LinearLayout(ctx) {
-        private val headerBadge = OemHeaderBadge(ctx, OemIcon.APPS_GRID, sizeDp = 26, iconDp = 15)
-        private val titleTv = oemText(ctx, "快捷应用", 17f, bold = true)
-        private val countPill = oemText(ctx, "4 项", 12f, bold = true).apply {
-            maxLines = 1
-            setPadding(oemDpInt(ctx, 8), oemDpInt(ctx, 3), oemDpInt(ctx, 8), oemDpInt(ctx, 3))
-        }
+        private val titleTv = oemText(ctx, "快捷应用", 21f, bold = true)
         private val appsRow = LinearLayout(ctx).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1235,29 +861,30 @@ class OemLyricBottomCardsRow(
 
         init {
             orientation = VERTICAL
-            val padH = oemDpInt(ctx, 16)
-            val padV = oemDpInt(ctx, 12)
+            val padH = oemDpInt(ctx, 18)
+            val padV = oemDpInt(ctx, 14)
             setPadding(padH, padV, padH, padV)
 
-            val header = LinearLayout(ctx).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+            isLongClickable = true
+            setOnLongClickListener {
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onEditQuickApps()
+                true
             }
-            header.addView(headerBadge)
-            header.addView(titleTv, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(ctx, 8) })
-            header.addView(countPill, LayoutParams(-2, -2))
-            addView(header, LayoutParams(-1, -2))
 
-            addView(appsRow, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(ctx, 10) })
+            titleTv.setOnLongClickListener {
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onEditQuickApps()
+                true
+            }
+            addView(titleTv, LayoutParams(-1, -2))
+            addView(appsRow, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(ctx, 12) })
         }
 
         fun applyPalette(p: OemGlassPalette) {
             lastPalette = p
-            background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
-            headerBadge.applyPalette(p)
+            background = oemSurfaceBg(context, p)
             titleTv.setTextColor(p.textMain)
-            countPill.setTextColor(p.textSub)
-            countPill.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
             refreshApps(force = true)
         }
 
@@ -1265,58 +892,83 @@ class OemLyricBottomCardsRow(
             val slots = resolveSlots()
             if (!force && slots == lastSlots && appsRow.childCount == slots.size) return
             lastSlots = slots
-            val filledCount = slots.count { it.isNotEmpty() }
-            countPill.text = "$filledCount 项"
             appsRow.removeAllViews()
 
             val p = lastPalette
             val pm = context.packageManager
             val gap = oemDpInt(context, 8)
-            val iconSz = oemDpInt(context, 52)
+            val iconSz = oemDpInt(context, 62)
             val iconInnerPad = oemDpInt(context, 6)
-            val tileBg = if (night) 0x26FFFFFF else 0x120F172A
+            val tileBg = if (night) 0x22FFFFFF else 0x100F172A
 
             slots.forEachIndexed { idx, pkg ->
                 val cell = LinearLayout(context).apply {
                     orientation = VERTICAL
                     gravity = Gravity.CENTER
                     isClickable = true
+                    isLongClickable = true
+                    oemAttachTactilePress(this)
+                    setOnLongClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        onEditQuickApps()
+                        true
+                    }
                 }
+                val iconR = oemDp(context, p.buttonRadiusDp)
                 if (pkg.isNotEmpty()) {
-                    val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
-                    val icon = runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
-                    val label = runCatching { appInfo?.let { pm.getApplicationLabel(it).toString() } }
-                        .getOrNull().orEmpty().ifBlank { pkg.substringAfterLast('.') }
-
                     cell.setOnClickListener { onLaunchApp(pkg) }
+                    if (SceneQuickApps.isVirtualShortcut(pkg)) {
+                        val iconFrame = FrameLayout(context).apply {
+                            background = oemCardBg(context, p.softBg, p.border, iconR)
+                            addView(
+                                oemText(context, "BT", 22f, bold = true).apply {
+                                    setTextColor(p.accent)
+                                    gravity = Gravity.CENTER
+                                },
+                                FrameLayout.LayoutParams(-1, -1),
+                            )
+                        }
+                        val nameTv = oemText(context, SceneQuickApps.virtualLabel(pkg), 17f, bold = false).apply {
+                            setTextColor(p.textMain)
+                            gravity = Gravity.CENTER
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        }
+                        cell.addView(iconFrame, LayoutParams(iconSz, iconSz))
+                        cell.addView(nameTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 8) })
+                    } else {
+                        val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
+                        val icon = runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
+                        val label = runCatching { appInfo?.let { pm.getApplicationLabel(it).toString() } }
+                            .getOrNull().orEmpty().ifBlank { pkg.substringAfterLast('.') }
 
-                    val iconFrame = FrameLayout(context).apply {
-                        background = oemPillBg(tileBg, oemDp(context, 14))
-                        clipToOutline = true
-                        setPadding(iconInnerPad, iconInnerPad, iconInnerPad, iconInnerPad)
-                        addView(
-                            ImageView(context).apply {
-                                setImageDrawable(icon)
-                                scaleType = ImageView.ScaleType.FIT_CENTER
-                            },
-                            FrameLayout.LayoutParams(-1, -1),
-                        )
+                        val iconFrame = FrameLayout(context).apply {
+                            background = oemPillBg(tileBg, iconR)
+                            clipToOutline = true
+                            setPadding(iconInnerPad, iconInnerPad, iconInnerPad, iconInnerPad)
+                            addView(
+                                ImageView(context).apply {
+                                    setImageDrawable(icon)
+                                    scaleType = ImageView.ScaleType.FIT_CENTER
+                                },
+                                FrameLayout.LayoutParams(-1, -1),
+                            )
+                        }
+                        val nameTv = oemText(context, label, 17f, bold = false).apply {
+                            setTextColor(p.textMain)
+                            gravity = Gravity.CENTER
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        }
+                        cell.addView(iconFrame, LayoutParams(iconSz, iconSz))
+                        cell.addView(nameTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 8) })
                     }
-                    val nameTv = oemText(context, label, 13f, bold = false).apply {
-                        setTextColor(p.textMain)
-                        gravity = Gravity.CENTER
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    }
-                    cell.addView(iconFrame, LayoutParams(iconSz, iconSz))
-                    cell.addView(nameTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 6) })
                 } else {
-                    // 用户已自定义但留空的槽位：虚线框 +「添加」，点击直达配置面板
                     cell.setOnClickListener { onEditQuickApps() }
                     val dashed = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         setColor(0x00000000)
-                        cornerRadius = oemDp(context, 14)
+                        cornerRadius = iconR
                         setStroke(
                             oemDpInt(context, 1).coerceAtLeast(1),
                             p.border,
@@ -1327,20 +979,20 @@ class OemLyricBottomCardsRow(
                     val plusFrame = FrameLayout(context).apply {
                         background = dashed
                         addView(
-                            oemText(context, "+", 22f, bold = false).apply {
+                            oemText(context, "+", 24f, bold = false).apply {
                                 setTextColor(p.textSub)
                                 gravity = Gravity.CENTER
                             },
                             FrameLayout.LayoutParams(-1, -1),
                         )
                     }
-                    val addTv = oemText(context, "添加", 13f, bold = false).apply {
+                    val addTv = oemText(context, "添加", 17f, bold = false).apply {
                         setTextColor(p.textSub)
                         gravity = Gravity.CENTER
                         maxLines = 1
                     }
                     cell.addView(plusFrame, LayoutParams(iconSz, iconSz))
-                    cell.addView(addTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 6) })
+                    cell.addView(addTv, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 8) })
                 }
 
                 appsRow.addView(
@@ -1357,7 +1009,12 @@ class OemLyricBottomCardsRow(
             if (store.isConfigured()) {
                 val pm = context.packageManager
                 return SceneQuickApps.normalize(store.load()).map { pkg ->
-                    if (pkg.isNotEmpty() && pm.getLaunchIntentForPackage(pkg) != null) pkg else ""
+                    when {
+                        pkg.isEmpty() -> ""
+                        SceneQuickApps.isVirtualShortcut(pkg) -> pkg
+                        pm.getLaunchIntentForPackage(pkg) != null -> pkg
+                        else -> ""
+                    }
                 }
             }
             val defaults = resolveDefaultApps(context, SceneQuickApps.SLOTS)
@@ -1366,65 +1023,46 @@ class OemLyricBottomCardsRow(
     }
 
     companion object {
-        const val CARD_MEDIA = "media"
-        const val CARD_CONTROL = "control"
-        const val CARD_RANGE = "range"
-        const val CARD_APPS = "apps"
+        const val EASYPLAY_PKG = "com.shihab.diplay.legacy"
 
-        const val PREF_KEY_CARD_ORDER = "oem_lyric_bottom_cards_order_v1"
-        private const val LONG_PRESS_MS = 450L
-
-        val DEFAULT_ORDER: List<String> = listOf(CARD_MEDIA, CARD_CONTROL, CARD_RANGE, CARD_APPS)
-
-        fun parseCardOrder(csv: String?): List<String> {
-            if (csv.isNullOrBlank()) return DEFAULT_ORDER
-            return normalizeCardOrder(csv.split(','))
-        }
-
-        fun normalizeCardOrder(raw: List<String>): List<String> {
-            val out = LinkedHashSet<String>(DEFAULT_ORDER.size)
-            for (item in raw) {
-                val id = item.trim()
-                if (id in DEFAULT_ORDER) out.add(id)
-            }
-            for (id in DEFAULT_ORDER) {
-                if (id !in out) out.add(id)
-            }
-            return out.toList()
-        }
-
-        /** 解析未自定义时的默认快捷应用列表，供卡片与编辑弹窗共用（所见即所得）。 */
+        /**
+         * 解析未自定义时的默认快捷应用（4 槽位：高德地图、QQ音乐/音乐、EasyPlay、蓝牙设置），
+         * 供桌面卡片与编辑弹窗共用（所见即所得）。
+         */
         fun resolveDefaultApps(context: Context, limit: Int = SceneQuickApps.SLOTS): List<String> {
             val pm = context.packageManager
             val result = ArrayList<String>(limit)
-            val preferred = listOf(
-                "com.autonavi.amapauto",
-                "com.autonavi.amapautp.yh",
-                "com.tencent.qqmusiccar",
-                "com.netease.cloudmusic.iot",
-                "com.uestcit.jimu.music",
+            fun tryPickFirst(vararg candidates: String) {
+                if (result.size >= limit) return
+                for (pkg in candidates) {
+                    if (pkg in result) return
+                    if (SceneQuickApps.isVirtualShortcut(pkg) || pm.getLaunchIntentForPackage(pkg) != null) {
+                        result.add(pkg)
+                        return
+                    }
+                }
+            }
+
+            // 1. 高德地图
+            tryPickFirst("com.autonavi.amapauto", "com.autonavi.amapautp.yh", "com.autonavi.amapautolite")
+            // 2. 车机音乐（优先 QQ音乐 → 酷狗 → 网易云）
+            tryPickFirst("com.tencent.qqmusiccar", "com.kugou.android.auto", "com.netease.cloudmusic.iot")
+            // 3. EasyPlay（CarPlay 投屏）
+            tryPickFirst(EASYPLAY_PKG)
+            // 4. 蓝牙设置（虚拟快捷入口）
+            tryPickFirst(SceneQuickApps.SHORTCUT_BLUETOOTH)
+
+            // 兜底补齐
+            val extras = listOf(
+                "com.kugou.android.auto",
                 "com.ximalaya.ting.android.car",
                 "com.ecarx.mycar",
                 "com.ecarx.settings",
-                "com.android.settings",
             )
-            for (pkg in preferred) {
+            for (pkg in extras) {
                 if (result.size >= limit) break
                 if (pkg !in result && pm.getLaunchIntentForPackage(pkg) != null) {
                     result.add(pkg)
-                }
-            }
-            if (result.size < limit) {
-                runCatching {
-                    val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                    val resolved = pm.queryIntentActivities(mainIntent, 0)
-                    for (ri in resolved) {
-                        if (result.size >= limit) break
-                        val pkg = ri.activityInfo?.packageName ?: continue
-                        if (pkg != context.packageName && pkg !in result) {
-                            result.add(pkg)
-                        }
-                    }
                 }
             }
             return result.take(limit)

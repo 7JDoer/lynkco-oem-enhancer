@@ -84,7 +84,7 @@ object PlayerLyric {
      * 这就是「网易云没歌词」的真因。详见 [NeteaseSessionLyric]。
      */
     val METADATA_LYRIC_KEYS: List<String> = listOf(
-        "lyric", "lyrics", "lrc", "lyric_text", "current_lyric", "caption", "subtitles",
+        "lyric", "lyrics", "LYRICS", "LYRIC", "lrc", "lyric_text", "current_lyric", "caption", "subtitles",
         NeteaseSessionLyric.LYRIC_METADATA_KEY,
     )
 

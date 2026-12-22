@@ -20,15 +20,14 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * 在线壁纸资源库（Cloudflare R2：`cardesk/wallpapers.json`）。
+ * 在线壁纸资源库（自建 HTTPS：`ota.jdoer.com/cardesk/wallpapers.json`）。
  *
- * 与 [ApkStore] 共用同一个 R2 域名（`file.chuxi.bid`）和 [FileDownload] 校验下载链路：
- * - 支持静态壁纸（下载后走 [CustomWallpaper.importFromFile] 裁切落盘）
- * - 支持动态/视频壁纸（下载后先做 [VideoSpec.inspect] 校验，再走 [VideoWallpaper.importFromFile] 落盘，支持日间/夜间两档）
+ * 仅提供静态高清壁纸（含严选 1920×1080 座舱壁纸与历史静态壁纸全量镜像，已移除耗内存的动态视频壁纸）：
+ * 下载后走 [CustomWallpaper.importFromFile] 裁切落盘，并保留源文件在 `Download/CarDesk/wallpapers/` 方便离线复用。
  */
 object WallpaperStore {
 
-    const val HOST = ApkStore.HOST
+    const val HOST = "ota.jdoer.com"
     const val INDEX_PATH = "cardesk/wallpapers.json"
     const val INDEX_URL = "https://$HOST/$INDEX_PATH"
     const val ROOT_URL = "https://$HOST/"
@@ -112,10 +111,13 @@ object WallpaperStore {
             }
             val text = conn.inputStream.bufferedReader().use { it.readText() }
             conn.disconnect()
-            val index = WallpaperIndex.parse(text, ROOT_URL)
+            val rawIndex = WallpaperIndex.parse(text, ROOT_URL)
+            // 仅保留静态高清壁纸（4GB E03 车机已移除耗内存的动态视频壁纸）
+            val index = rawIndex.copy(items = rawIndex.items.filter { it.kind == WallpaperKind.STATIC })
             Logx.i(
                 LogTags.SETTING,
                 "在线壁纸清单已拉取",
+                "host" to HOST,
                 "count" to index.items.size,
                 "updatedAt" to index.updatedAt,
             )

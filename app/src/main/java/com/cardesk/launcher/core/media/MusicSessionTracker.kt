@@ -696,9 +696,16 @@ class MusicSessionTracker private constructor() {
         main.postDelayed(periodicRescan, RESCAN_MS)
         // 按设置页开关决定要不要接原车 MediaCenter（默认关）
         startBridgeIfEnabled()
+        runCatching {
+            val filter = android.content.IntentFilter("com.cardesk.media.VOICE_CMD")
+            (ctx ?: context.applicationContext).registerReceiver(voiceCommandReceiver, filter)
+        }
     }
 
     fun stop() {
+        runCatching {
+            appContext?.unregisterReceiver(voiceCommandReceiver)
+        }
         // 桥必须跟着 tracker 一起停 —— 否则后台线程还在拿 Binder 回调，
         // 用户关了「桥接」却仍被原车方控驱动（且会一直持有服务绑定）。
         if (bridgeEnabled) {
@@ -946,6 +953,40 @@ class MusicSessionTracker private constructor() {
 
     fun isLockedTo(pkg: String?): Boolean = !pkg.isNullOrEmpty() && pkg == lockedPkg
 
+    /**
+     * 静音切换音源辅助：暂停所有正在播放且非 [excludePkg] 的媒体会话（不拉起任何新应用、不抢占 MediaCenter 焦点）。
+     */
+    fun pauseOtherSessions(excludePkg: String? = null) {
+        for (rec in records.values.toList()) {
+            if (excludePkg != null && rec.pkg == excludePkg) continue
+            val st = rec.state?.state ?: rec.controller.playbackState?.state
+            if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                Logx.i(LogTags.MEDIA, "音源切换暂停其他会话", "pkg" to rec.pkg, "exclude" to (excludePkg ?: ""))
+                rec.userPauseRequested = true
+                pauseTransport(rec.controller)
+            }
+        }
+    }
+
+    /** 检查当前是否存在指定包名的活动会话（用于蓝牙等通路探测）。 */
+    fun hasActiveSessionFor(pkg: String): Boolean =
+        records.values.any { it.pkg == pkg }
+
+    /**
+     * 若指定包名已有活动会话且当前未在播放，主动发一次 `transportControls.play()` 恢复播放；
+     * 若已在播放则保持不动，不触发误暂停。返回是否存在目标会话。
+     */
+    fun resumeSessionIfPresent(pkg: String): Boolean {
+        val rec = records.values.firstOrNull { it.pkg == pkg } ?: return false
+        val st = rec.state?.state ?: rec.controller.playbackState?.state
+        if (st != PlaybackState.STATE_PLAYING && st != PlaybackState.STATE_BUFFERING) {
+            rec.userPauseRequested = false
+            runCatching { rec.controller.transportControls.play() }
+            Logx.i(LogTags.MEDIA, "音源切换恢复目标会话播放", "pkg" to pkg, "prevState" to (st ?: -1))
+        }
+        return true
+    }
+
     /** 通知访问权限是否已授予（MusicBridgeService 的启用判断）。 */
     fun hasNotificationAccess(context: Context): Boolean = NotificationAccess.isGranted(context)
 
@@ -1181,6 +1222,10 @@ class MusicSessionTracker private constructor() {
                 )
                 // 播放态按「暂停」处理（本来就停着）
                 applyPlayingUi(false)
+                return
+            }
+            // 已经处于无会话空闲态时不再每 2.5s 重复输出 W/ 警告与重复通知清空
+            if (current == null && selectedTokenKey == null) {
                 return
             }
             // 排障场景：没有选中任何会话 → 界面会显示「暂无播放」，这里要能看到候选清单
@@ -1541,22 +1586,30 @@ class MusicSessionTracker private constructor() {
         val meta = rec?.effectiveMetadata() ?: c.metadata
         val snapshot = metaSnapshot(meta)
         val pkg = c.packageName.orEmpty()
-        val lyricSource = LyricMatch.isLyricTitleSource(pkg)
+        val rawLyricSource = LyricMatch.isLyricTitleSource(pkg)
 
         val last = current
-        val lastTitle = last?.title.orEmpty()
-        val lastArtist = last?.artist.orEmpty()
-        val lastDuration = last?.durationMs ?: 0L
-        val lastMediaId = last?.mediaId.orEmpty()
+        val lastPkg = last?.pkg.orEmpty()
+        val pkgChanged = lastPkg.isNotEmpty() && lastPkg != pkg
+        // 切换音源包名（例如 EasyPlay → 蓝牙）时绝不继承旧音源的歌名/歌手/时长，防止串台卡死在旧标题上。
+        val lastTitle = if (pkgChanged) "" else last?.title.orEmpty()
+        val lastArtist = if (pkgChanged) "" else last?.artist.orEmpty()
+        val lastDuration = if (pkgChanged) 0L else (last?.durationMs ?: 0L)
+        val lastMediaId = if (pkgChanged) "" else last?.mediaId.orEmpty()
+
+        val newDuration = snapshot.durationMs
+        // ≥ 10 分钟的长音频（播客 / 有声书 / 节目）绝不会把滚动歌词塞进 TITLE，直接按原始标题直出。
+        val isLongFormAudio = newDuration >= 10 * 60_000L
+        val lyricSource = rawLyricSource && !isLongFormAudio
 
         val artist = MediaText.resolveArtistName(snapshot, lyricSource).orEmpty()
-        val newDuration = snapshot.durationMs
         val durationChanged = newDuration > 0 && lastDuration > 0 &&
             kotlin.math.abs(newDuration - lastDuration) > 2000
         val artistChanged = artist.isNotEmpty() && lastArtist.isNotEmpty() && artist != lastArtist
         val mediaIdChanged = snapshot.mediaId.isNotEmpty() && lastMediaId.isNotEmpty() &&
             snapshot.mediaId != lastMediaId
         val trackChanged = when {
+            pkgChanged -> true
             durationChanged -> true
             lyricSource -> artistChanged
             else -> mediaIdChanged
@@ -1586,11 +1639,17 @@ class MusicSessionTracker private constructor() {
             title = lastTitle
         }
         if (lyricSource && MediaText.unstableTitle(title) && lastTitle.isNotEmpty()) {
-            // 排障场景：歌名显示成了一句歌词（多见于蓝牙 / USB 这类「歌词型来源」）
-            Logx.i(
-                LogTags.MEDIA, "不稳定标题被过滤",
-                "raw" to title, "use" to lastTitle, "pkg" to pkg,
-            )
+            // 排障场景：歌名显示成了一句歌词（多见于蓝牙 / USB 这类「歌词型来源」）；
+            // 同曲反复回调且 raw == lastTitle 时静默跳过，避免播客/长标题蓝牙播放刷屏。
+            if (title != lastTitle) {
+                Logx.dThrottled(
+                    LogTags.MEDIA,
+                    "unstable-title-$pkg",
+                    15_000L,
+                    "不稳定标题被过滤",
+                    "raw" to title, "use" to lastTitle, "pkg" to pkg,
+                )
+            }
             title = lastTitle
         }
         if (title.isEmpty()) title = lastTitle
@@ -2136,21 +2195,23 @@ class MusicSessionTracker private constructor() {
             val ctx = appContext ?: return
             val kw = query.keyword()
             val target = voiceDefaultTarget(ctx)
+            val isFavorite = query.isFavoritePlay || query.targetPlayType == 1
             Logx.i(
                 LogTags.MEDIA, "语音播放意图",
-                "kw" to kw, "w" to query.targetPlayType, "target" to target,
+                "kw" to kw, "w" to query.targetPlayType, "isFav" to isFavorite, "target" to target,
             )
             if (PlayTarget.isQqTarget(target)) {
                 val wasCold = !isQqWarm()
                 val alreadyPlaying = isQqPlayingNow(target)
-                when (query.targetPlayType) {
-                    1 -> {
-                        val ok = QqBroadcast.sendPage(ctx, PAGE_MY_FAVORITE, directPlay = true)
-                        QqBroadcast.openSendDoor(ctx)
-                        if (ok && (wasCold || !alreadyPlaying)) {
-                            scheduleQqVoiceAutoPlay(ctx, target, page = PAGE_MY_FAVORITE, keyword = "", wasCold = wasCold)
-                        }
+                if (isFavorite) {
+                    val ok = QqBroadcast.sendPage(ctx, PAGE_MY_FAVORITE, directPlay = true)
+                    QqBroadcast.openSendDoor(ctx)
+                    if (ok && (wasCold || !alreadyPlaying)) {
+                        scheduleQqVoiceAutoPlay(ctx, target, page = PAGE_MY_FAVORITE, keyword = "", wasCold = wasCold)
                     }
+                    return
+                }
+                when (query.targetPlayType) {
                     2 -> {
                         val ok = QqBroadcast.sendPage(ctx, PAGE_MUSIC_HALL, directPlay = true)
                         QqBroadcast.openSendDoor(ctx)
@@ -2169,9 +2230,9 @@ class MusicSessionTracker private constructor() {
                     }
                 }
             } else if (JimuMediaSource.isPackage(target)) {
-                val searchQuery = when (query.targetPlayType) {
-                    1 -> JimuMediaSource.FAVORITE_SEARCH_QUERY
-                    2 -> ""
+                val searchQuery = when {
+                    isFavorite -> JimuMediaSource.FAVORITE_SEARCH_QUERY
+                    query.targetPlayType == 2 -> ""
                     else -> kw
                 }
                 val c = findLiveControllerForPackage(target)
@@ -2227,6 +2288,53 @@ class MusicSessionTracker private constructor() {
     /** QQ 音乐 `dispatcherThirdAction` 的页面索引：4=我喜欢，5=音乐馆。 */
     private val PAGE_MY_FAVORITE = 4
     private val PAGE_MUSIC_HALL = 5
+
+    /** 接收小咔 AI 语音增强插件发来的外部媒体语音广播（`com.cardesk.media.VOICE_CMD`）。 */
+    private val voiceCommandReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent == null || intent.action != "com.cardesk.media.VOICE_CMD") return
+            val cmd = intent.getStringExtra("cmd") ?: return
+            val kw = intent.getStringExtra("keyword") ?: ""
+            val favorited = intent.getBooleanExtra("favorited", false)
+            Logx.i(LogTags.MEDIA, "收到外部语音媒体广播 com.cardesk.media.VOICE_CMD", "cmd" to cmd, "kw" to kw, "fav" to favorited)
+            when (cmd) {
+                "play_favorite" -> {
+                    voiceSink.onPlay(VoiceMediaBridge.Query(
+                        operation = 1,
+                        rawText = "播放我收藏的音乐",
+                        song = "",
+                        artist = "",
+                        album = "",
+                        sourceType = -2,
+                        targetPlayType = 1,
+                        category = "",
+                    ))
+                }
+                "play" -> voiceSink.onCtrl(0)
+                "previous" -> voiceSink.onCtrl(1)
+                "next" -> voiceSink.onCtrl(2)
+                "pause", "stop" -> voiceSink.onCtrl(3)
+                "collect" -> voiceSink.onCollect(true)
+                "uncollect" -> voiceSink.onCollect(false)
+                "search_play" -> {
+                    if (kw.isNotBlank()) {
+                        voiceSink.onPlay(VoiceMediaBridge.Query(
+                            operation = 1,
+                            rawText = kw,
+                            song = kw,
+                            artist = "",
+                            album = "",
+                            sourceType = -2,
+                            targetPlayType = -1,
+                            category = "",
+                        ))
+                    } else {
+                        voiceSink.onCtrl(0)
+                    }
+                }
+            }
+        }
+    }
 
     /**
      * 语音点播/搜索的目标包：设置页的「默认媒体源」。

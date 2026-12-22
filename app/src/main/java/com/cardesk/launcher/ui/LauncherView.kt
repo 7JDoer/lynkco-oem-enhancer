@@ -557,8 +557,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         com.cardesk.launcher.core.SettingsApplyGate.UNSET_OVERSCAN
     /** 上一次真正 [refreshPip] 时的画中画输入（设置应用时用来跳过无谓的重挂）。 */
     private var lastPipInputs: com.cardesk.launcher.core.SettingsApplyGate.PipInputs? = null
-    private var taskList: com.cardesk.launcher.ui.dialogs.TaskListDialog? = null
-    private var taskEditor: com.cardesk.launcher.ui.dialogs.TaskEditorDialog? = null
     private var overlayDialog: View? = null
 
     /**
@@ -1002,18 +1000,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         addView(content, content.layoutParams)
 
         VehicleController.init(context.applicationContext, prefs)
-        // 桌面启动时也补一次「开机自动切换驾驶模式」。
-        //
-        // 为什么不能只靠开机广播：有些车机不把 `BOOT_COMPLETED` 广播给我们
-        // （真车诊断包 4231 里一条「收到开机广播」都没有）。
-        // 两个触发点走同一个入口 + 同一套冷却（10 分钟）→ 一次开机只切一次。
-        runCatching {
-            com.cardesk.launcher.vehicle.DriveModeAutoStart.apply(context, "桌面启动")
-        }.onFailure { Logx.w(LogTags.VEHICLE, "桌面启动自动切换驾驶模式失败", it) }
-        // 自动关闭启停（修复 BUG-20261130-01）：桌面冷起也补一次触发，与开机广播共用 10 分钟冷却
-        runCatching {
-            com.cardesk.launcher.vehicle.IssAutoStart.apply(context, com.cardesk.launcher.vehicle.IssAutoStart.TRIGGER_DESKTOP)
-        }.onFailure { Logx.w(LogTags.VEHICLE, "桌面启动自动关闭启停失败", it) }
         runCatching {
             com.cardesk.launcher.core.HotspotController.applyAutoStart(context, "桌面启动")
         }.onFailure { Logx.w(LogTags.SYS, "桌面启动自动热点失败", it) }
@@ -1132,18 +1118,10 @@ class LauncherView(context: Context) : FrameLayout(context) {
         }.onFailure { Logx.w(LogTags.ALT, "启动海拔采集失败", it) }
         mark("svc:altitude")
 
-        // 车模资源包自动补齐：本地已齐 ⇒ 一个请求都不发；不齐（首次安装 / 数据被清）才去
-        // 远端一次性把全部车型拉下来，失败每 5 分钟静默重试，装好后让解码缓存失效。
+        // 车模已内置纯深灰无拉花 03，后台静默清理旧版本已下载到车机的远端车模包。
         runCatching {
-            com.cardesk.launcher.core.car3d.CarModelAutoSync.onUpdated = { dirs ->
-                Logx.i(LogTags.CAR3D, "车模资源包已补齐，解码缓存失效", "dirs" to dirs)
-                // `reset()` 会回收旧位图、清掉 model.json 与缺图记忆，桌面下一帧就用新图。
-                com.cardesk.launcher.core.car3d.Car3dAssets.reset()
-                refresh()
-            }
-            com.cardesk.launcher.core.car3d.CarModelAutoSync.start(context.applicationContext)
-            Logx.i(LogTags.CAR3D, "启动车模资源包自动补齐")
-        }.onFailure { Logx.w(LogTags.CAR3D, "启动车模资源包自动补齐失败", it) }
+            com.cardesk.launcher.core.car3d.Car3dAssets.purgeLegacyCacheAsync(context.applicationContext)
+        }.onFailure { Logx.w(LogTags.CAR3D, "清理旧版车模缓存失败", it) }
         mark("svc:carmodel")
 
         // 方控广播动态注册。
@@ -1648,8 +1626,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         if (DockBarView.reorderMode) DockBarView.setReorderMode(context, false)
         recentTasksPage = null
         bottomBarContainer = null
-        taskList = null
-        taskEditor = null
         // 退场中的浮层也被这一轮摘掉了 —— 登记一并清空，
         // 不然这些视图就再也摘不掉第二次了。
         closingOverlays.clear()
@@ -2947,11 +2923,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
      */
     private fun pushDayNightToAmap(nightUi: Boolean) {
         if (!prefs.dayNightEnabled) return
-        if (prefs.dayNightMode == com.cardesk.launcher.core.DayNight.MODE_FOLLOW_AMAP) {
-            // 回到「跟随高德」：清掉记录，等下次切到别的模式时再推。
-            amapPushedNight = null
-            return
-        }
         if (amapPushedNight == nightUi) return
         // 数据源还没起来（首帧之前的启动阶段）就先不记，下次再推。
         val source = navGuideSource ?: return
@@ -3995,14 +3966,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
                     }
                 }
             }
-            com.cardesk.launcher.core.SceneQuickControls.ISS_TOGGLE -> {
-                val cur = if (::scenePage.isInitialized) scenePage.quickIssOn else null
-                val target = !(cur ?: true)
-                VehicleController.setIssEnabled(target) { ok, msg ->
-                    if (ok && ::scenePage.isInitialized) scenePage.quickIssOn = target
-                    toast(msg)
-                }
-            }
             com.cardesk.launcher.core.SceneQuickControls.DRIVE_MODE_CYCLE -> {
                 val curRaw = lastVehicleInfo?.driveModeRaw
                 val supported = VehicleController.supportedDriveModes(curRaw)
@@ -4019,12 +3982,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
                     toast(msg)
                     if (ok) refresh()
                 }
-            }
-            com.cardesk.launcher.core.SceneQuickControls.AMBIENT_TOGGLE -> {
-                val next = !prefs.ambientEnabled
-                com.cardesk.launcher.core.ambient.AmbientLightController.setEnabled(context, next)
-                if (::scenePage.isInitialized) scenePage.quickAmbientOn = next
-                toast(if (next) "已开启音乐氛围灯" else "已关闭音乐氛围灯")
             }
             com.cardesk.launcher.core.SceneQuickControls.HOTSPOT_TOGGLE -> {
                 val target = !com.cardesk.launcher.core.HotspotController.isEnablingOrEnabled(context)
@@ -4384,44 +4341,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         }.apply { name = "cardesk-oem-policy" }.start()
     }
 
-    /** 新建计划任务（dialog_task_editor 等价物）。 */
-    fun newTask() = showTaskEditor(null)
-
-    /** 计划任务列表（dialog_task_list 等价物）。 */
-    fun showTasks() {
-        if (taskList != null) return
-        val dialog = com.cardesk.launcher.ui.dialogs.TaskListDialog(context, resolveDialogPalette(), prefs)
-        dialog.onEdit = { task -> showTaskEditor(task) }
-        dialog.onClose = {
-            // 走动画摘层：退场播完才真的移除
-            removeAnimated(dialog) {
-                if (taskList === dialog) taskList = null
-            }
-        }
-        taskList = dialog
-        content.addView(dialog, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-    }
-
-    private fun showTaskEditor(task: com.cardesk.launcher.core.ScheduledTask?) {
-        if (taskEditor != null) return
-        val dialog = com.cardesk.launcher.ui.dialogs.TaskEditorDialog(context, resolveDialogPalette(), prefs, task)
-        dialog.onSaved = {
-            // 保存完也要退场动画：直接摘掉的话「保存」这个动作是看不见的
-            removeAnimated(dialog) {
-                if (taskEditor === dialog) taskEditor = null
-                taskList?.reload()
-                settings?.refreshTasks()
-            }
-        }
-        dialog.onClose = {
-            removeAnimated(dialog) {
-                if (taskEditor === dialog) taskEditor = null
-            }
-        }
-        taskEditor = dialog
-        content.addView(dialog, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-    }
-
     /** 设置页改了桌面卡片布局后，让场景页立刻按新布局重排。 */
     private fun reloadSceneCardLayout() {
         val store = com.cardesk.launcher.core.CardLayout.PrefsStore(prefs)
@@ -4635,17 +4554,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
             slotsBar?.slots = navSlots
             GlobalDockService.refreshStyleAndSlots()
             refresh()
-        }
-        overlay.onVehicleSource = {
-            VehicleController.reconnect(context.applicationContext, prefs)
-            refresh()
-        }
-        overlay.onShowTasks = {
-            closeSettings()
-            showTasks()
-        }
-        overlay.onEditTask = { task ->
-            showTaskEditor(task)
         }
         overlay.onShowClusterLyricColor = { slot -> showClusterLyricColorPicker(slot) }
         overlay.onShowUpdate = {
@@ -6710,7 +6618,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         if (resolvePalette().night == pal.night) return false
         Logx.i(LogTags.THEME, "日夜状态变化，重新应用主题")
         applyTheme()
-        com.cardesk.launcher.core.ambient.AmbientLightController.onDayNightChanged(context, pal.night)
         return true
     }
 
@@ -6754,11 +6661,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         // 主线程只读一份算好的不可变快照 —— 一帧的活变成纳秒级。
         // 口径完全不变：采样频率不变、读的通道不变、降级链顺序不变。
         val info = com.cardesk.launcher.vehicle.VehicleSignalSampler.ensureSnapshot()
-        com.cardesk.launcher.core.AutomationEngine.tick(
-            context,
-            prefs,
-            com.cardesk.launcher.core.AutomationEngine.fromVehicle(info, weatherTemp, pal.night),
-        )
         val state = VehicleController.state
         // 时钟： `H:mm`（单小时不补零）
         statusBar.setClock(now)
@@ -6817,7 +6719,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         scenePage.fuelPercent = info.fuelPercent
         statusBar.fuelPercent = info.fuelPercent ?: ShellStatusBar.FUEL_UNKNOWN_VALUE
         lastVehicleInfo = info
-        scenePage.quickAmbientOn = prefs.ambientEnabled
         scenePage.quickHotspotOn = runCatching {
             com.cardesk.launcher.core.HotspotController.isEnablingOrEnabled(context)
         }.getOrDefault(false)
@@ -6851,7 +6752,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         scenePage.carStatusInBottomRow = prefs.carStatusInBottomRow
         scenePage.carStatusBottomIndex = prefs.carStatusBottomIndex
         scenePage.cardFreePositions = prefs.cardFreePositions
-        com.cardesk.launcher.core.ambient.AmbientLightController.onDayNightChanged(context, pal.night)
         // 「歌曲图片当卡片背景」的开关跟着偏好走。
         //
         // 设置页开关和「点封面图」操作的是**同一个键**（`prefs.navCoverBackdropEnabled`），
@@ -7358,14 +7258,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         }
         // 下面这些浮层都走 [removeAnimated]：退场动画播完才摘层，
         // 否则返回键是「啪」地消失，和点「关闭」的手感对不上。
-        taskEditor?.let { dialog ->
-            removeAnimated(dialog) { if (taskEditor === dialog) taskEditor = null }
-            return true
-        }
-        taskList?.let { dialog ->
-            removeAnimated(dialog) { if (taskList === dialog) taskList = null }
-            return true
-        }
         // 叠在配置面板上的应用选择器要先收
         quickAppPicker?.let { dialog ->
             removeAnimated(dialog) { if (quickAppPicker === dialog) quickAppPicker = null }
@@ -7489,10 +7381,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         if (servicesStarted) {
             runCatching { com.cardesk.launcher.core.AltitudeDesk.start(context.applicationContext) }
         }
-        // 车模自动补齐同理（detach 时 stop 过；start 幂等、失败重试会重新挂上）。
-        if (servicesStarted) {
-            runCatching { com.cardesk.launcher.core.car3d.CarModelAutoSync.start(context.applicationContext) }
-        }
         // 方控广播同理（detach 时注销过；start 幂等）。
         if (servicesStarted) {
             runCatching { com.cardesk.launcher.ui.OemKeyRegistry.start(context.applicationContext) }
@@ -7545,8 +7433,6 @@ class LauncherView(context: Context) : FrameLayout(context) {
         navGuideSource?.stop()
         com.cardesk.launcher.core.AltitudeDesk.onChanged = null
         com.cardesk.launcher.core.AltitudeDesk.stop()
-        com.cardesk.launcher.core.car3d.CarModelAutoSync.onUpdated = null
-        com.cardesk.launcher.core.car3d.CarModelAutoSync.stop()
         com.cardesk.launcher.ui.OemKeyRegistry.stop(context.applicationContext)
         // Home 键接管一起收掉：进程还活着时不该继续替系统处理 Home。
         homeKeyInterceptor?.stop()

@@ -55,7 +55,6 @@ object EcarxSignals {
     /** 当前 `signalManager` 是否来自已绑定的 `ECarXCar.getCarManager("car_signal")`。 */
     private var signalManagerFromCar = false
     private var phevManager: Any? = null
-    private var airqlyManager: Any? = null
     private var connected = false
     private var lastError: String? = null
 
@@ -105,6 +104,8 @@ object EcarxSignals {
     const val SIG_HOOD = 29222
     const val SIG_TRUNK = 29268
     const val SIG_DST_TO_EMPTY = 29524
+    const val SIG_FU_CNS_AVG = 29526
+    const val SIG_FU_CNS_AVG_UNIT = 29527
     const val SIG_SCR_DST_TO_EMPTY = 29720
 
     private val BODY_SIGNAL_IDS = setOf(
@@ -125,14 +126,20 @@ object EcarxSignals {
     private var lastVoiceSignalDown = false
 
     /**
-     * 挡位信号 id = 29693（`car_signal` 通道）。
-     *
-     * 实车口径：`1` = D、`2` = R、`3` = N、`0` 或 `4` = P；
-     * 具体映射在 `CarSignalMath.gearFromSignal` 里。
-     * 这个 id 必须进 [SignalFilter] 白名单才会回调；同时 [gear] 也能直接读，
-     * 供轮询兜底（回调丢失时不至于完全读不到挡位）。
+     * 挡位与电子手刹信号 ID（E03 `car_signal` 通道）：
+     * - `29693` (`0x73FD`)：`DrvrDesDir`（`1=Fwd, 2=Rvs, 3=Neut`）
+     * - `29755` (`0x743B`)：`GearIndcn`（`0=NoIndcn, 1..13=D, 14=Neut, 15=Rvs`）
+     * - `29757` (`0x743D`)：`GearTarIndcn`（目标挡位指示，供诊断核验）
+     * - `29746` (`0x7432`)：`EpbLampReq`（`EpbLampReqType1`：`0=On` 电子手刹拉起、`1=Off` 释放，用于区分 P/N）
      */
     const val SIG_GEAR = 29693
+    const val SIG_GEAR_INDCN = 29755
+    const val SIG_GEAR_TAR_INDCN = 29757
+    const val SIG_EPB_LAMP_REQ = 29746
+
+    private val GEAR_SIGNAL_IDS = setOf(
+        SIG_GEAR, SIG_GEAR_INDCN, SIG_GEAR_TAR_INDCN, SIG_EPB_LAMP_REQ,
+    )
 
     /** 同一次信号回调里最多每 [GEAR_CALLBACK_PROBE_INTERVAL_MS] 读一次挡位，避免被高频信号拖慢。 */
     private const val GEAR_CALLBACK_PROBE_INTERVAL_MS = 250L
@@ -448,27 +455,18 @@ object EcarxSignals {
                 Logx.i(LogTags.SIGNAL, "car_signal 管理器就绪", "class" to sm.javaClass.name, "doorSts2" to hasDoorSts2Enum)
             }
         }
-        if (phevManager == null || airqlyManager == null) {
+        if (phevManager == null) {
             val pubAttr = runCatching {
                 cls.getMethod("getCarManager", String::class.java)
                     .invoke(instance, "car_publicattribute")
             }.getOrNull()
-            if (phevManager == null && pubAttr != null) {
+            if (pubAttr != null) {
                 val pm = runCatching {
                     pubAttr.javaClass.getMethod("getECarXCarPhevManager").invoke(pubAttr)
                 }.getOrNull()
                 if (pm != null) {
                     phevManager = pm
                     Logx.i(LogTags.SIGNAL, "phev 管理器就绪")
-                }
-            }
-            if (airqlyManager == null && pubAttr != null) {
-                val am = runCatching {
-                    pubAttr.javaClass.getMethod("getECarXCarAirqlyandfragraManager").invoke(pubAttr)
-                }.getOrNull()
-                if (am != null) {
-                    airqlyManager = am
-                    Logx.i(LogTags.SIGNAL, "airqly 管理器就绪")
                 }
             }
         }
@@ -491,7 +489,9 @@ object EcarxSignals {
             for (id in intArrayOf(
                 SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
                 SIG_HOOD, SIG_TRUNK, SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY,
-                SIG_BATTERY_VOLTAGE, SIG_GEAR, SIG_VOICE,
+                SIG_FU_CNS_AVG, SIG_FU_CNS_AVG_UNIT,
+                SIG_BATTERY_VOLTAGE, SIG_GEAR, SIG_GEAR_INDCN, SIG_GEAR_TAR_INDCN,
+                SIG_EPB_LAMP_REQ, SIG_VOICE,
             )) {
                 add.invoke(filter, id)
             }
@@ -509,9 +509,9 @@ object EcarxSignals {
                         // 收到变化就 publishBodyState()
                         // 我们桌面据此立刻刷新车况卡，不等下一秒的轮询。
                         onSignalChanged?.invoke()
-                        // 挡位也在同一个回调里识别：args 的形状随固件版本不一样，
-                        // 所以不解析参数、直接用捕获的 manager 读 [SIG_GEAR]，再和上次值比。
-                        notifyGearChangedFromCallback(sm)
+                        // 挡位/EPB 信号本身触发时不节流，避免换挡后 100ms 才跟上的 EpbLampReq 被 250ms 节流吞掉。
+                        val isGearSignal = propId != null && propId in GEAR_SIGNAL_IDS
+                        notifyGearChangedFromCallback(sm, force = isGearSignal)
                         notifyVoiceChangedFromCallback(sm)
                         null
                     }
@@ -543,12 +543,11 @@ object EcarxSignals {
      * 解析参数是给自己挖坑。这里统一改成「读一次 [SIG_GEAR] + 和上次值比较」，
      * 对任何固件都成立；多读一次反射的成本用 [GEAR_CALLBACK_PROBE_INTERVAL_MS] 限住。
      */
-    private fun notifyGearChangedFromCallback(sm: Any) {
+    private fun notifyGearChangedFromCallback(sm: Any, force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (now - lastGearProbeAt < GEAR_CALLBACK_PROBE_INTERVAL_MS) return
+        if (!force && now - lastGearProbeAt < GEAR_CALLBACK_PROBE_INTERVAL_MS) return
         lastGearProbeAt = now
-        val raw = readInt(sm, SIG_GEAR) ?: return
-        val gear = CarSignalMath.gearFromSignal(raw) ?: return
+        val gear = readGearFromManager(sm) ?: return
         if (gearSignalSeen && gear == lastGearSignal) return
         val prev = lastGearSignal
         gearSignalSeen = true
@@ -557,7 +556,12 @@ object EcarxSignals {
             LogTags.SIGNAL, "挡位信号变化",
             "from" to (prev?.toString() ?: "未知"),
             "to" to gear,
-            "raw" to raw,
+            "indcn" to (invokeNoArgInt(sm, "getGearIndcn") ?: -1),
+            "dir" to (invokeNoArgInt(sm, "getDrvrDesDir") ?: -1),
+            "tar" to (invokeNoArgInt(sm, "getGearTarIndcn") ?: -1),
+            "epb" to (invokeNoArgInt(sm, "getEpbLampReq") ?: -1),
+            "mtn" to (invokeNoArgInt(sm, "getVehMtnStSafe") ?: -1),
+            "spd" to (invokeNoArgInt(sm, "getVehSpdLgtSafe") ?: -1),
         )
         onGearChanged?.invoke(gear)
     }
@@ -573,33 +577,52 @@ object EcarxSignals {
     }
 
     /**
-     * 读当前挡位（`car_signal` 通道的 [SIG_GEAR]）。
-     *
-     * 返回 `D` / `R` / `N` / `P`；通道不可用、读不到、或值不在已知口径内都返回 null
-     * （调用方继续往下一级通道降级，见 `vehicle/GearSource.kt`）。
-     *
-     * 原始值按限频落日志：**实车校准时就看这一条** —— 不同固件对 29693 的编码
-     * 可能与已知口径不一致，日志里能直接看到读到的 raw 值。
+     * 读当前挡位（E03 融合 `GearIndcn` + `DrvrDesDir` + `EpbLampReq` + 车速/溜车状态，见 [CarSignalMath.resolveE03Gear]）。
      */
     fun gear(): Char? {
         val sm = signalManager ?: return null
-        // SIG_GEAR(29693 / 0x73FD) 在 E03 上对应的无参 getter 为 getDrvrDesDir()
-        val raw = invokeNoArgInt(sm, "getDrvrDesDir") ?: readInt(sm, SIG_GEAR) ?: return null
-        val gear = CarSignalMath.gearFromSignal(raw)
-        if (gear == null) {
-            Logx.dThrottled(
-                LogTags.SIGNAL, "gear-$SIG_GEAR-unmapped", 30_000L,
-                "挡位信号值无法解释（实车校准用）",
-                "signalId" to SIG_GEAR, "raw" to raw,
-            )
-        } else {
-            Logx.dThrottled(
-                LogTags.SIGNAL, "gear-$SIG_GEAR", 10_000L,
-                "挡位信号",
-                "signalId" to SIG_GEAR, "raw" to raw, "gear" to gear,
-            )
+        return readGearFromManager(sm)
+    }
+
+    private fun readGearFromManager(sm: Any): Char? {
+        val indcn = invokeNoArgInt(sm, "getGearIndcn")
+        val dir = invokeNoArgInt(sm, "getDrvrDesDir")
+        val epb = invokeNoArgInt(sm, "getEpbLampReq")
+        val spdRaw = invokeNoArgInt(sm, "getVehSpdLgtSafe")
+        val mtn = invokeNoArgInt(sm, "getVehMtnStSafe")
+        CarSignalMath.resolveE03Gear(
+            gearIndcn = indcn,
+            drvrDesDir = dir,
+            epbLampReq = epb,
+            vehSpdLgtSafe = spdRaw,
+            vehMtnStSafe = mtn,
+        )?.let { return it }
+        val raw = readInt(sm, SIG_GEAR) ?: return null
+        return CarSignalMath.gearFromSignal(raw)
+    }
+
+    /** 诊断快照用：实时输出 E03 挡位/EPB/滑行相关原始寄存器值，方便车上切换 P/N/D/R 时逐项核验。 */
+    fun gearDebugSnapshot(): String {
+        val sm = signalManager ?: return "car_signal 未就绪"
+        val indcn = invokeNoArgInt(sm, "getGearIndcn")
+        val dir = invokeNoArgInt(sm, "getDrvrDesDir")
+        val tar = invokeNoArgInt(sm, "getGearTarIndcn")
+        val epb = invokeNoArgInt(sm, "getEpbLampReq")
+        val epbCntr = invokeNoArgInt(sm, "getEpbLampReqCntr")
+        val mtn = invokeNoArgInt(sm, "getVehMtnStSafe")
+        val spd = invokeNoArgInt(sm, "getVehSpdLgtSafe")
+        val usg = invokeNoArgInt(sm, "getUsgModSts")
+        val epbLabel = when (epb) {
+            0 -> "0(On拉起)"
+            1 -> "1(Off释放)"
+            2 -> "2(Flash2)"
+            3 -> "3(Flash3)"
+            null -> "无"
+            else -> epb.toString()
         }
-        return gear
+        val resolved = CarSignalMath.resolveE03Gear(indcn, dir, epb, spd, mtn)?.toString() ?: "未知"
+        return "挡位原始：GearIndcn=${indcn ?: "无"} · DrvrDesDir=${dir ?: "无"} · GearTar=${tar ?: "无"} · " +
+            "EpbLamp=$epbLabel(cntr=${epbCntr ?: "?"}) · VehMtn=${mtn ?: "无"} · SpdRaw=${spd ?: "无"} · UsgMod=${usg ?: "无"} → 判定=$resolved"
     }
 
     fun disconnect() {
@@ -607,7 +630,6 @@ object EcarxSignals {
         signalManager = null
         signalManagerFromCar = false
         phevManager = null
-        airqlyManager = null
         car = null
         // 通道断开后旧的挡位记忆就失效了：重连后第一次读到的值要能重新通知出去。
         lastGearSignal = null
@@ -627,10 +649,6 @@ object EcarxSignals {
             // 没有 getSignalValue(int) 重载；0 视为未就绪占位值，跳过继续降级。
             for (getter in arrayOf("getDstToEmpty", "getScrDstToEmpty")) {
                 val raw = invokeNoArgInt(sm, getter) ?: continue
-                Logx.dThrottled(
-                    LogTags.SIGNAL, "ecarx-range-$getter", 30_000L,
-                    "car_signal 续航原始值", "getter" to getter, "raw" to raw,
-                )
                 CarSignalMath.rangeKm(raw.toFloat())?.let { km ->
                     rangeFailNextTryAt = 0L
                     return km
@@ -651,10 +669,6 @@ object EcarxSignals {
                 val paObj = runCatching { pm.javaClass.getMethod(name).invoke(pm) }.getOrNull() ?: continue
                 val avail = readPaIntFieldOrGetter(paObj, "getAvailability", "availability")
                 val data = readPaIntFieldOrGetter(paObj, "getData", "data")
-                Logx.dThrottled(
-                    LogTags.SIGNAL, "ecarx-phev-$name", 30_000L,
-                    "phev 续航原始值", "method" to name, "availability" to avail, "data" to data,
-                )
                 if ((avail == null || avail == 1) && data != null) {
                     CarSignalMath.rangeKm(data.toFloat())?.let { km ->
                         rangeFailNextTryAt = 0L
@@ -686,77 +700,80 @@ object EcarxSignals {
     /** 电瓶电压（V）：优先 `CarSignalManager.getVehBattUSysU()`，再回落按 ID [SIG_BATTERY_VOLTAGE]（29386）。 */
     fun batteryVoltage(): Float? {
         val sm = signalManager ?: return null
-        val getterRaw = invokeNoArgFloat(sm, "getVehBattUSysU")
-        val qf = invokeNoArgInt(sm, "getVehBattUSysUQf")
-        val raw = getterRaw ?: readFloat(sm, SIG_BATTERY_VOLTAGE) ?: return null
-        val norm = BatteryVoltageProbe.normalizeVoltage(raw)
-        Logx.dThrottled(
-            LogTags.SIGNAL, "ecarx-batt-u", 30_000L,
-            "car_signal 蓄电池电压原始值",
-            "raw" to raw, "qf" to qf, "norm" to norm, "via" to if (getterRaw != null) "getVehBattUSysU" else "id",
-        )
-        return norm
+        val raw = invokeNoArgFloat(sm, "getVehBattUSysU") ?: readFloat(sm, SIG_BATTERY_VOLTAGE) ?: return null
+        return BatteryVoltageProbe.normalizeVoltage(raw)
     }
+
+    @Volatile
+    private var lastLoggedFuCnsAvgRaw: Int? = null
+    @Volatile
+    private var lastFuCnsLogAt: Long = 0L
 
     /**
-     * E03 车内 PM2.5 兜底读取（`ECarXCarAirqlyandfragraManager.getPA_PM25_IntPm25Vlu`
-     * → `CarSignalManager.getAirQlyMeasInValAirMtrlSnsrConcMeasd`）。
-     * 同时按 60s 限频输出原始值与状态，便于实车确认该车型是否选装 PM2.5 传感器。
+     * 读取 E03 仪表盘（DIM）广播的表显平均油耗（`CarSignalManager.getFuCnsAvg()`，单位换算为 L/100km）。
+     *
+     * 与 `PA_TS_TripAverageConsumption`（本次单程油耗）不同，`FuCnsAvg` 与 `DstToEmpty`/`FuLvlIndcdVal`
+     * 同帧来自仪表盘 DIM，直接反映仪表盘上的平均油耗表显值。
      */
-    fun pm25Indoor(): Int? {
-        var paAvail: Int? = null
-        var paData: Int? = null
-        airqlyManager?.let { am ->
-            val paObj = runCatching { am.javaClass.getMethod("getPA_PM25_IntPm25Vlu").invoke(am) }.getOrNull()
-            if (paObj != null) {
-                paAvail = readPaIntFieldOrGetter(paObj, "getAvailability", "availability")
-                paData = readPaIntFieldOrGetter(paObj, "getData", "data")
-            }
-        }
-        val sm = signalManager
-        val sigSts = sm?.let { invokeNoArgInt(it, "getAirQlyMeasInValSnsrAirQlySts") }
-        val sigConc = sm?.let { invokeNoArgInt(it, "getAirQlyMeasInValAirMtrlSnsrConcMeasd") }
-        val sigIdx = sm?.let { invokeNoArgInt(it, "getAirQlyMeasInValAirMtrlSnsrAirQlyIdx") }
-        Logx.dThrottled(
-            LogTags.SIGNAL, "ecarx-airqly-probe", 60_000L,
-            "E03 空气质量原始探针",
-            "paAvail" to paAvail, "paPm25" to paData,
-            "sigSts" to sigSts, "sigConc" to sigConc, "sigIdx" to sigIdx,
-        )
-        if ((paAvail == null || paAvail == 1) && paData != null && paData in 1..999) {
-            return paData
-        }
-        if (sigSts == 1 && sigConc != null && sigConc in 1..999) {
-            return sigConc
-        }
-        return null
-    }
-
-    /** E03 车内 AQI 兜底读取（`CarSignalManager.getAirQlyMeasInValAirMtrlSnsrAirQlyIdx`，仅在 `sts==1` 有效）。 */
-    fun aqiIndoor(): Int? {
+    fun avgFuelConsumptionL100(): Double? {
         val sm = signalManager ?: return null
-        val sigSts = invokeNoArgInt(sm, "getAirQlyMeasInValSnsrAirQlySts")
-        val sigIdx = invokeNoArgInt(sm, "getAirQlyMeasInValAirMtrlSnsrAirQlyIdx")
-        if (sigSts == 1 && sigIdx != null && sigIdx in 1..999) {
-            return sigIdx
+        val raw = invokeNoArgInt(sm, "getFuCnsAvg") ?: readInt(sm, SIG_FU_CNS_AVG) ?: return null
+        val unit = invokeNoArgInt(sm, "getFuCnsAvgUnit") ?: readInt(sm, SIG_FU_CNS_AVG_UNIT)
+        val l100 = CarSignalMath.normalizeClusterAvgFuel(raw, unit)
+        val now = System.currentTimeMillis()
+        if (lastLoggedFuCnsAvgRaw != raw && (lastLoggedFuCnsAvgRaw == null || now - lastFuCnsLogAt >= 30_000L)) {
+            lastLoggedFuCnsAvgRaw = raw
+            lastFuCnsLogAt = now
+            val indcdRaw = invokeNoArgInt(sm, "getFuCnsIndcdVal")
+            Logx.i(
+                LogTags.SIGNAL,
+                "仪表盘平均油耗信号",
+                "fuCnsAvgRaw" to raw,
+                "unit" to (unit ?: -1),
+                "l100" to (l100?.let { String.format(java.util.Locale.US, "%.2f", it) } ?: "无效"),
+                "fuCnsIndcdRaw" to (indcdRaw ?: -1),
+            )
         }
-        return null
+        return l100
     }
 
     /**
-     * E03 车外温度原始信号只读诊断探针（`getAmbTIndcd` / `Qf` / `Unit`，60s 限频）。
-     * 用于实车确认 `AmbTIndcd` 在 VHAL 稳定后的真实原始编码。
+     * 读取 `ECarXCarPhevManager.getPA_TS_TripAverageConsumption()`（本次行程 2 平均油耗，单位 L/100km）。
+     * 作为 DIM `FuCnsAvg` 不可用时的精准次级兜底（省去手动解 protobuf 字节）。
      */
-    fun probeAmbientTempRaw() {
-        val sm = signalManager ?: return
-        val raw = invokeNoArgInt(sm, "getAmbTIndcd") ?: return
-        val qf = invokeNoArgInt(sm, "getAmbTIndcdQf")
-        val unit = invokeNoArgInt(sm, "getAmbTIndcdUnit")
-        Logx.dThrottled(
-            LogTags.SIGNAL, "ecarx-amb-temp-raw", 60_000L,
-            "car_signal 车外温度原始值",
-            "raw" to raw, "qf" to qf, "unit" to unit,
-        )
+    fun phevTripAvgFuelL100(): Double? {
+        val pm = phevManager ?: return null
+        val paObj = runCatching { pm.javaClass.getMethod("getPA_TS_TripAverageConsumption").invoke(pm) }.getOrNull()
+            ?: return null
+        val avail = readPaIntFieldOrGetter(paObj, "getAvailability", "availability")
+        if (avail != null && avail != 1) return null
+        val data = runCatching {
+            val m = paObj.javaClass.methods.firstOrNull { it.name == "getData" && it.parameterCount == 0 }
+            (m?.invoke(paObj) as? Number)?.toDouble()
+        }.getOrNull() ?: return null
+        return if (!data.isNaN() && !data.isInfinite() && data in 1.0..40.0) data else null
+    }
+
+    /** 诊断快照用：输出 `FuCnsAvg` 原始值、单位枚举、换算值与 `PA_TS_TripAverageConsumption`。 */
+    fun avgFuelDebugSnapshot(): String {
+        val sm = signalManager
+        val raw = sm?.let { invokeNoArgInt(it, "getFuCnsAvg") ?: readInt(it, SIG_FU_CNS_AVG) }
+        val unit = sm?.let { invokeNoArgInt(it, "getFuCnsAvgUnit") ?: readInt(it, SIG_FU_CNS_AVG_UNIT) }
+        val indcd = sm?.let { invokeNoArgInt(it, "getFuCnsIndcdVal") }
+        val scaled = raw?.let { CarSignalMath.normalizeClusterAvgFuel(it, unit) }
+        val trip2 = phevTripAvgFuelL100()
+        return buildString {
+            append("FuCnsAvg=")
+            append(raw?.toString() ?: "无")
+            append(" (unit=")
+            append(unit?.toString() ?: "?")
+            append(", 换算=")
+            append(scaled?.let { String.format(java.util.Locale.US, "%.1f L/100km", it) } ?: "无效")
+            append(") | FuCnsIndcd=")
+            append(indcd?.toString() ?: "无")
+            append(" | PA_TS_TripAvg=")
+            append(trip2?.let { String.format(java.util.Locale.US, "%.1f L/100km", it) } ?: "无")
+        }
     }
 
     /** 从 `CarSignalEventCallback.onChangeEvent` 的回调参数中提取 signal/propertyId（提取不到返回 null）。 */
@@ -852,10 +869,6 @@ object EcarxSignals {
             } else {
                 BodyState.interpretDoorSignal(v)
             }
-            Logx.dThrottled(
-                LogTags.SIGNAL, "ecarx-door-$name", 30_000L,
-                "car_signal 车门原始值", "name" to name, "raw" to v, "closed" to closed, "doorSts2" to hasDoorSts2Enum,
-            )
             if (closed != null) return closed
         }
         return null

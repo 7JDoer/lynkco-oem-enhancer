@@ -1,12 +1,18 @@
 package com.cardesk.launcher.core.media
 
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.graphics.Bitmap
+import android.media.browse.MediaBrowser
+import android.media.session.MediaController
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 
@@ -261,7 +267,7 @@ class MusicController private constructor() {
         get() = qqBroadcastMethods.entries.joinToString(", ") { "${it.key}×${it.value}" }
 
     var track: TrackInfo?
-        get() = sessionTrack ?: broadcastTrack
+        get() = sessionTrack ?: liveBroadcastTrack()
         private set(value) {
             sessionTrack = value
         }
@@ -271,17 +277,34 @@ class MusicController private constructor() {
     /**
      * 从 **QQ 车机广播**合成的曲目。
      *
-     * ## 为什么需要它
-     *
-     * 真车实测：QQ 音乐车机版**不发布可枚举的 MediaSession**（连续 24 分钟的
-     * 会话枚举里一次都没出现过）。所以它**只能**通过广播
-     * （[QqBroadcast.ACTION]）把歌名 / 歌手 / 歌词告诉我们。
-     *
-     * 没有它，QQ 音乐在桌面上就是「暂无播放」，歌词也永远不来。
-     *
      * 优先级：**会话优先**（有会话就以会话为准），会话没有才用广播合成的。
      */
     private var broadcastTrack: TrackInfo? = null
+
+    /**
+     * QQ 广播进度外推锚点（毫秒）。
+     *
+     * QQ 音乐车机版仅在切歌/启停/拖动时广播一次 `curr_time`，播放期间不会逐秒广播进度；
+     * 若直接把静态 `payload.positionMs` 喂给歌词引擎，`-1` 屏中央歌词与进度条会停在首句不动。
+     * 在播放态按 `SystemClock.elapsedRealtime()` 外推实时位置，收到新 `curr_time` 时自动重锚纠偏。
+     */
+    private var broadcastPosAnchorMs: Long = 0L
+    private var broadcastPosAnchorAtElapsedMs: Long = 0L
+
+    private fun anchorBroadcastPosition(posMs: Long) {
+        broadcastPosAnchorMs = posMs.coerceAtLeast(0L)
+        broadcastPosAnchorAtElapsedMs = android.os.SystemClock.elapsedRealtime()
+    }
+
+    private fun liveBroadcastTrack(): TrackInfo? {
+        val bt = broadcastTrack ?: return null
+        if (!bt.playing) return bt
+        val now = android.os.SystemClock.elapsedRealtime()
+        val elapsed = (now - broadcastPosAnchorAtElapsedMs).coerceAtLeast(0L)
+        val raw = broadcastPosAnchorMs + elapsed
+        val clamped = if (bt.durationMs > 0L) raw.coerceIn(0L, bt.durationMs) else raw
+        return if (clamped == bt.positionMs) bt else bt.copy(positionMs = clamped)
+    }
 
     // 收藏态 / 播放模式
 
@@ -940,6 +963,9 @@ class MusicController private constructor() {
 
         override fun onTrackChanged(t: TrackInfo?) {
             if (t == null) {
+                if (sessionTrack == null && track == null) {
+                    return
+                }
                 consecutiveNullNotifies++
                 // —— 会话消失后延迟 NULL_SESSION_CLEAR_MS 再清空
                 // 排障场景：界面突然变成「暂无播放」时，这里能看到会话是被谁收回的
@@ -2041,6 +2067,19 @@ class MusicController private constructor() {
         // 它走 TME 服务器推送、延迟可达分钟级（二三实测 61 秒），
         // 迟到的旧歌 update_fav 会把整个卡片拖回上一首。
         val isFavEvent = payload.method == "update_fav"
+        // 若同条广播携带整份歌词，先写入 broadcastLyric，避免新歌触发 onTrackReset 时白跑一轮在线拉词
+        val parsedBroadcastLyric = if (payload.hasLyric) {
+            LrcParser.parse(payload.lyric).takeIf { !it.isEmpty }
+        } else {
+            null
+        }
+        if (parsedBroadcastLyric != null && payload.hasSong) {
+            broadcastLyric = parsedBroadcastLyric
+            broadcastSongKey = LyricMatch.buildSongKey(
+                "",
+                LyricMatch.clean(payload.title, payload.artist).title,
+            )
+        }
         if (payload.hasSong && !isFavEvent) {
             applyQqBroadcastTrack(payload)
         }
@@ -2122,7 +2161,7 @@ class MusicController private constructor() {
             )
             return
         }
-        val timeline = LrcParser.parse(payload.lyric)
+        val timeline = parsedBroadcastLyric ?: LrcParser.parse(payload.lyric)
         if (timeline.isEmpty) {
             Logx.i(LogTags.MEDIA, "QQ 歌词广播解析后为空", "boundPkg" to boundPkg)
             return
@@ -2279,15 +2318,15 @@ class MusicController private constructor() {
      * **方向盘方控还在原车音源（爱趣听）上**（真车实测的现象）。
      */
     private fun pushBroadcastToBridge(payload: QqBroadcast.Payload) {
-        val t = broadcastTrack ?: return
+        val t = liveBroadcastTrack() ?: return
         OfficialMediaBridge.updateBroadcast(
             source = QqBroadcast.PACKAGE,
             title = t.title,
             artist = t.artist,
             album = t.album,
-            positionMs = payload.positionMs,
+            positionMs = t.positionMs,
             durationMs = if (t.durationMs > 0) t.durationMs else payload.durationMs,
-            playing = payload.playing,
+            playing = t.playing,
         )
     }
 
@@ -2302,46 +2341,55 @@ class MusicController private constructor() {
         val artist = payload.artist
         if (title.isEmpty() && artist.isEmpty()) return
         val prev = broadcastTrack
-        if (prev != null && prev.title == title && prev.artist == artist &&
-            prev.durationMs == payload.durationMs
-        ) {
-            // ——同一首歌：只更新进度 / 播放态——
-            //
-            // QQ 音乐的 `update_state` 是**反复**发的（每次状态变化都发一条），
-            // 这里必须把 position / playing 一起更新，否则卡片上的进度条永远不动。
+        val sameSong = prev != null && prev.title == title && prev.artist == artist
+        if (sameSong && prev != null) {
+            // ——同一首歌：保留未在当前广播里携带的字段（避免 update_lyric/update_song 缺省 state/curr_time 把播放态打成 false 或把进度归零）——
+            val nextDuration = if (payload.durationMs > 0L) payload.durationMs else prev.durationMs
+            val nextPlaying = if (payload.hasState) payload.playing else prev.playing
+            val currentLivePos = liveBroadcastTrack()?.positionMs ?: prev.positionMs
+            val acceptPos = payload.hasPosition &&
+                (payload.positionMs > 0L || payload.method == "update_state" || currentLivePos <= 2_000L)
+            val nextPos = if (acceptPos) payload.positionMs else currentLivePos
+            if (acceptPos || (payload.hasState && nextPlaying != prev.playing)) {
+                anchorBroadcastPosition(nextPos)
+            }
             val updated = prev.copy(
-                positionMs = payload.positionMs,
-                playing = payload.playing,
+                durationMs = nextDuration,
+                positionMs = nextPos,
+                playing = nextPlaying,
             )
             if (updated != prev) {
                 broadcastTrack = updated
                 listeners.forEach { it.onMediaChanged(track) }
+                recomputeLyric()
             }
             return
         }
+        // 新歌：若广播未携带 state（如 update_song/update_lyric），默认继承上一次播放态或置 true（切歌即在播）
+        val initPlaying = if (payload.hasState) payload.playing else (prev?.playing ?: true)
+        val initPos = if (payload.hasPosition) payload.positionMs else 0L
+        anchorBroadcastPosition(initPos)
         val synthetic = TrackInfo(
             pkg = QqBroadcast.PACKAGE,
             title = title,
             artist = artist,
             album = payload.album,
             durationMs = payload.durationMs,
-            positionMs = payload.positionMs,
-            playing = payload.playing,
+            positionMs = initPos,
+            playing = initPlaying,
             sourceId = MediaSources.QQ_ID,
         )
         broadcastTrack = synthetic
-        // 换歌了 → 收藏态复位成「不知道」。
-        //
-        // 这条广播自己就带着**这首歌**的 `key_is_fav`，
-        // 复位之后调用方会把它的收藏态写回来（顺序在 [handleQqLyricBroadcast] 里）。
         resetActionStateOnSongChange()
         Logx.i(
             LogTags.MEDIA, "QQ 广播合成曲目",
             "title" to title, "artist" to artist,
             "durationMs" to payload.durationMs, "method" to payload.method,
-            "positionMs" to payload.positionMs, "playing" to payload.playing,
+            "positionMs" to initPos, "playing" to initPlaying,
+            "hasState" to payload.hasState, "hasPos" to payload.hasPosition,
         )
         listeners.forEach { it.onMediaChanged(track) }
+        onTrackReset(synthetic)
         requestCover(synthetic)
     }
 
@@ -2408,6 +2456,166 @@ class MusicController private constructor() {
     private var lastMediaKeyDownTimeMs = 0L
 
     fun playPause(source: String = "界面") = MusicSessionTracker.get().playPause(source)
+
+    /**
+     * 一键切音源到车机本地音乐（默认 QQ 音乐）：
+     * 暂停蓝牙/其它活动会话并锁定目标播放器，**不自动播放**，等待用户点按播放键。
+     */
+    fun selectCarMusicSourceStandby(sourceId: String, pkg: String) {
+        val tracker = MusicSessionTracker.get()
+        tracker.pauseOtherSessions(excludePkg = pkg)
+        onCurrentMediaSourceChanged(sourceId)
+        onDefaultMediaSourceChanged(sourceId)
+        if (pkg != QqBroadcast.PACKAGE) {
+            broadcastTrack = null
+        }
+        tracker.lockToPackage(pkg)
+        Logx.i(LogTags.MEDIA, "一键切至车机音源（待机不自动播放）", "sourceId" to sourceId, "pkg" to pkg)
+    }
+
+    /**
+     * 一键切音源到蓝牙音乐：
+     * 1. 暂停车机/第三方会话，释放在线媒体桥焦点并锁定 `com.android.bluetooth`；
+     * 2. 若系统已有蓝牙会话，直接恢复播放；
+     * 3. 若尚无蓝牙会话，依次通过 Android 10 AVRCP `BluetoothMediaBrowserService`、
+     *    E03 原车 `IMediaCenterInternalApiSvc(SOURCE_TYPE_BT=2)` 与原车多媒体宿主兜底唤起蓝牙音乐。
+     */
+    fun selectBluetoothSource(context: Context? = null): Boolean {
+        val btPkg = "com.android.bluetooth"
+        val tracker = MusicSessionTracker.get()
+        tracker.pauseOtherSessions(excludePkg = btPkg)
+        broadcastTrack = null
+        OfficialMediaBridge.clearSelfBridgedFocus("一键切至蓝牙音源")
+        OfficialMediaBridge.setControlTarget("")
+        onCurrentMediaSourceChanged(MediaSources.BLUETOOTH_ID)
+        tracker.lockToPackage(btPkg)
+        val hasSession = tracker.resumeSessionIfPresent(btPkg)
+        Logx.i(LogTags.MEDIA, "一键切至蓝牙音源", "hasBtSession" to hasSession)
+        if (!hasSession) {
+            val ctx = context?.applicationContext ?: this.context
+            if (ctx != null) {
+                wakeStockBluetoothMusic(ctx)
+            }
+        }
+        return hasSession
+    }
+
+    /**
+     * 无蓝牙会话时后台唤起 E03 原车蓝牙音乐（三级兜底，优先不离开桌面）：
+     * 1. 连接 `com.android.bluetooth/.avrcpcontroller.BluetoothMediaBrowserService`，发 AVRCP PLAY 唤醒 A2DP Sink；
+     * 2. 并发调用原车 `ecarx.xsf.MEDIA_CENTER_INTERNAL_API_SERVICE` 的 `handleCtrlApp(SOURCE_TYPE_BT=2, 1)`；
+     * 3. 1.5s 后若仍无蓝牙会话且当前音源仍停在蓝牙，则拉起原车「多媒体」（`com.tencent.wecarflow` / `com.ecarx.multimedia`）触发车机蓝牙接管。
+     */
+    private fun wakeStockBluetoothMusic(ctx: Context) {
+        val btPkg = "com.android.bluetooth"
+        // 通道 1：AVRCP MediaBrowser 静默发 PLAY（需主线程 Looper）
+        main.post {
+            runCatching {
+                var browserRef: MediaBrowser? = null
+                val disconnectGuard = Runnable {
+                    runCatching { browserRef?.disconnect() }
+                    browserRef = null
+                }
+                val cb = object : MediaBrowser.ConnectionCallback() {
+                    override fun onConnected() {
+                        val b = browserRef ?: return
+                        runCatching {
+                            val token = b.sessionToken
+                            MediaController(ctx, token).transportControls.play()
+                            Logx.i(LogTags.MEDIA, "蓝牙音乐静默唤起：AVRCP MediaBrowser 已下发 play")
+                        }.onFailure {
+                            Logx.d(LogTags.MEDIA, "蓝牙 MediaBrowser play 失败", "err" to (it.message ?: it.javaClass.simpleName))
+                        }
+                        main.removeCallbacks(disconnectGuard)
+                        main.postDelayed(disconnectGuard, 600L)
+                    }
+
+                    override fun onConnectionFailed() {
+                        Logx.d(LogTags.MEDIA, "蓝牙 MediaBrowser 连接失败（可能未连接手机或服务名不同）")
+                        main.removeCallbacks(disconnectGuard)
+                        browserRef = null
+                    }
+                }
+                val browser = MediaBrowser(
+                    ctx,
+                    ComponentName(btPkg, "com.android.bluetooth.avrcpcontroller.BluetoothMediaBrowserService"),
+                    cb,
+                    null,
+                )
+                browserRef = browser
+                browser.connect()
+                main.postDelayed(disconnectGuard, 2_500L)
+            }.onFailure {
+                Logx.d(LogTags.MEDIA, "创建蓝牙 MediaBrowser 失败", "err" to (it.message ?: it.javaClass.simpleName))
+            }
+        }
+
+        // 通道 2：调用 E03 原车 MediaCenter Internal API 切换至 SOURCE_TYPE_BT (2)
+        runCatching {
+            val intent = Intent("ecarx.xsf.MEDIA_CENTER_INTERNAL_API_SERVICE").apply {
+                setPackage("ecarx.xsf.mediacenter")
+            }
+            val conn = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                    if (service != null) {
+                        val data = Parcel.obtain()
+                        val reply = Parcel.obtain()
+                        try {
+                            data.writeInterfaceToken("ecarx.xsf.mediacenter.IMediaCenterInternalApiSvc")
+                            data.writeInt(2) // PlaybackState.SOURCE_TYPE_BT
+                            data.writeInt(1) // open / active
+                            service.transact(21, data, reply, 0) // TRANSACTION_handleCtrlApp
+                            reply.readException()
+                            val ok = reply.readInt() != 0
+                            Logx.i(LogTags.MEDIA, "蓝牙音乐唤起：MediaCenter handleCtrlApp(BT)", "ok" to ok)
+                        } catch (t: Throwable) {
+                            Logx.d(LogTags.MEDIA, "MediaCenter handleCtrlApp(BT) 异常", "err" to (t.message ?: t.javaClass.simpleName))
+                        } finally {
+                            data.recycle()
+                            reply.recycle()
+                        }
+                    }
+                    runCatching { ctx.unbindService(this) }
+                }
+
+                override fun onServiceDisconnected(name: ComponentName?) = Unit
+            }
+            val bound = ctx.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            if (!bound) {
+                Logx.d(LogTags.MEDIA, "蓝牙音乐唤起：无法绑定 MediaCenterInternalApiSvc")
+            } else {
+                main.postDelayed({ runCatching { ctx.unbindService(conn) } }, 2_500L)
+            }
+        }
+
+        // 通道 3：1.5s 后若蓝牙会话仍未出现且仍选在蓝牙源，拉起原车「多媒体」宿主接管音频焦点
+        main.postDelayed({
+            val tracker = MusicSessionTracker.get()
+            if (qqCurrentCache != MediaSources.BLUETOOTH_ID) return@postDelayed
+            if (tracker.hasActiveSessionFor(btPkg)) return@postDelayed
+            val pm = ctx.packageManager
+            val hostPkg = MediaSources.MULTIMEDIA_CANDIDATES.firstOrNull { p ->
+                runCatching { pm.getLaunchIntentForPackage(p) != null }.getOrDefault(false)
+            }
+            if (hostPkg != null) {
+                runCatching {
+                    val launch = pm.getLaunchIntentForPackage(hostPkg)?.apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    } ?: return@runCatching
+                    ctx.startActivity(launch)
+                    Logx.i(LogTags.MEDIA, "蓝牙音乐唤起：1.5s 无蓝牙会话，已拉起原车多媒体", "pkg" to hostPkg)
+                }
+            }
+        }, 1_500L)
+    }
+
+    /**
+     * 切往 CarPlay / EasyPlay 前暂停当前所有车机与蓝牙会话，避免双音源混音。
+     */
+    fun pauseAllForExternalAudio(reason: String) {
+        MusicSessionTracker.get().pauseOtherSessions(excludePkg = null)
+        Logx.i(LogTags.MEDIA, "外部音源接管前暂停车机/蓝牙会话", "reason" to reason)
+    }
 
     /**
      * 媒体键（85 / 旋钮）的**切换**入口。

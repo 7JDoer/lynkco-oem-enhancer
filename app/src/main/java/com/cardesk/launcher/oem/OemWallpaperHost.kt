@@ -32,6 +32,8 @@ import com.cardesk.launcher.core.Skin
 import com.cardesk.launcher.core.VideoWallpaper
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import com.cardesk.launcher.oem.widgets.OemGlassPalette
+import com.cardesk.launcher.oem.widgets.OemThemeConfig
 import com.cardesk.launcher.ui.widget.BackgroundView
 import java.io.File
 
@@ -291,9 +293,8 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
     fun refresh() {
         val night = isNightMode()
         lastAppliedNight = night
-        val basePal = if (night) Palettes.night else Palettes.day
-        val accent = prefs.accentColor
-        val pal = if (accent != 0) basePal.copy(accent = accent) else basePal
+        OemThemeConfig.ensureLoaded(context)
+        val pal = OemGlassPalette.of(night).toCorePalette()
         val cardPal = CardStyle.apply(
             base = pal,
             color = prefs.cardColor,

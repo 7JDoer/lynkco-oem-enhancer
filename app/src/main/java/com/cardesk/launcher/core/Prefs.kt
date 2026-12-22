@@ -34,13 +34,13 @@ class Prefs(context: Context) {
 
     /**
      * 日夜模式来源（`daynight_mode`）
-     * - 0 = 跟随高德（`MODE_FOLLOW_AMAP`，**默认**）
-     * - 1 = 跟随时间（`MODE_FOLLOW_TIME`）
-     * - 2 = 跟随光感（`MODE_FOLLOW_SENSOR`）
+     * - 0 = 日落日出（`MODE_FOLLOW_SUN`，**默认**）
+     * - 1 = 固定时间（`MODE_FOLLOW_TIME`）
+     * - 2 = 系统光感（`MODE_FOLLOW_SENSOR`）
      */
     var dayNightMode: Int
-        get() = intValue("daynight_mode", MODE_FOLLOW_AMAP).let { if (it == 1 || it == 2) it else MODE_FOLLOW_AMAP }
-        set(v) = setIntValue("daynight_mode", if (v == 1 || v == 2) v else MODE_FOLLOW_AMAP)
+        get() = intValue("daynight_mode", MODE_FOLLOW_SUN).let { if (it == 1 || it == 2) it else MODE_FOLLOW_SUN }
+        set(v) = setIntValue("daynight_mode", if (v == 1 || v == 2) v else MODE_FOLLOW_SUN)
 
     /** 白天开始时间（分钟，`daynight_day_start_min`，默认 06:00 = 360）。 */
     var dayStartMin: Int
@@ -219,10 +219,7 @@ class Prefs(context: Context) {
             .putInt("design_video_wallpaper_backend", VideoWallpaper.normalizeBackend(v))
             .apply()
 
-    /** 0=自动探测 1=强制模拟 2=强制真车 */
-    var vehicleSource: Int
-        get() = sp.getInt("vehicle_source", 0)
-        set(v) = sp.edit().putInt("vehicle_source", v).apply()
+    // 注：原 `vehicle_source` 已退役，纯 E03 实车版底层固定走真车通道。
 
     /**
      * 自定义更新地址。
@@ -341,6 +338,41 @@ class Prefs(context: Context) {
     var accentColor: Int
         get() = intValue("accent_color", 0)
         set(value) = setIntValue("accent_color", value)
+
+    /**
+     * 增强桌面 UI 风格（`oem_ui_style`）：
+     * - `"muse"` = **灵动**（默认：流体水银导航、1px 顶部高光、弹性触感、无界车况骨架）
+     * - `"tesla"` = **极简**（哑光直觉平面、水平分段条、克制硬朗圆角）
+     */
+    var oemUiStyle: String
+        get() = stringValue("oem_ui_style", "muse").let { if (it == "tesla") "tesla" else "muse" }
+        set(value) {
+            sp.edit().putString("oem_ui_style", if (value == "tesla") "tesla" else "muse").commit()
+        }
+
+    /**
+     * 增强桌面统一配色主题（`oem_color_theme`，日夜自适应，与 UI 风格正交解耦）：
+     * - `"cobalt"` = 石墨钴蓝（默认）
+     * - `"ember"` = 玄碳炽橙
+     * - `"warm"` = 黑曜暖炭
+     * - `"muse"` = 缪斯霜紫
+     * - `"volt"` = 极夜萤绿
+     */
+    var oemColorTheme: String
+        get() = when (stringValue("oem_color_theme", "cobalt")) {
+            "ember" -> "ember"
+            "warm" -> "warm"
+            "muse" -> "muse"
+            "volt" -> "volt"
+            else -> "cobalt"
+        }
+        set(value) {
+            val normalized = when (value) {
+                "ember", "warm", "muse", "volt" -> value
+                else -> "cobalt"
+            }
+            sp.edit().putString("oem_color_theme", normalized).commit()
+        }
 
     // 氛围灯
 
@@ -913,8 +945,49 @@ class Prefs(context: Context) {
         cloudInstalled = cloudInstalled + key
     }
 
+    fun clearCloudInstalled(sha256: String, file: String) {
+        val key = cloudInstalledKey(sha256, file)
+        val next = cloudInstalled.filterNot { it == key || it == sha256 || it == file }.toSet()
+        if (next.size != cloudInstalled.size) {
+            cloudInstalled = next
+        }
+    }
+
     fun isCloudInstalled(sha256: String, file: String): Boolean =
         cloudInstalledKey(sha256, file) in cloudInstalled
+
+    /** 记录云端应用条目对应的真实 Android 包名，便于实时检测安装态与一键卸载。 */
+    fun saveCloudPackage(sha256: String, file: String, packageName: String) {
+        val key = cloudInstalledKey(sha256, file).trim()
+        val pkg = packageName.trim()
+        if (key.isBlank() || pkg.isBlank()) return
+        val map = readCloudPackageMap().toMutableMap()
+        map[key] = pkg
+        setStringValue(
+            "cloud_installed_pkg_map",
+            map.entries.joinToString("|") { "${it.key}=${it.value}" },
+        )
+    }
+
+    fun cloudPackageFor(sha256: String, file: String): String? {
+        val map = readCloudPackageMap()
+        val key = cloudInstalledKey(sha256, file).trim()
+        return map[key] ?: map[file.trim()]
+    }
+
+    private fun readCloudPackageMap(): Map<String, String> {
+        val raw = stringValue("cloud_installed_pkg_map", "")
+        if (raw.isBlank()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (part in raw.split('|')) {
+            val idx = part.indexOf('=')
+            if (idx <= 0 || idx >= part.lastIndex) continue
+            val k = part.substring(0, idx).trim()
+            val v = part.substring(idx + 1).trim()
+            if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+        }
+        return out
+    }
 
     /**
      * 选中的媒体来源 id（`design_music_source_v1`，存的是来源文案）。
@@ -1055,7 +1128,7 @@ class Prefs(context: Context) {
      * 所以默认值改成 28：**不动这个设置的人，画面跟今天一模一样**。
      */
     var deskTpmsValueSp: Int
-        get() = intValue("desk_tpms_value_sp", 28).coerceIn(10, 48)
+        get() = intValue("desk_tpms_value_sp", 36).coerceIn(10, 48)
         set(value) = setIntValue("desk_tpms_value_sp", value.coerceIn(10, 48))
 
     /**
@@ -1784,8 +1857,8 @@ class Prefs(context: Context) {
         /** 天气定位：最近一次成功定位的时间戳。 */
         const val KEY_WEATHER_FIX_TIME = "weather_fix_time"
 
-        /** 日夜模式：跟随高德（`MODE_FOLLOW_AMAP`，默认值）。 */
-        const val MODE_FOLLOW_AMAP = 0
+        /** 日夜模式：日落日出（`MODE_FOLLOW_SUN`，默认值）。 */
+        const val MODE_FOLLOW_SUN = 0
 
         /** 日夜模式：跟随时间（`MODE_FOLLOW_TIME`）。 */
         const val MODE_FOLLOW_TIME = 1

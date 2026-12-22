@@ -90,8 +90,8 @@ manifest = {
     "version": ver_name,
     "versionCode": int(ver_code),
     "tag": f"v{ver_name}",
-    "name": f"LynkScape E03 {ver_name} ({ver_code})",
-    "notes": notes_formatted or f"LynkScape E03 自建更新源版本 {ver_name} ({ver_code})",
+    "name": f"Neon E03 {ver_name} ({ver_code})",
+    "notes": notes_formatted or f"Neon E03 自建更新源版本 {ver_name} ({ver_code})",
     "publishedAt": published_at,
     "apk": {
         "name": apk_name,

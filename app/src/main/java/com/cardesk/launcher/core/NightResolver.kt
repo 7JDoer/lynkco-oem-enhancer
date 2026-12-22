@@ -98,10 +98,6 @@ object NightResolver {
      */
     fun resolve(prefs: Prefs, context: Context?): Boolean {
         if (!prefs.dayNightEnabled) return prefs.lastAppliedNight() ?: true
-        val mode = DayNight.normalizeMode(prefs.dayNightMode)
-        if (mode == DayNight.MODE_FOLLOW_AMAP) {
-            amapNightUi?.let { return it }
-        }
         return resolve(prefs, context, minuteOfDay())
     }
 
@@ -110,15 +106,16 @@ object NightResolver {
         // 快路径 1：未开启日夜自动切换，直接返回上次应用值，零 Binder / 零 SDK 调用
         if (!prefs.dayNightEnabled) return prefs.lastAppliedNight() ?: true
         val mode = DayNight.normalizeMode(prefs.dayNightMode)
-        // 快路径 2：跟随本地时间，纯内存分钟段计算，零 Binder / 零 SDK 调用
+        // 快路径 2：日落日出（默认），纯内存太阳高度角计算，零 Binder / 零高德依赖
+        if (mode == DayNight.MODE_FOLLOW_SUN) {
+            val sun = SolarTimes.todayWindow(context, prefs)
+            return DayNight.isNight(minuteOfDay, sun.sunriseMin, sun.sunsetMin)
+        }
+        // 快路径 3：跟随本地时间，纯内存分钟段计算，零 Binder / 零 SDK 调用
         if (mode == DayNight.MODE_FOLLOW_TIME) {
             return DayNight.isNight(minuteOfDay, prefs.dayStartMin, prefs.nightStartMin)
         }
-        // 快路径 3：跟随高德且已有高德广播信号，直接命中
-        if (mode == DayNight.MODE_FOLLOW_AMAP) {
-            amapNightUi?.let { return it }
-        }
-        // 需要光感/车端/系统信号回落：优先读取后台缓存，不在主线程同步打 Binder
+        // 系统光感：优先读取后台缓存，不在主线程同步打 Binder
         val lightNight = com.cardesk.launcher.vehicle.AdaptapiDayNight.cachedNightUi()
         if (lightNight != null) return lightNight
         val sysNight = systemNightMode(context)
@@ -129,7 +126,6 @@ object NightResolver {
             minuteOfDay = minuteOfDay,
             dayStartMin = prefs.dayStartMin,
             nightStartMin = prefs.nightStartMin,
-            amapNightUi = amapNightUi,
             sensorNightUi = null,
             carNightUi = carNight,
             systemNightUi = sysNight,
@@ -138,7 +134,7 @@ object NightResolver {
     }
 
     /**
-     * 六个信号源 + 解析结果的**全量快照**（实车闪屏诊断，）。
+     * 信号源 + 解析结果的全量快照（实车闪屏诊断）。
      *
      * 优先读后台缓存，不在主线程同步打车控 Binder。
      */
@@ -147,13 +143,15 @@ object NightResolver {
         val sysNight = systemNightMode(context)
         val carNight = cachedCarDayModeNight(sysNight)
         val minute = minuteOfDay()
+        val sun = SolarTimes.todayWindow(context, prefs)
         val result = DayNight.resolveNightUi(
             enabled = prefs.dayNightEnabled,
             mode = prefs.dayNightMode,
             minuteOfDay = minute,
             dayStartMin = prefs.dayStartMin,
             nightStartMin = prefs.nightStartMin,
-            amapNightUi = amapNightUi,
+            sunSunriseMin = sun.sunriseMin,
+            sunSunsetMin = sun.sunsetMin,
             sensorNightUi = lightNight,
             carNightUi = carNight,
             systemNightUi = sysNight,
@@ -161,7 +159,7 @@ object NightResolver {
         )
         return listOf(
             "night" to result,
-            "amap" to amapNightUi,
+            "sun" to sun.formattedRange(),
             "sensor" to lightNight,
             "car" to carNight,
             "system" to sysNight,

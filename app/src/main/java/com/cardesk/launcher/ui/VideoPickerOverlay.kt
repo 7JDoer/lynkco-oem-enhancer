@@ -3,6 +3,7 @@ package com.cardesk.launcher.ui
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -13,51 +14,33 @@ import android.widget.TextView
 import com.cardesk.launcher.core.VideoLibrary
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import com.cardesk.launcher.oem.widgets.OemGlassPalette
+import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
+import com.cardesk.launcher.oem.widgets.oemCardBg
+import com.cardesk.launcher.oem.widgets.oemDp
+import com.cardesk.launcher.oem.widgets.oemIsNight
+import com.cardesk.launcher.oem.widgets.oemSurfaceBg
 import com.cardesk.launcher.ui.anim.Motion
 import com.cardesk.launcher.ui.anim.MotionSpec
 
 /**
  * **应用内视频选择器**（不依赖系统选择器）。
  *
- * ## 为什么要有这个
- *
- * 实车（领克 AAOS 820A）上系统选择器不可靠：诊断包里
- * `视频壁纸：收到选视频结果 resultCode=0 uri=null` ⇒ 选择器秒退且不带 uri，
- * 系统里也查不到 `documentsui`。
- *
- * ⇒ 我们**自己列**车机存储里的视频文件让用户点。
- *
- * ## 形态
- *
- * 参照 [SourceMenuLayer]：一个全屏层 = 遮罩 + 居中面板；
- * 面板自上而下 = 标题 / 状态行 / 可滚动列表 / 底部按钮行。
- * 列表每行两行字：**文件名** + 「大小 · 日期 · 时长」。
- *
- * ## 线程
- *
- * 扫描在**后台线程**做（车机存储里可能有几千个文件），
- * 结果切回主线程刷新列表 ⇒ 打开面板时不会卡。
+ * 扫描本地 `Download/CarDesk` 目录的视频文件供用户直接点选导入，
+ * 避免车机缺少 `documentsui` 导致系统文件选择器无法返回 URI。
  */
 class VideoPickerOverlay(context: Context) : FrameLayout(context) {
 
     companion object {
-        private const val PANEL_W = 760
-        private const val PANEL_MAX_H = 720
-        private const val LIST_H = 460
-        private const val ITEM_H = 76
-        private const val HEADER_TEXT = 22f
-        private const val ITEM_TEXT = 20f
-        private const val META_TEXT = 15f
-        private const val STATUS_TEXT = 16f
-        private const val BUTTON_TEXT = 18f
-
-        private val PANEL_BG = 0xEB161E2C.toInt()
-        private val PANEL_STROKE = 0x29FFFFFF.toInt()
-        private val HEADER_COLOR = 0xFF61E6EEFA.toInt()
-        private val ITEM_COLOR = 0xFFEEF3FA.toInt()
-        private val META_COLOR = 0xFF9AA7B8.toInt()
-        private val ACCENT = 0xFF17BEBB.toInt()
-        private val DANGER = 0xFFEB161E.toInt()
+        private const val PANEL_W = 860
+        private const val PANEL_MAX_H = 780
+        private const val LIST_H = 440
+        private const val ITEM_H = 92
+        private const val HEADER_TEXT = 30f
+        private const val ITEM_TEXT = 22f
+        private const val META_TEXT = 18f
+        private const val STATUS_TEXT = 19f
+        private const val BUTTON_TEXT = 20f
     }
 
     /** 用户选了哪个视频。 */
@@ -66,32 +49,38 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
     /** 点了「用系统选择器」。 */
     var onUseSystemPicker: (() -> Unit)? = null
 
+    /** 底部留白（E03 原厂底栏高度），保证弹窗垂直居中在安全区域内。 */
+    var bottomReservePx: Int = 0
+
+    /** 关闭退场完成后的回调（供宿主移除视图）。 */
+    var onDismiss: (() -> Unit)? = null
+
+    private val glassPal = OemGlassPalette.of(oemIsNight(context))
     private val main = Handler(Looper.getMainLooper())
     private val scrim = View(context)
     private val panel = LinearLayout(context)
-    private val statusText = Ui.text(context, "正在扫描…", STATUS_TEXT, META_COLOR)
+    private val statusText = Ui.text(context, "正在扫描…", STATUS_TEXT, glassPal.textSub)
     private val listBox = LinearLayout(context)
     private var opened = false
     private var scanning = false
 
     init {
-        scrim.setBackgroundColor(0x00000000)
+        scrim.setBackgroundColor(if (glassPal.night) 0xA8000000.toInt() else 0x7A0B1220)
         scrim.isClickable = true
-        Motion.press(scrim)
         scrim.setOnClickListener { hide() }
         addView(scrim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         panel.orientation = LinearLayout.VERTICAL
-        panel.setPadding(24, 20, 24, 20)
-        panel.background = Ui.round(PANEL_BG, 26f, 1f, PANEL_STROKE)
+        panel.setPadding(30, 26, 30, 26)
+        panel.background = oemSurfaceBg(context, glassPal, radiusDp = glassPal.cardRadiusDp, elevated = true)
         panel.isClickable = true
         addView(panel, LayoutParams(PANEL_W, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        val header = Ui.text(context, "选择视频壁纸", HEADER_TEXT, HEADER_COLOR, bold = true)
-        header.setPadding(6, 0, 0, 6)
+        val header = Ui.text(context, "选择视频壁纸", HEADER_TEXT, glassPal.textMain, bold = true)
+        header.setPadding(4, 0, 0, 8)
         panel.addView(header, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        statusText.setPadding(6, 0, 0, 10)
+        statusText.setPadding(4, 0, 0, 14)
         panel.addView(statusText, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val scroll = ScrollView(context).apply {
@@ -106,32 +95,32 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
         // 底部按钮行
         val footer = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         footer.addView(
-            button("重新扫描", ACCENT) { startScan() },
-            LinearLayout.LayoutParams(0, 56, 1f).apply { rightMargin = 12 },
+            button("重新扫描", glassPal.accent) { startScan() },
+            LinearLayout.LayoutParams(0, 58, 1f).apply { rightMargin = 12 },
         )
         footer.addView(
-            button("用系统选择器", META_COLOR) {
-                hide()
+            button("系统选择器", glassPal.textMain) {
+                hide(notifyDismiss = false)
                 onUseSystemPicker?.invoke()
             },
-            LinearLayout.LayoutParams(0, 56, 1f).apply { rightMargin = 12 },
+            LinearLayout.LayoutParams(0, 58, 1f).apply { rightMargin = 12 },
         )
         footer.addView(
-            button("取消", DANGER) { hide() },
-            LinearLayout.LayoutParams(0, 56, 1f),
+            button("取消", glassPal.textSub) { hide() },
+            LinearLayout.LayoutParams(0, 58, 0.85f),
         )
-        footer.setPadding(0, 14, 0, 0)
+        footer.setPadding(0, 18, 0, 0)
         panel.addView(footer, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         visibility = View.GONE
     }
 
     private fun button(label: String, color: Int, onClick: () -> Unit): TextView {
-        val tv = Ui.text(context, label, BUTTON_TEXT, color)
+        val tv = Ui.text(context, label, BUTTON_TEXT, color, bold = true)
         tv.gravity = Gravity.CENTER
-        tv.background = Ui.round(0x22FFFFFF, 14f, 1f, 0x33FFFFFF)
+        tv.background = oemCardBg(context, glassPal.softBg, glassPal.border, oemDp(context, glassPal.buttonRadiusDp))
         tv.isClickable = true
-        Motion.press(tv)
+        oemAttachTactilePress(tv)
         tv.setOnClickListener { onClick() }
         return tv
     }
@@ -140,16 +129,18 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
     fun show() {
         opened = true
         visibility = View.VISIBLE
-        Motion.enterSheet(panel, null)
+        Motion.enterSheet(panel, scrim)
         startScan()
         Logx.event(LogTags.SETTING, "视频库：打开选择器")
     }
 
-    fun hide() {
+    fun hide(notifyDismiss: Boolean = true) {
         if (!opened) return
         opened = false
         panel.animate().cancel()
         panel.animate().withEndAction(null)
+        scrim.animate().cancel()
+        scrim.animate().alpha(0f).setDuration(MotionSpec.SHEET_EXIT_DURATION).start()
         panel.animate()
             .alpha(0f)
             .scaleX(MotionSpec.SHEET_ENTER_SCALE)
@@ -164,6 +155,8 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
                 panel.scaleX = 1f
                 panel.scaleY = 1f
                 panel.translationY = 0f
+                scrim.alpha = 1f
+                if (notifyDismiss) onDismiss?.invoke()
             }
             .start()
         Logx.event(LogTags.SETTING, "视频库：关闭选择器")
@@ -171,16 +164,11 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
 
     val isOpen: Boolean get() = opened
 
-    /**
-     * 扫我们自己的目录（后台线程）。
-     *
-     * ⚠️ **只扫 `Download/CarDesk` 这一个目录**（局域网传输的上传落点）——
-     * 扫整个共享存储会卡（车机上可能有几千个文件）。
-     */
+    /** 扫描本地视频目录（后台线程）。 */
     fun startScan() {
         if (scanning) return
         scanning = true
-        statusText.text = "正在扫描…"
+        statusText.text = "正在扫描本地视频…"
         listBox.removeAllViews()
         val ctx = context.applicationContext
         Thread {
@@ -197,34 +185,45 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
     private fun showItems(items: List<VideoLibrary.Item>) {
         listBox.removeAllViews()
         if (items.isEmpty()) {
-            statusText.text = "没找到视频文件"
+            statusText.text = "未找到视频文件"
             val tip = Ui.text(
                 context,
-                "视频要先放进这台车的 ${VideoLibrary.SHARE_DIR_NAME} 目录：\n" +
-                    "设置 → 局域网传输 → 手机扫码上传视频，传完回来点「重新扫描」。\n" +
-                    "也可以点「用系统选择器」走系统那条路。",
+                "把 MP4 视频放入车机的 ${VideoLibrary.SHARE_DIR_NAME} 目录" +
+                    "（可通过 U 盘拷贝，或前往「在线壁纸库」下载动态壁纸），放入后点「重新扫描」。\n" +
+                    "也可以点「系统选择器」从系统文件管理器导入。",
                 META_TEXT,
-                META_COLOR,
-            )
-            tip.setPadding(6, 4, 0, 0)
+                glassPal.textSub,
+            ).apply {
+                setLineSpacing(8f, 1f)
+                setPadding(6, 8, 6, 0)
+            }
             listBox.addView(tip, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             return
         }
-        statusText.text = "找到 ${items.size} 个视频，点一个即可导入"
+        statusText.text = "找到 ${items.size} 个视频，点选即可导入"
         for (item in items) {
-            listBox.addView(row(item), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, ITEM_H))
+            listBox.addView(
+                row(item),
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, ITEM_H).apply { bottomMargin = 10 },
+            )
         }
     }
 
     /** 一行：文件名 + 元信息。 */
     private fun row(item: VideoLibrary.Item): View {
-        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        box.setPadding(10, 8, 10, 8)
-        box.background = Ui.round(0x14FFFFFF, 12f)
-        box.isClickable = true
-        Motion.press(box)
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(18, 12, 18, 12)
+            background = oemCardBg(context, glassPal.softBg, glassPal.border, oemDp(context, glassPal.tileRadiusDp))
+            isClickable = true
+            oemAttachTactilePress(this)
+        }
 
-        val name = Ui.text(context, item.name, ITEM_TEXT, ITEM_COLOR)
+        val name = Ui.text(context, item.name, ITEM_TEXT, glassPal.textMain, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
         box.addView(name, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val meta = buildList {
@@ -232,8 +231,11 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
             if (item.modifiedAt > 0L) add(formatDate(item.modifiedAt))
             if (item.path.isNotEmpty()) add(item.path)
         }.joinToString("  ·  ")
-        val metaText = Ui.text(context, meta, META_TEXT, META_COLOR)
-        metaText.setPadding(0, 4, 0, 0)
+        val metaText = Ui.text(context, meta, META_TEXT, glassPal.textSub).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setPadding(0, 6, 0, 0)
+        }
         box.addView(metaText, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         box.setOnClickListener {
@@ -244,7 +246,7 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
                 "size" to item.sizeBytes,
                 "path" to item.path,
             )
-            hide()
+            hide(notifyDismiss = false)
             onPick?.invoke(item)
         }
         return box
@@ -265,17 +267,19 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
         if (!opened) return
-        // 面板居中；高度超过上限就压扁（列表自己可滚）。
-        val maxH = minOf(PANEL_MAX_H, height - 80)
+        val availH = (height - bottomReservePx).coerceAtLeast(360)
+        val maxH = minOf(PANEL_MAX_H, availH - 48)
+        val pw = minOf(PANEL_W, width - 48).coerceAtLeast(480)
         panel.measure(
-            View.MeasureSpec.makeMeasureSpec(PANEL_W, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(pw, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST),
         )
+        val top = ((availH - panel.measuredHeight) / 2).coerceAtLeast(24)
         panel.layout(
-            (width - PANEL_W) / 2,
-            (height - panel.measuredHeight) / 2,
-            (width + PANEL_W) / 2,
-            (height + panel.measuredHeight) / 2,
+            (width - pw) / 2,
+            top,
+            (width + pw) / 2,
+            top + panel.measuredHeight,
         )
     }
 }

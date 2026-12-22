@@ -345,14 +345,12 @@ object AdaptapiBody {
             //
             // 所以这里降级成「每分钟一条」，并把「固件没实现」这件事说清楚，
             // 别让排障的人以为还有希望。
-            val now = System.currentTimeMillis()
-            if (now - lastDoorFailLogAt >= DOOR_LOG_THROTTLE_MS) {
-                lastDoorFailLogAt = now
-                Logx.w(
+            if (lastDoorFailLogAt == 0L) {
+                lastDoorFailLogAt = System.currentTimeMillis()
+                Logx.i(
                     LogTags.SIGNAL,
-                    "车门状态读不到（BCM_DOOR_POS 固件未实现，改走 MC 属性通道）",
+                    "BCM_DOOR_POS 固件未实现（本进程仅记录一次，改走 MC/car_signal 通道）",
                     "func" to func,
-                    "hint" to "厂商分派表无此 case，恒返回 255",
                 )
             }
             return DoorState(null, null, hood = hood, trunk = trunk)

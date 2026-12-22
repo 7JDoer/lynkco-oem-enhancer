@@ -11,7 +11,7 @@ import com.cardesk.launcher.core.Skin
 import com.cardesk.launcher.ui.pages.Cards
 
 /**
- * 设置浮层：日夜模式、壁纸、车辆数据源。
+ * 设置浮层：日夜模式、壁纸。
  * 所有设置都立即生效并写入 SharedPreferences。
  */
 @SuppressLint("ViewConstructor")
@@ -20,19 +20,16 @@ class SettingsPanelView(
     private val pal: Palette,
     nightMode: Int,
     wallpaper: Int,
-    vehicleSource: Int,
     source: String,
 ) : FrameLayout(context) {
 
     var onClose: (() -> Unit)? = null
     var onNightMode: ((Int) -> Unit)? = null
     var onWallpaper: ((Int) -> Unit)? = null
-    var onVehicleSource: ((Int) -> Unit)? = null
     var onReset: (() -> Unit)? = null
 
     private val nightChips = ArrayList<ChipButton>()
     private val wallpaperChips = ArrayList<ChipButton>()
-    private val sourceChips = ArrayList<ChipButton>()
 
     init {
         // 遮罩跟随主题（夜 0xA808090C / 日 0x61181A20），不再写死 60% 黑。
@@ -84,19 +81,7 @@ class SettingsPanelView(
             Ui.linear(-1, 68),
         )
 
-        card.addView(Cards.gap(context, 24))
-        card.addView(Ui.text(context, "车辆数据源", 24f, secondaryText))
-        card.addView(Cards.gap(context, 12))
-        card.addView(
-            chipRow(
-                context,
-                listOf("自动探测", "模拟车辆", "真车通道"),
-                vehicleSource,
-                sourceChips,
-            ) { index -> onVehicleSource?.invoke(index) },
-            Ui.linear(-1, 68),
-        )
-        card.addView(Cards.gap(context, 12))
+        card.addView(Cards.gap(context, 16))
         card.addView(Ui.text(context, "当前通道：$source", 20f, secondaryText))
 
         card.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))

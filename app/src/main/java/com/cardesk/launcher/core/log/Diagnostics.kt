@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import com.cardesk.launcher.BuildConfig
+import com.cardesk.launcher.core.JsonLite
 import com.cardesk.launcher.core.media.MediaKeyRuntime
 import com.cardesk.launcher.core.media.MusicController
 import com.cardesk.launcher.vehicle.VehicleController
@@ -16,9 +18,12 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -55,9 +60,36 @@ object Diagnostics {
         data class Fail(val reason: String) : Result()
     }
 
+    /** 云端上传结果。 */
+    sealed class UploadResult {
+        data class Ok(
+            val remoteFile: String,
+            val bytes: Long,
+            val fileCount: Int,
+            val includedLogcat: Boolean,
+        ) : UploadResult()
+
+        data class Fail(val reason: String) : UploadResult()
+    }
+
+    private data class BuiltPack(
+        val zipFile: File,
+        val fileName: String,
+        val fileCount: Int,
+        val bytes: Long,
+        val includedLogcat: Boolean,
+    )
+
     private const val TAG = LogTags.LOG
     private const val PUBLIC_DIR_NAME = "CarDesk"
     private const val STAMP_FMT = "yyyyMMdd-HHmmss"
+    private const val LOGCAT_ERRORS_MAX_BYTES = 1536 * 1024 // 1.5 MB 全缓冲区 W/E/F 尾部
+    private const val LOGCAT_TAIL_LINES = 10_000
+    private const val LOGCAT_TAIL_MAX_BYTES = 2 * 1024 * 1024 // 2 MB 最近 10000 行全量上下文
+    private const val UPLOAD_MAX_BYTES = 5L * 1024 * 1024
+
+    val UPLOAD_HOST: String = BuildConfig.OEM_UPDATE_HOST.trim().ifEmpty { "ota.jdoer.com" }
+    val UPLOAD_URL: String = "https://$UPLOAD_HOST/api/diag-upload"
 
     /**
      * 打进诊断包的日志总字节上限（2MB）。
@@ -95,120 +127,258 @@ object Diagnostics {
     )
 
     /**
-     * 氛围灯自检要列的关键常量（**按名解析**，不硬编码十进制）。
-     *
-     * 真机上「灯不亮」有几种原因：功能号按名解析不到 /
-     * 通道没就绪 / 权限没批 / 频谱没数据。
-     * 这一段把这几件事一次性列清，不用再翻日志。
-     */
-    private val AMBIENT_CONSTANTS = listOf(
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_INTERACTIVE_EFFECT,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_MAIN_COLOR,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_EXPERIENCE,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_COLOR_SET,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_BRIGHTNESS_DRIVING,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_BRIGHTNESS_STATIONARY,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_MAIN_ZONES,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_TOP_ZONES,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.FUNC_AMBIENT_BOT_ZONES,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.AMBIENT_MAIN_COLOR_SET_COLOR,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.AMBIENT_BRIGHTNESS_HIGH,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.AMBIENT_BRIGHTNESS_LOW,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.AMBIENT_BRIGHTNESS_STATIONARY_HIGH,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.AMBIENT_BRIGHTNESS_STATIONARY_LOW,
-        com.cardesk.launcher.vehicle.AdaptapiConstants.AMBIENT_EXPERIENCE_CUSTOM,
-    )
-
-    /**
-     * 导出诊断包。
+     * 导出诊断包到本地公共目录（`Download/CarDesk/`）。
      *
      * 必须在**后台线程**调用（会读文件、写 zip、拷到公共目录）。
      */
     fun export(context: Context): Result {
         val app = context.applicationContext
-        val stamp = SimpleDateFormat(STAMP_FMT, Locale.CHINA).format(Date())
-        val name = "cardesk-logs-$stamp.zip"
         return try {
-            // 落盘是后台线程做的—— 先等队列排空，
-            // 否则包里会少最后几行（尤其是刚刚触发的异常）。
-            Logx.flush(2000L)
-            // 从**最新**的文件往回装，装满 PACK_LOG_BYTES 就停。
-            //
-            // （验收 P1-1）：**最新的文件永远要进包**。
-            //
-            // 旧逻辑是「装不下就 `continue` 跳过这个文件」——
-            // 于是当当前会话的日志文件本身超过 PACK_LOG_BYTES（2MB）时，
-            // 它被跳过，包里只剩**更老的**小文件：
-            // 实车排障最需要的「刚刚发生了什么」反而不在包里。
-            // （的单文件轮换失效把当前文件撑到 2.8MB，才把这个老问题顶出来。）
-            //
-            // 现在：装不下时**取该文件的尾部**（保留最近的内容），
-            // 而不是跳过它 —— 「最近的日志」永远拿得到。
-            val all = Logx.logDirectory()?.listFiles().orEmpty().sortedBy { it.lastModified() }
-            val picked = ArrayList<Picked>()
-            var pickedBytes = 0L
-            var tailCutBytes = 0L
-            for (f in all.asReversed()) {
-                val remain = PACK_LOG_BYTES - pickedBytes
-                if (remain <= 0L) break
-                val len = f.length()
-                if (len <= remain) {
-                    picked.add(Picked(f, -1L))
-                    pickedBytes += len
-                } else {
-                    // 装不下 ⇒ 取**尾部** remain 字节（最新的一段），并就此停下
-                    picked.add(Picked(f, remain))
-                    tailCutBytes = remain
-                    pickedBytes += remain
-                    break
-                }
-            }
-            val logs = picked.map { it.file }
-            val droppedFiles = all.size - picked.size
-            val summary = summary(app, droppedFiles > 0, droppedFiles, tailCutBytes)
-            val cacheZip = File(app.cacheDir, name)
-            var bytes = 0L
-            ZipOutputStream(FileOutputStream(cacheZip)).use { zos ->
-                zos.putNextEntry(ZipEntry("summary.txt"))
-                zos.write(summary.toByteArray(Charsets.UTF_8))
-                zos.closeEntry()
-                for (item in picked) {
-                    val entryName = "logs/${item.file.name}"
-                    zos.putNextEntry(ZipEntry(entryName))
-                    if (item.bytes < 0L || item.file.length() <= item.bytes) {
-                        item.file.inputStream().use { it.copyTo(zos) }
-                    } else {
-                        copyTail(zos, item.file, item.bytes)
+            val pack = buildPackZip(app, namePrefix = PACK_NAME_PREFIX, includeLogcat = true)
+            try {
+                val target = publish(app, pack.zipFile, pack.fileName)
+                pruneOldPacks(app)
+                when (target) {
+                    is PublishResult.PublishedUri -> {
+                        Logx.i(
+                            TAG, "诊断包已导出",
+                            "uri" to target.contentUri, "bytes" to pack.bytes,
+                            "files" to pack.fileCount, "logcat" to pack.includedLogcat,
+                        )
+                        Result.Ok(target.contentUri, target.display, pack.fileCount, pack.bytes)
                     }
-                    zos.closeEntry()
+                    is PublishResult.Path -> {
+                        Logx.i(
+                            TAG, "诊断包已导出",
+                            "path" to target.path, "bytes" to pack.bytes,
+                            "files" to pack.fileCount, "logcat" to pack.includedLogcat,
+                        )
+                        Result.Ok(null, target.path, pack.fileCount, pack.bytes)
+                    }
+                    is PublishResult.Fail -> {
+                        Logx.w(TAG, "诊断包导出失败", "reason" to target.reason)
+                        Result.Fail(target.reason)
+                    }
                 }
-            }
-            bytes = cacheZip.length()
-
-            val target = publish(app, cacheZip, name)
-            // 公共目录已经有副本了，cache 里的临时 zip 用完就删（车机存储紧张）
-            runCatching { cacheZip.delete() }
-            // 公共目录里的旧诊断包只留最近几份
-            pruneOldPacks(app)
-            when (target) {
-                is PublishResult.PublishedUri -> {
-                    Logx.i(TAG, "诊断包已导出", "uri" to target.contentUri, "bytes" to bytes, "files" to logs.size)
-                    Result.Ok(target.contentUri, target.display, logs.size, bytes)
-                }
-                is PublishResult.Path -> {
-                    Logx.i(TAG, "诊断包已导出", "path" to target.path, "bytes" to bytes, "files" to logs.size)
-                    Result.Ok(null, target.path, logs.size, bytes)
-                }
-                is PublishResult.Fail -> {
-                    Logx.w(TAG, "诊断包导出失败", "reason" to target.reason)
-                    Result.Fail(target.reason)
-                }
+            } finally {
+                // 公共目录已经有副本了，cache 里的临时 zip 用完就删（车机存储紧张）
+                runCatching { pack.zipFile.delete() }
             }
         } catch (t: Throwable) {
             Logx.e(TAG, "诊断包导出异常", t)
             Result.Fail(t.message ?: t.javaClass.simpleName)
         }
     }
+
+    /**
+     * 手动打包并上传诊断包到自建私有云服务器（`https://ota.jdoer.com/api/diag-upload`）。
+     *
+     * 必须在**后台线程**调用；临时 zip 上传完立即删除，不占车机存储。
+     */
+    fun uploadToCloud(context: Context): UploadResult {
+        val token = BuildConfig.OEM_DIAG_UPLOAD_TOKEN.trim()
+        if (token.isEmpty()) {
+            return UploadResult.Fail("当前安装包未配置上传密钥")
+        }
+        val app = context.applicationContext
+        var pack: BuiltPack? = null
+        return try {
+            pack = buildPackZip(app, namePrefix = "e03-diag-", includeLogcat = true)
+            if (pack.bytes <= 0L) {
+                return UploadResult.Fail("诊断包为空")
+            }
+            if (pack.bytes > UPLOAD_MAX_BYTES) {
+                return UploadResult.Fail("诊断包超过 5MB 上限")
+            }
+
+            val conn = (URL(UPLOAD_URL).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 30_000
+                doOutput = true
+                setFixedLengthStreamingMode(pack.bytes)
+                setRequestProperty("User-Agent", "CarDesk-E03")
+                setRequestProperty("Content-Type", "application/zip")
+                setRequestProperty("X-Upload-Token", token)
+                setRequestProperty("X-Filename", pack.fileName)
+            }
+            try {
+                conn.outputStream.use { out ->
+                    pack.zipFile.inputStream().use { input -> input.copyTo(out, 16 * 1024) }
+                }
+                val code = conn.responseCode
+                val respText = runCatching {
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                }.getOrDefault("")
+                if (code !in 200..299) {
+                    val err = JsonLite.parseObject(respText)?.let { JsonLite.str(it, "error") }.orEmpty()
+                    val reason = if (err.isNotBlank()) "HTTP $code ($err)" else "HTTP $code"
+                    Logx.w(TAG, "诊断包云端上传失败", "reason" to reason, "bytes" to pack.bytes)
+                    return UploadResult.Fail(reason)
+                }
+                val remoteFile = JsonLite.parseObject(respText)
+                    ?.let { JsonLite.str(it, "file") }
+                    .orEmpty()
+                    .ifBlank { pack.fileName }
+                Logx.i(
+                    TAG, "诊断包已上传到云端",
+                    "file" to remoteFile, "bytes" to pack.bytes,
+                    "files" to pack.fileCount, "logcat" to pack.includedLogcat,
+                )
+                UploadResult.Ok(remoteFile, pack.bytes, pack.fileCount, pack.includedLogcat)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (t: Throwable) {
+            Logx.w(TAG, "诊断包云端上传异常", t)
+            UploadResult.Fail(t.message ?: t.javaClass.simpleName)
+        } finally {
+            runCatching { pack?.zipFile?.delete() }
+        }
+    }
+
+    private fun buildPackZip(app: Context, namePrefix: String, includeLogcat: Boolean): BuiltPack {
+        val stamp = SimpleDateFormat(STAMP_FMT, Locale.CHINA).format(Date())
+        val name = "$namePrefix$stamp.zip"
+        // 落盘是后台线程做的—— 先等队列排空，
+        // 否则包里会少最后几行（尤其是刚刚触发的异常）。
+        Logx.flush(2000L)
+        val all = Logx.logDirectory()?.listFiles().orEmpty().sortedBy { it.lastModified() }
+        val picked = ArrayList<Picked>()
+        var pickedBytes = 0L
+        var tailCutBytes = 0L
+        for (f in all.asReversed()) {
+            val remain = PACK_LOG_BYTES - pickedBytes
+            if (remain <= 0L) break
+            val len = f.length()
+            if (len <= remain) {
+                picked.add(Picked(f, -1L))
+                pickedBytes += len
+            } else {
+                // 装不下 ⇒ 取**尾部** remain 字节（最新的一段），并就此停下
+                picked.add(Picked(f, remain))
+                tailCutBytes = remain
+                pickedBytes += remain
+                break
+            }
+        }
+        val droppedFiles = all.size - picked.size
+        val summary = summary(app, droppedFiles > 0, droppedFiles, tailCutBytes)
+        val logcatErrors = if (includeLogcat) {
+            captureLogcatBounded(listOf("logcat", "-d", "-v", "threadtime", "*:W"), LOGCAT_ERRORS_MAX_BYTES)
+        } else {
+            null
+        }
+        val logcatTail = if (includeLogcat) {
+            captureLogcatBounded(
+                listOf("logcat", "-d", "-v", "threadtime", "-t", LOGCAT_TAIL_LINES.toString()),
+                LOGCAT_TAIL_MAX_BYTES,
+            )
+        } else {
+            null
+        }
+        val cacheZip = File(app.cacheDir, name)
+        ZipOutputStream(FileOutputStream(cacheZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("summary.txt"))
+            zos.write(summary.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            if (logcatErrors != null && logcatErrors.isNotEmpty()) {
+                zos.putNextEntry(ZipEntry("logcat-errors.txt"))
+                zos.write(logcatErrors)
+                zos.closeEntry()
+            }
+            if (logcatTail != null && logcatTail.isNotEmpty()) {
+                zos.putNextEntry(ZipEntry("logcat-tail.txt"))
+                zos.write(logcatTail)
+                zos.closeEntry()
+            }
+            for (item in picked) {
+                val entryName = "logs/${item.file.name}"
+                zos.putNextEntry(ZipEntry(entryName))
+                if (item.bytes < 0L || item.file.length() <= item.bytes) {
+                    item.file.inputStream().use { it.copyTo(zos) }
+                } else {
+                    copyTail(zos, item.file, item.bytes)
+                }
+                zos.closeEntry()
+            }
+        }
+        val hasLogcat = (logcatErrors != null && logcatErrors.isNotEmpty()) ||
+            (logcatTail != null && logcatTail.isNotEmpty())
+        return BuiltPack(
+            zipFile = cacheZip,
+            fileName = name,
+            fileCount = picked.size,
+            bytes = cacheZip.length(),
+            includedLogcat = hasLogcat,
+        )
+    }
+
+    /**
+     * 采集系统 logcat 输出并严格保留**最新尾部** [maxBytes] 字节（对齐换行边界，内存严格有界）。
+     *
+     * 采用双桶滚动窗口（`prev` + `curr`，单桶上限 [maxBytes]），即便 logcat 环倾倒出几十 MB，
+     * 峰值内存也封顶在 `2 * maxBytes`，且永远保留**最近**的那一段，不会截断丢掉刚发生的崩溃。
+     */
+    private fun captureLogcatBounded(cmd: List<String>, maxBytes: Int): ByteArray? = runCatching {
+        val proc = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+        var prev = ByteArray(0)
+        var curr = java.io.ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+        var overflowed = false
+        val reader = Thread({
+            runCatching {
+                proc.inputStream.use { ins ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        var off = 0
+                        while (off < n) {
+                            val room = maxBytes - curr.size()
+                            if (room <= 0) {
+                                prev = curr.toByteArray()
+                                curr = java.io.ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+                                overflowed = true
+                                continue
+                            }
+                            val take = minOf(n - off, room)
+                            curr.write(buf, off, take)
+                            off += take
+                        }
+                    }
+                }
+            }
+        }, "cardesk-logcat-cap")
+        reader.start()
+        val finished = proc.waitFor(5L, TimeUnit.SECONDS)
+        if (!finished) proc.destroyForcibly()
+        reader.join(1000L)
+
+        val tailCurr = curr.toByteArray()
+        val combined = if (!overflowed) {
+            tailCurr
+        } else {
+            val needFromPrev = (maxBytes - tailCurr.size).coerceIn(0, prev.size)
+            val out = ByteArray(needFromPrev + tailCurr.size)
+            if (needFromPrev > 0) {
+                System.arraycopy(prev, prev.size - needFromPrev, out, 0, needFromPrev)
+            }
+            System.arraycopy(tailCurr, 0, out, needFromPrev, tailCurr.size)
+            out
+        }
+        if (combined.isEmpty()) return@runCatching null
+        if (!overflowed) return@runCatching combined
+        // 丢掉被头部截断的那半行，保证第一行就是完整的时间戳行
+        val nl = combined.indexOf('\n'.code.toByte())
+        if (nl in 0 until combined.size - 1) {
+            combined.copyOfRange(nl + 1, combined.size)
+        } else {
+            combined
+        }
+    }.getOrNull()
 
     /**
      * 装进诊断包的一个日志文件。
@@ -437,57 +607,6 @@ object Diagnostics {
                 .append('\n')
         }.onFailure { sb.append("车控信号采样读取失败: ").append(it.message).append('\n') }
         // 开机自动切换驾驶模式。
-        //
-        // 用户报「自动切换驾驶模式功能无效」时，光看「空调状态」看不出任何东西 ——
-        // 这个开关以前只存不执行，得能看到：开关开没开、目标是谁、
-        // 上次什么时候跑的、跑出来是什么结果。
-        sb.append("\n---- 驾驶模式自动切换（第135轮）----\n")
-        runCatching {
-            val p = com.cardesk.launcher.core.Prefs(app)
-            sb.append("enabled: ").append(p.startSwitchEnabled).append('\n')
-            sb.append("target: ").append(p.startSwitchMode)
-                .append(" (").append(com.cardesk.launcher.vehicle.DriveMode.fullLabel(p.startSwitchMode))
-                .append(")\n")
-            sb.append("lastAt: ").append(p.driveModeSwitchLastAt).append('\n')
-            sb.append("lastResult: ").append(p.driveModeSwitchLastResult.ifEmpty { "无" }).append('\n')
-        }.onFailure { sb.append("驾驶模式自动切换读取失败: ").append(it.message).append('\n') }
-        sb.append("\n---- 发动机启停自动保持（BUG-20261130-01）----\n")
-        runCatching {
-            val p = com.cardesk.launcher.core.Prefs(app)
-            sb.append("enabled: ").append(p.issKeepEnabled).append('\n')
-            sb.append("lastAt: ").append(p.issAutoLastAt)
-                .append(" (").append(timeText(p.issAutoLastAt)).append(")\n")
-            // 开机内单调时钟：重启会归零。上一轮遗留的 lastAt 往往就在「上一次开机」里，
-            // 不把这两个时间摆在一起，光看墙上时钟根本看不出「冷却跨了重启」。
-            sb.append("lastUptimeMs: ").append(p.issAutoLastUptime)
-                .append(" (本次开机已 ").append(android.os.SystemClock.elapsedRealtime()).append("ms)\n")
-            sb.append("lastBootAt: ").append(timeText(p.issAutoLastBootAt))
-                .append("  bootCount: ").append(p.issAutoLastBootCount)
-                .append("  nowBootCount: ")
-                .append(
-                    runCatching {
-                        android.provider.Settings.Global.getInt(
-                            app.contentResolver,
-                            android.provider.Settings.Global.BOOT_COUNT,
-                            -1,
-                        )
-                    }.getOrDefault(-1),
-                )
-                .append('\n')
-            sb.append("lastConfirmed: ").append(p.issAutoLastConfirmed).append('\n')
-            sb.append("unconfirmedTries: ").append(p.issAutoUnconfirmed).append('\n')
-            sb.append("lastResult: ").append(p.issAutoLastResult.ifEmpty { "无" }).append('\n')
-            sb.append("current: ")
-            runCatching {
-                val state = com.cardesk.launcher.vehicle.VehicleController.readIssState()
-                sb.append(state?.label() ?: "车控通道未就绪")
-                if (state != null) {
-                    sb.append(" (supported=").append(state.supported)
-                        .append(", raw=").append(state.raw).append(')')
-                }
-            }.onFailure { sb.append("读取失败: ").append(it.message) }
-            sb.append('\n')
-        }.onFailure { sb.append("发动机启停自动保持读取失败: ").append(it.message).append('\n') }
         sb.append("空调状态: ")
         runCatching { sb.append(VehicleController.state.toString()) }
             .onFailure { sb.append("读取失败: ").append(it.message) }
@@ -688,49 +807,6 @@ object Diagnostics {
                 .append(com.cardesk.launcher.core.HiddenApiCompat.tryExempt()).append('\n')
             sb.append(com.cardesk.launcher.core.CarCapabilityProbe.probe(app)).append('\n')
         }.onFailure { sb.append("能力探测失败: ").append(it.message).append('\n') }
-
-        // 氛围灯自检（这一轮新增）：
-        // 「灯不亮」有好几种原因（频谱没权限 / 频谱没数据 / 车控通道没就绪 /
-        // 厂商功能号按名解析不到），以前诊断包里**一件都看不到**，
-        // 只能翻几百行日志猜。这里一次性列清。
-        sb.append("\n---- 氛围灯 ----\n")
-        runCatching {
-            val analyzer = com.cardesk.launcher.core.audio.SpectrumAnalyzer.get()
-            sb.append("录音权限: ")
-                .append(com.cardesk.launcher.core.Permissions.describeRecordAudioState(app)).append('\n')
-            sb.append("频谱状态: ").append(analyzer.state.label)
-            if (analyzer.stateReason.isNotBlank()) {
-                sb.append("（").append(analyzer.stateReason).append("）")
-            }
-            sb.append(" 来源=").append(analyzer.sourceLabel).append('\n')
-            sb.append("灯珠通道: ")
-                .append(com.cardesk.launcher.core.ambient.AmbientLightController.api().backendName)
-                .append('\n')
-            // 频谱的**口径**也列出来 ——
-            // 「频谱有没有起来」只看状态不够，还要看我们按什么口径在算。
-            sb.append("频谱口径: 分段=")
-                .append(com.cardesk.launcher.core.audio.SpectrumBands.DEFAULT_BAND_COUNT)
-                .append(" 采集点数=")
-                .append(
-                    // 报**实际**用上的点数（期望值会被设备范围夹小 / 被拒时退回兜底），
-                    // 没挂上采集器时（0）就报期望值。
-                    com.cardesk.launcher.core.audio.SpectrumAnalyzer.get().captureSize
-                        .takeIf { it > 0 }
-                        ?: com.cardesk.launcher.core.audio.SpectrumAnalyzer.CAPTURE_SIZE,
-                )
-                .append(" 轮询=").append(com.cardesk.launcher.core.audio.SpectrumCapture.POLL_INTERVAL_MS)
-                .append("ms 回落=").append(com.cardesk.launcher.core.audio.SpectrumAnalyzer.SMOOTH_DECAY)
-                .append('\n')
-            sb.append("当前颜色: ")
-                .append(com.cardesk.launcher.core.ambient.AmbientLightController.color?.toHex() ?: "(无)")
-                .append('\n')
-            sb.append("关键常量按名解析:\n")
-            for (name in AMBIENT_CONSTANTS) {
-                val value = com.cardesk.launcher.vehicle.AdaptapiConstants.resolve(name)
-                sb.append("  ").append(name).append(" = ")
-                    .append(value?.toString() ?: "(解析不到)").append('\n')
-            }
-        }.onFailure { sb.append("氛围灯状态读取失败: ").append(it.message).append('\n') }
 
         // 自动 ADB（修复 2.0.16-preview「自动 ADB 无效，需手动开启」）：
         // 这一段是下一次真车诊断包判断「到底有没有执行、卡在哪一段」的依据。

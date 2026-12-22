@@ -76,15 +76,6 @@ import kotlin.math.roundToInt
  *
  * 整页 Canvas 自绘，点击区域在 onMeasure 后按尺寸计算。
  */
-/**
- * cardtop 资产右侧烘焙柔影的裁切线（占车模图宽度的比例）。
- *
- * `car3d/<model>/cardtop/<color>/closed.webp` 在 x210..222 有一条 alpha 16..35 的竖向柔影
- * （车侧/后视镜投影，出图时被裁成硬边）。车况卡把车模缩到 190px 宽，它只剩 5px，
- * 但在纯白卡上仍是一根硬边细线 —— 车身右缘在 78.5% 处，从这里裁掉。
- */
-private const val CAR3D_CLIP_RIGHT = 0.785f
-
 class ScenePage(context: Context) : View(context) {
 
     /**
@@ -203,33 +194,13 @@ class ScenePage(context: Context) : View(context) {
             if (field == value) return
             field = value
             sceneDirty = true
-            syncSpectrumSubscription()
         }
 
-    private var sceneAttached: Boolean = false
     private var sceneVisible: Boolean = false
-    private var spectrumSubscribed: Boolean = false
 
     fun setSceneVisible(visible: Boolean) {
         if (sceneVisible == visible) return
         sceneVisible = visible
-        syncSpectrumSubscription()
-    }
-
-    private fun syncSpectrumSubscription() {
-        val want = sceneAttached && sceneVisible && mediaPlaying
-        if (want == spectrumSubscribed) return
-        val analyzer = com.cardesk.launcher.core.audio.SpectrumAnalyzer.get()
-        if (want) {
-            spectrumSubscribed = true
-            analyzer.addListener(foliaSpectrumListener)
-            if (analyzer.state == com.cardesk.launcher.core.audio.SpectrumAnalyzer.State.IDLE) {
-                analyzer.start(context)
-            }
-        } else {
-            spectrumSubscribed = false
-            analyzer.removeListener(foliaSpectrumListener)
-        }
     }
     var mediaArtwork: Bitmap? = null
         set(value) {
@@ -683,100 +654,6 @@ class ScenePage(context: Context) : View(context) {
     private val foliaTracks = LinkedHashMap<String, FoliaTrack>()
     private var foliaLastMs: Long = 0L
 
-    // —— 节拍（folia: services/beatFx/clock + diorama / machi 的画面算法）——
-    private val foliaBeatState = com.cardesk.launcher.core.media.FoliaBeatClock.State()
-    private val foliaBeatTracker = com.cardesk.launcher.core.media.FoliaBeatTracker.State()
-    private var foliaBeatLastHeardMs: Long = Long.MIN_VALUE
-
-    /** 每组留最近几下的拍点：同组两拍间隔最短也有 3 拍，寿命内最多叠 3 下。 */
-    private val foliaGroupAt =
-        Array(com.cardesk.launcher.core.media.FoliaBeatMotion.GROUPS) { FloatArray(FOLIA_GROUP_SLOTS) { -100f } }
-    private val foliaGroupGain =
-        Array(com.cardesk.launcher.core.media.FoliaBeatMotion.GROUPS) { FloatArray(FOLIA_GROUP_SLOTS) }
-    private val foliaGroupCursor = IntArray(com.cardesk.launcher.core.media.FoliaBeatMotion.GROUPS)
-    private val foliaGroupSwells = FloatArray(com.cardesk.launcher.core.media.FoliaBeatMotion.GROUPS)
-    private val foliaGroupMul = FloatArray(com.cardesk.launcher.core.media.FoliaBeatMotion.GROUPS) { 1f }
-
-    private var foliaSpectrumBands: FloatArray = FloatArray(0)
-    private var foliaSpectrumStampMs: Long = 0L
-    private var foliaSpectrumSeq: Int = 0
-    private var foliaSpectrumSeenSeq: Int = 0
-
-    private val foliaSpectrumListener =
-        object : com.cardesk.launcher.core.audio.SpectrumAnalyzer.Listener {
-            override fun onSpectrum(bands: FloatArray, level: Float) {
-                foliaSpectrumBands = bands
-                foliaSpectrumStampMs = android.os.SystemClock.elapsedRealtime()
-                foliaSpectrumSeq++
-            }
-
-            override fun onAnalyzerState(
-                state: com.cardesk.launcher.core.audio.SpectrumAnalyzer.State,
-                reason: String,
-            ) = Unit
-        }
-
-    /**
-     * 推进节拍时钟一帧（folia: stepBeatFxClock），顺手把新到的频谱帧变成拍点。
-     *
-     * 频谱帧没有时间戳，按「主线程收到它的时刻」回推到曲目时间轴上，
-     * 这样拍点和歌词用的是同一把尺子。
-     */
-    private fun foliaBeatStep(nowMs: Long, deltaSec: Float) {
-        val heardMs = lyricNowMs()
-        if (!mediaPlaying) {
-            com.cardesk.launcher.core.media.FoliaBeatClock.step(foliaBeatState, null, deltaSec)
-            foliaGroupSwells.fill(0f)
-            foliaGroupMul.fill(1f)
-            return
-        }
-        val last = foliaBeatLastHeardMs
-        if (last != Long.MIN_VALUE && (heardMs < last - 1000L || heardMs > last + 5000L)) {
-            // 跳歌 / seek：上一段的拍序不该漏到这一段。
-            com.cardesk.launcher.core.media.FoliaBeatTracker.reset(foliaBeatTracker)
-            foliaBeatState.reset()
-            for (g in foliaGroupAt.indices) {
-                foliaGroupAt[g].fill(-100f)
-                foliaGroupGain[g].fill(0f)
-            }
-        }
-        foliaBeatLastHeardMs = heardMs
-
-        val heardSec = heardMs / 1000f
-        if (foliaSpectrumSeq != foliaSpectrumSeenSeq) {
-            foliaSpectrumSeenSeq = foliaSpectrumSeq
-            val lagMs = (nowMs - foliaSpectrumStampMs).coerceIn(0L, 400L)
-            val event = com.cardesk.launcher.core.media.FoliaBeatTracker.onFrame(
-                foliaBeatTracker, foliaSpectrumBands, heardMs - lagMs,
-            )
-            if (event != null) {
-                com.cardesk.launcher.core.media.FoliaBeatClock.fire(foliaBeatState, event, heardSec)
-                // 每拍轮到下一组（folia: 霓虹分组轮流亮起）。
-                val g = foliaBeatState.firedBeats % com.cardesk.launcher.core.media.FoliaBeatMotion.GROUPS
-                val slot = foliaGroupCursor[g] % FOLIA_GROUP_SLOTS
-                foliaGroupAt[g][slot] = event.tSec
-                foliaGroupGain[g][slot] = com.cardesk.launcher.core.media.FoliaBeatClock
-                    .accentGain(event, foliaBeatState.trackScale)
-                foliaGroupCursor[g]++
-            }
-        }
-        com.cardesk.launcher.core.media.FoliaBeatClock.step(foliaBeatState, heardSec, deltaSec)
-
-        for (g in foliaGroupSwells.indices) {
-            var v = 0f
-            for (s in 0 until FOLIA_GROUP_SLOTS) {
-                val age = heardSec - foliaGroupAt[g][s]
-                v = max(
-                    v,
-                    foliaGroupGain[g][s] * com.cardesk.launcher.core.media.FoliaBeatMotion.swell(age),
-                )
-            }
-            foliaGroupSwells[g] = v
-        }
-        val mul = com.cardesk.launcher.core.media.FoliaBeatMotion.groupMultiplier(foliaGroupSwells, 1f)
-        for (g in foliaGroupMul.indices) foliaGroupMul[g] = mul[g]
-    }
-
     /**
      * **直接**把当前句的擦除比例落到指定值（不走指数逼近动画）。
      *
@@ -1171,22 +1048,8 @@ class ScenePage(context: Context) : View(context) {
     /** 点击快捷车控卡中任意一键车控项回调（参数为 [com.cardesk.launcher.core.SceneQuickControls] 中的 ID）。 */
     var onQuickControl: ((id: String) -> Unit)? = null
 
-    /** 快捷车控卡的实时附加状态（非 HvacState 覆盖的氛围灯 / 热点 / 启停）。 */
-    var quickAmbientOn: Boolean = false
-        set(value) {
-            if (field == value) return
-            field = value
-            sceneDirty = true
-            invalidate()
-        }
+    /** 快捷车控卡的实时附加状态（热点）。 */
     var quickHotspotOn: Boolean = false
-        set(value) {
-            if (field == value) return
-            field = value
-            sceneDirty = true
-            invalidate()
-        }
-    var quickIssOn: Boolean? = null
         set(value) {
             if (field == value) return
             field = value
@@ -1571,12 +1434,9 @@ class ScenePage(context: Context) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        sceneAttached = true
         layoutStore?.load()?.let { cardLayout = it }
         // 排障场景：「开机后卡片顺序/尺寸和上次不一样」——把实际读到的布局落盘。
         Logx.i(LogTags.SCENE, "桌面卡片布局加载", "layout" to com.cardesk.launcher.core.CardLayout.encode(cardLayout))
-        // 仅在负一屏可见且正在播放音乐时订阅频谱，避免在导航页或静音空闲时白跑 10Hz FFT。
-        syncSpectrumSubscription()
     }
 
     private val blurFilterCache = HashMap<Int, android.graphics.BlurMaskFilter>(32)
@@ -1622,8 +1482,6 @@ class ScenePage(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
-        sceneAttached = false
-        syncSpectrumSubscription()
         main.removeCallbacks(hideHintRunnable)
         main.removeCallbacks(longPressRunnable)
         pressAnimator?.cancel()
@@ -1694,7 +1552,6 @@ class ScenePage(context: Context) : View(context) {
         val nowMs = android.os.SystemClock.elapsedRealtime()
         val deltaSec = if (foliaLastMs == 0L) 0.016f else ((nowMs - foliaLastMs).coerceIn(1L, 50L)) / 1000f
         foliaLastMs = nowMs
-        foliaBeatStep(nowMs, deltaSec)
         return deltaSec
     }
 
@@ -1754,9 +1611,7 @@ class ScenePage(context: Context) : View(context) {
         )
         val boxTop = centerY - boxH / 2f
         val lit = com.cardesk.launcher.core.media.FoliaBoardLayout.reveal(layout, lyricNowMs().toFloat())
-        val beat = foliaBeatState.beatImpact
-        val downbeat = foliaBeatState.downbeatImpact
-        val beatScale = 1f + FOLIA_BEAT_SCALE * beat + FOLIA_DOWNBEAT_SCALE * downbeat
+        val beatScale = 1f
 
         val save = canvas.save()
         canvas.scale(beatScale, beatScale, boxLeft + boxW / 2f, centerY)
@@ -1799,7 +1654,7 @@ class ScenePage(context: Context) : View(context) {
         }
         canvas.restoreToCount(save)
         resetLyricPaint()
-        if (mediaPlaying || beat > 0f || downbeat > 0f) postInvalidateOnAnimation()
+        if (mediaPlaying) postInvalidateOnAnimation()
     }
 
     // —— 环形（folia: claddagh）——
@@ -1824,9 +1679,7 @@ class ScenePage(context: Context) : View(context) {
 
         val k = lyricScale
         val fontPx = RING_FONT * k
-        val beat = max(foliaBeatState.beatImpact, foliaBeatState.downbeatImpact)
-        val rx = (if (navGuide != null) RING_RX * RING_GUIDE_SHRINK else RING_RX) * k *
-            (1f + RING_BEAT_BURST * beat)
+        val rx = (if (navGuide != null) RING_RX * RING_GUIDE_SHRINK else RING_RX) * k
         val cx = width / 2f + lyricOffsetX
         val cy = com.cardesk.launcher.core.media.LyricBlockLayout.shiftedCenter(
             LYRIC_BLOCK_CENTER_Y, lyricOffsetY,
@@ -1923,7 +1776,7 @@ class ScenePage(context: Context) : View(context) {
                 canvas.scale(p.scale, p.scale)
                 val progress = com.cardesk.launcher.core.media.FoliaRingLayout.charProgress(item, nowMs)
                 // 焦点字垫一层发光（folia: 副歌 / 普通两档半径）。
-                val glow = com.cardesk.launcher.core.media.FoliaRingLayout.glowRadius(p.focus, beat, false)
+                val glow = com.cardesk.launcher.core.media.FoliaRingLayout.glowRadius(p.focus, 0f, false)
                 if (glow > 1f) {
                     foliaGlowPaint.typeface = text.typeface
                     foliaGlowPaint.textSize = fontPx
@@ -1948,7 +1801,7 @@ class ScenePage(context: Context) : View(context) {
             }
         }
         resetLyricPaint()
-        if (mediaPlaying || beat > 0f) postInvalidateOnAnimation()
+        if (mediaPlaying) postInvalidateOnAnimation()
     }
 
     // —— 云阶（folia: partita）——
@@ -1991,7 +1844,7 @@ class ScenePage(context: Context) : View(context) {
         val top = centerY - blockHeight / 2f
         val nowMs = lyricNowMs().toFloat()
         val active = CenterLyricPalette.ACTIVE
-        val beat = max(foliaBeatState.beatImpact, foliaBeatState.downbeatImpact)
+        val beat = 0f
         val lineStart = lyricLineStartMs.toFloat()
 
         text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -2075,10 +1928,7 @@ class ScenePage(context: Context) : View(context) {
 
     private fun foliaClockSec(): Float = (android.os.SystemClock.elapsedRealtime() % 3_600_000L) / 1000f
 
-    private fun foliaEnergy(): Float = max(
-        foliaBeatState.beatImpact,
-        foliaBeatState.downbeatImpact,
-    ).coerceIn(0f, 1f)
+    private fun foliaEnergy(): Float = 0f
 
     /** **落点**：主角词放大居中，其余词推开并螺旋避让；唱完的词带倾角向外漂走。 */
     private fun drawCadenzaLyric(canvas: Canvas) {
@@ -2330,7 +2180,6 @@ class ScenePage(context: Context) : View(context) {
         val nowMs = android.os.SystemClock.elapsedRealtime()
         val deltaSec = if (foliaLastMs == 0L) 0.016f else ((nowMs - foliaLastMs).coerceIn(1L, 50L)) / 1000f
         foliaLastMs = nowMs
-        foliaBeatStep(nowMs, deltaSec)
 
         // 有导航引导卡时，**够高**（字顶在引导卡下沿之上）的行要收窄宽度：
         // 歌词居中在 x=960，太宽就会伸到引导卡底下、被卡片压住半行字。
@@ -2488,7 +2337,6 @@ class ScenePage(context: Context) : View(context) {
                 continue
             }
             if (!settledY || !settledS || track.elapsed < blurSec) animating = true
-            if (foliaBeatState.beatImpact > 0f || foliaGroupSwells.any { it > 0f }) animating = true
             drawFoliaLine(
                 canvas = canvas,
                 track = track,
@@ -2500,8 +2348,8 @@ class ScenePage(context: Context) : View(context) {
                 guideOn = guideOn,
                 current = current,
                 boldCurrent = layout.boldCurrent,
-                beat = foliaBeatState.beatImpact,
-                downbeat = foliaBeatState.downbeatImpact,
+                beat = 0f,
+                downbeat = 0f,
             )
         }
         // 播放中填充与发光按播放位置推进，必须持续重绘（暂停时只有弹簧/淡入在动）。
@@ -2735,50 +2583,14 @@ class ScenePage(context: Context) : View(context) {
         }
 
         // 正在唱的那个字随拍往上跳（folia: resolveDioramaLyricHop）——
-        // 开口前 40ms 起跳、唱完后 100ms 内落回，别的字不动。
-        val hopPx = com.cardesk.launcher.core.media.FoliaBeatMotion.lyricHop(beat, downbeat) *
-            fontPx * FOLIA_BEAT_HOP_LINE
-        val hop = FloatArray(timeline.size) { gi ->
-            val into = ((timeSec - timings[gi][0] + FOLIA_BEAT_HOP_IN_SEC) /
-                (FOLIA_BEAT_HOP_IN_SEC * 2f)).coerceIn(0f, 1f)
-            val out = ((timings[gi][1] + FOLIA_BEAT_HOP_OUT_SEC - timeSec) /
-                FOLIA_BEAT_HOP_OUT_SEC).coerceIn(0f, 1f)
-            hopPx * into * out
-        }
-
         val active = CenterLyricPalette.ACTIVE
-        val groups = com.cardesk.launcher.core.media.FoliaBeatMotion.GROUPS
-        val groupSize = (timeline.size + groups - 1) / groups
-
-        // 分组底光：整行按位置分三组，每拍轮到下一组，慢慢亮起再慢慢暗下
-        // （folia: machi 的霓虹分组轮流）—— 整句的光此起彼伏，而不是一起闪。
         foliaGlowPaint.typeface = text.typeface
         foliaGlowPaint.textSize = fontPx
         foliaGlowPaint.textAlign = Paint.Align.LEFT
-        val lift = com.cardesk.launcher.core.media.FoliaBeatMotion.SWELL_LIFT +
-            com.cardesk.launcher.core.media.FoliaBeatMotion.SWELL_CONTRAST
-        for (g in 0 until groups) {
-            val mul = foliaGroupMul[g]
-            if (mul <= 1.001f) continue
-            val ga = (FOLIA_BEAT_GROUP_ALPHA * ((mul - 1f) / lift) * lineAlpha * 255f).toInt()
-                .coerceIn(0, 255)
-            if (ga <= 2) continue
-            foliaGlowPaint.color = (ga shl 24) or (active and 0x00FFFFFF)
-            foliaGlowPaint.maskFilter = cachedBlurFilter(fontPx * FOLIA_GLOW_FAR)
-            val from = g * groupSize
-            val to = min(timeline.size, from + groupSize)
-            for (gi in from until to) {
-                if (spans[gi + 1] <= spans[gi]) continue
-                canvas.drawText(timeline[gi].text, x0 + offsets[gi], baseline - hop[gi], foliaGlowPaint)
-            }
-        }
 
-        // 逐字发光垫在正文**下面**（folia: container.addChild(far, near, text)）。
-        // 包络用 folia 的 getClassicCharGlow：每个字的光拉长到「自己时长的 6 倍」，
-        // 整句唱下来是一片扫过去的光，而不是每个字闪一下。
+        // 逐字发光垫在正文**下面**（已移除背景音频 FFT 频谱采集，保留逐字扫光质感）。
         val sigmaScale = com.cardesk.launcher.core.media.FoliaLyricCurves
             .glowSigmaScale(track.revealMode)
-        val beatGlow = 1f + FOLIA_BEAT_GLOW_GAIN * max(beat, downbeat)
         for (gi in timeline.indices) {
             val g = com.cardesk.launcher.core.media.FoliaLyricCurves.charGlow(
                 timeSec,
@@ -2790,19 +2602,19 @@ class ScenePage(context: Context) : View(context) {
             val cs = spans[gi]
             val ce = spans[gi + 1]
             if (ce <= cs) continue
-            val ga = (g * FOLIA_GLOW_ALPHA * beatGlow * lineAlpha * 255f).toInt().coerceIn(0, 255)
+            val ga = (g * FOLIA_GLOW_ALPHA * lineAlpha * 255f).toInt().coerceIn(0, 255)
             foliaGlowPaint.color = (ga shl 24) or (active and 0x00FFFFFF)
             for (sigma in floatArrayOf(
                 fontPx * FOLIA_GLOW_NEAR * sigmaScale.first,
                 fontPx * FOLIA_GLOW_FAR * sigmaScale.second,
             )) {
                 foliaGlowPaint.maskFilter = cachedBlurFilter(sigma)
-                canvas.drawText(timeline[gi].text, x0 + offsets[gi], baseline - hop[gi], foliaGlowPaint)
+                canvas.drawText(timeline[gi].text, x0 + offsets[gi], baseline, foliaGlowPaint)
             }
         }
         foliaGlowPaint.maskFilter = null
 
-        // 整行未唱色（唯一一次带阴影的绘制）—— 逐字素画，跳拍才落得到单个字上。
+        // 整行未唱色（唯一一次带阴影的绘制）
         text.color = CenterLyricPalette.INACTIVE
         text.setShadowLayer(
             CenterLyricPalette.SHADOW_RADIUS,
@@ -2812,12 +2624,12 @@ class ScenePage(context: Context) : View(context) {
         )
         for (gi in timeline.indices) {
             if (spans[gi + 1] <= spans[gi]) continue
-            canvas.drawText(timeline[gi].text, x0 + offsets[gi], baseline - hop[gi], text)
+            canvas.drawText(timeline[gi].text, x0 + offsets[gi], baseline, text)
         }
         text.clearShadowLayer()
         text.maskFilter = null
 
-        // 软边填充：前沿之前全是翠绿，前沿之后全是透明（CLAMP 两侧各自延伸）。
+        // 软边填充：前沿之前全是高亮色，前沿之后全是透明（CLAMP 两侧各自延伸）。
         val filled = com.cardesk.launcher.core.media.FoliaLyricMotion.fillWidth(
             timeSec, 0f, endSec, offsets, timings,
         )
@@ -2826,7 +2638,7 @@ class ScenePage(context: Context) : View(context) {
         text.color = 0xFFFFFFFF.toInt()
         for (gi in timeline.indices) {
             if (spans[gi + 1] <= spans[gi]) continue
-            canvas.drawText(timeline[gi].text, x0 + offsets[gi], baseline - hop[gi], text)
+            canvas.drawText(timeline[gi].text, x0 + offsets[gi], baseline, text)
         }
         text.shader = null
         text.alpha = 255
@@ -2918,7 +2730,7 @@ class ScenePage(context: Context) : View(context) {
 
         val r = RectF(x, y, x + w, y + h)
         val compactGuide = hideAllCards && showTopLeftGuideWhenHidden
-        val compactScale = if (compactGuide) 0.78f else 1f
+        val compactScale = if (compactGuide) 0.94f else 1f
         if (compactGuide) {
             canvas.save()
             canvas.scale(compactScale, compactScale, x, y)
@@ -3076,7 +2888,7 @@ class ScenePage(context: Context) : View(context) {
 
         val r = RectF(x, y, x + w, y + h)
         val compactGuide = hideAllCards && showTopLeftGuideWhenHidden
-        val compactScale = if (compactGuide) 0.78f else 1f
+        val compactScale = if (compactGuide) 0.94f else 1f
         if (compactGuide) {
             canvas.save()
             canvas.scale(compactScale, compactScale, x, y)
@@ -4714,11 +4526,6 @@ class ScenePage(context: Context) : View(context) {
                 activeColor = Skin.ACCENT
                 label = "一键透气"
             }
-            com.cardesk.launcher.core.SceneQuickControls.ISS_TOGGLE -> {
-                active = quickIssOn == true
-                activeColor = Skin.ACCENT
-                label = if (quickIssOn == false) "启停已关" else "自动启停"
-            }
             com.cardesk.launcher.core.SceneQuickControls.DRIVE_MODE_CYCLE -> {
                 val raw = info?.driveModeRaw
                 val modeShort = (info?.driveModeLabel
@@ -4727,11 +4534,6 @@ class ScenePage(context: Context) : View(context) {
                 active = modeShort != null
                 activeColor = Skin.ACCENT
                 label = if (modeShort != null) "驾驶·$modeShort" else "驾驶模式"
-            }
-            com.cardesk.launcher.core.SceneQuickControls.AMBIENT_TOGGLE -> {
-                active = quickAmbientOn
-                activeColor = Skin.ACCENT
-                label = "氛围灯"
             }
             com.cardesk.launcher.core.SceneQuickControls.HOTSPOT_TOGGLE -> {
                 active = quickHotspotOn
@@ -4873,30 +4675,11 @@ class ScenePage(context: Context) : View(context) {
                     canvas.drawLine(cx + 5.5f * s, cy + 1.5f * s, cx + 1f * s, cy + 6f * s, stroke)
                 }
             }
-            com.cardesk.launcher.core.SceneQuickControls.ISS_TOGGLE -> {
-                val r = 13f * s
-                canvas.drawArc(RectF(cx - r, cy - r, cx + r, cy + r), -40f, 280f, false, stroke)
-                text.textAlign = Paint.Align.CENTER
-                text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                text.textSize = (14f * s).coerceAtLeast(10f)
-                text.color = color
-                canvas.drawText("A", cx, cy + 5f * s, text)
-            }
             com.cardesk.launcher.core.SceneQuickControls.DRIVE_MODE_CYCLE -> {
                 val r = 14f * s
                 canvas.drawArc(RectF(cx - r, cy - r + 3f * s, cx + r, cy + r + 3f * s), 180f, 180f, false, stroke)
                 canvas.drawLine(cx, cy + 5f * s, cx + 7.5f * s, cy - 5.5f * s, stroke)
                 canvas.drawCircle(cx, cy + 5f * s, 2.2f * s, Paint(fill).apply { this.color = color })
-            }
-            com.cardesk.launcher.core.SceneQuickControls.AMBIENT_TOGGLE -> {
-                val r = 8f * s
-                canvas.drawCircle(cx, cy, r, stroke)
-                for (deg in 0 until 360 step 60) {
-                    val rad = Math.toRadians(deg.toDouble())
-                    val cos = kotlin.math.cos(rad).toFloat()
-                    val sin = kotlin.math.sin(rad).toFloat()
-                    canvas.drawLine(cx + cos * 11f * s, cy + sin * 11f * s, cx + cos * 15f * s, cy + sin * 15f * s, stroke)
-                }
             }
             com.cardesk.launcher.core.SceneQuickControls.HOTSPOT_TOGGLE -> {
                 canvas.drawCircle(cx, cy + 6f * s, 2.5f * s, Paint(fill).apply { this.color = color })
@@ -5354,13 +5137,8 @@ class ScenePage(context: Context) : View(context) {
         } else {
             image
         }
-        // cardtop 资产右侧有一条烘焙柔影（资产 x210..222、alpha 16..35，见
-        // VehiclePage.CAR3D_CLIP_RIGHT 注释）。车况卡里它只有 5px 宽，但在白卡上仍是一条
-        // 硬边细线；裁掉车身右缘以外那一条，和车辆页保持同一处理。
-        val clipSave = canvas.save()
-        canvas.clipRect(imageRect.left, imageRect.top, imageRect.left + imageRect.width() * CAR3D_CLIP_RIGHT, imageRect.bottom)
+        // 内置纯深灰无拉花 03 数字孪生（无右侧烘焙灰条，完整展示右侧开门高亮）。
         val car3dPainted = car3d.paint(canvas, context, cardView, imageRect, fit = false)
-        canvas.restoreToCount(clipSave)
         if (!car3dPainted) {
             val frame = CarTopPainter.frame(carArea.centerX(), carArea.centerY(), CAR_STATUS_MODEL_W, CAR_STATUS_MODEL_H)
             CarTopPainter.draw(canvas, frame, CarTopGeometryFactory.of(carModel), carColors)
@@ -5439,15 +5217,7 @@ class ScenePage(context: Context) : View(context) {
         }
         val save = canvas.save()
         canvas.rotate(-90f, carCx, carCy)
-        val clipSave = canvas.save()
-        canvas.clipRect(
-            unrotRect.left,
-            unrotRect.top,
-            unrotRect.left + unrotRect.width() * CAR3D_CLIP_RIGHT,
-            unrotRect.bottom,
-        )
         val painted = car3d.paint(canvas, context, cardView, unrotRect, fit = false)
-        canvas.restoreToCount(clipSave)
         if (!painted) {
             val frame = CarTopPainter.frame(carCx, carCy, maxBoxW * 0.62f, maxBoxH * 0.85f)
             CarTopPainter.draw(canvas, frame, CarTopGeometryFactory.of(carModel), carColors)

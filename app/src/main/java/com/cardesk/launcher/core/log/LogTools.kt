@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 日志相关的 UI 辅助：导出诊断包、分享、预览、清空。
@@ -16,6 +17,37 @@ import android.widget.Toast
 object LogTools {
 
     private val main = Handler(Looper.getMainLooper())
+    private val uploading = AtomicBoolean(false)
+
+    /** 手动打包并上传诊断包（含最近系统 logcat）到自建云服务器。 */
+    fun upload(context: Context, onDone: (Boolean, String) -> Unit) {
+        if (!uploading.compareAndSet(false, true)) {
+            main.post { onDone(false, "正在上传诊断包，请稍候…") }
+            return
+        }
+        val app = context.applicationContext
+        Thread({
+            try {
+                when (val result = Diagnostics.uploadToCloud(app)) {
+                    is Diagnostics.UploadResult.Ok -> {
+                        val kb = (result.bytes / 1024L).coerceAtLeast(1L)
+                        val extra = if (result.includedLogcat) " + 系统日志" else ""
+                        main.post {
+                            onDone(
+                                true,
+                                "诊断包已上传：${result.remoteFile}（${kb} KB，${result.fileCount} 份日志$extra）",
+                            )
+                        }
+                    }
+                    is Diagnostics.UploadResult.Fail -> {
+                        main.post { onDone(false, "上传失败：${result.reason}") }
+                    }
+                }
+            } finally {
+                uploading.set(false)
+            }
+        }, "cardesk-log-upload").start()
+    }
 
     /**
      * 导出诊断包。

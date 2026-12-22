@@ -99,7 +99,10 @@ object VehicleIds {
     /** 车外环境温度（**ECARX 厂商扩展** `ENV_OUTSIDE_TEMPERATURE`）；单位 ℃。 */
     const val ENV_OUTSIDE_TEMPERATURE = 291505923
 
-    /** 当前档位（**ECARX 厂商扩展** `CURRENT_GEAR`）。 */
+    /** 选择挡位（AOSP 标准 `GEAR_SELECTION`，`0x11400400`；位掩码 `4=P/2=R/1=N/8+=D`）。 */
+    const val GEAR_SELECTION = 0x11400400
+
+    /** 当前档位（AOSP 标准 `CURRENT_GEAR`，`0x11400401` = 289408001）。 */
     const val CURRENT_GEAR = 289408001
 
     // ================================================================ 区域（areaId）

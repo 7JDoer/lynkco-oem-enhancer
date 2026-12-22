@@ -13,6 +13,7 @@ import java.net.URLEncoder
  * @property size 字节数（0 = 清单没给 → 不做长度校验）。
  * @property sha256 十六进制小写摘要（空 = 清单没给 → 不做摘要校验）。
  * @property addedAt 上传时间（ISO 串，只用于展示）。
+ * @property sourceLabel 来源标签（如 `自建源` / `上游源`，用于列表区分与插件优先级判定）。
  */
 data class ApkEntry(
     val name: String,
@@ -21,6 +22,8 @@ data class ApkEntry(
     val size: Long,
     val sha256: String,
     val addedAt: String,
+    val sourceLabel: String = "",
+    val packageName: String = "",
 )
 
 /**
@@ -96,16 +99,22 @@ data class ApkIndex(
          *   用来把 `key` 里的 R2 对象 key 拼成完整下载地址。
          * @return 解析结果；**结构完全不对时返回空清单**（调用方按「没有可装的包」处理）。
          */
-        fun parse(json: String, rootUrl: String): ApkIndex {
+        fun parse(json: String, rootUrl: String, sourceLabel: String = ""): ApkIndex {
             val root = JsonLite.parseObject(json) ?: return ApkIndex("", emptyList())
             val rawItems = root["items"]
             if (rawItems !is List<*>) return ApkIndex(JsonLite.str(root, "updatedAt"), emptyList())
-            val items = rawItems.mapNotNull { parseEntry(it as? Map<String, Any?> ?: return@mapNotNull null, rootUrl) }
+            val items = rawItems.mapNotNull {
+                parseEntry(it as? Map<String, Any?> ?: return@mapNotNull null, rootUrl, sourceLabel)
+            }
             return ApkIndex(JsonLite.str(root, "updatedAt"), items)
         }
 
         /** 解析一条；**读不懂就跳过这一条**（不拖累整份清单）。 */
-        private fun parseEntry(map: Map<String, Any?>?, rootUrl: String): ApkEntry? {
+        private fun parseEntry(
+            map: Map<String, Any?>?,
+            rootUrl: String,
+            sourceLabel: String = "",
+        ): ApkEntry? {
             val rawKey = JsonLite.str(map, "key").trim()
             if (rawKey.isEmpty()) return null
             // —— 先看**原始**串 ——
@@ -129,6 +138,8 @@ data class ApkIndex(
                 // 不是 64 位十六进制就当没有摘要（不猜、不半信）
                 sha256 = if (digest.length == 64 && digest.all { it in "0123456789abcdef" }) digest else "",
                 addedAt = JsonLite.str(map, "addedAt").trim(),
+                sourceLabel = sourceLabel,
+                packageName = JsonLite.str(map, "packageName").trim(),
             )
         }
 

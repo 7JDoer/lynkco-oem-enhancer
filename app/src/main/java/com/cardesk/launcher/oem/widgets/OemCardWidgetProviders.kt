@@ -36,7 +36,7 @@ enum class OemWidgetKind(
     CLIMATE(
         providerPrefix = "com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider",
         viewTag = "cardesk_oem_widget_climate",
-        label = "车内环境与车控",
+        label = "高频快捷车控",
     ),
     QUICK_APPS(
         providerPrefix = "com.cardesk.launcher.oem.widgets.OemQuickAppsWidgetProvider",

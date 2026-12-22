@@ -404,16 +404,36 @@ object SystemOps {
 
     // ---------------------------------------------------------------- 重启
 
-    /** MainActivity.4204/4209：PowerManager.reboot(null)，失败 su -c reboot。 */
+    /** MainActivity.4204/4209：PowerManager.reboot(null)，失败依次回退 svc power reboot / ACTION_REBOOT / su -c reboot。 */
     fun reboot(context: Context): Boolean {
+        runCatching { Logx.flush(400L) }
         val direct = runCatching {
             val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
             pm.reboot(null)
             true
         }.getOrDefault(false)
-        // 排障场景：「重启车机」没反应 —— 记录两条路径各自的结果
         if (direct) {
             Logx.i(LogTags.SYS, "重启车机：PowerManager.reboot 已下发")
+            return true
+        }
+        val svc = runCatching {
+            Runtime.getRuntime().exec(arrayOf("svc", "power", "reboot")).waitFor() == 0
+        }.getOrDefault(false)
+        if (svc) {
+            Logx.i(LogTags.SYS, "重启车机：svc power reboot 已下发")
+            return true
+        }
+        val broadcast = runCatching {
+            val intent = Intent(Intent.ACTION_REBOOT).apply {
+                putExtra("nowait", 1)
+                putExtra("interval", 1)
+                putExtra("window", 0)
+            }
+            context.sendBroadcast(intent)
+            true
+        }.getOrDefault(false)
+        if (broadcast) {
+            Logx.i(LogTags.SYS, "重启车机：ACTION_REBOOT 已广播")
             return true
         }
         val su = runCatching {
@@ -423,7 +443,7 @@ object SystemOps {
         if (su) {
             Logx.i(LogTags.SYS, "重启车机：su -c reboot 已下发")
         } else {
-            Logx.w(LogTags.SYS, "重启车机失败：无系统权限且 su 不可用")
+            Logx.w(LogTags.SYS, "重启车机失败：无系统权限且回退路径均不可用")
         }
         return su
     }

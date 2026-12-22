@@ -11,6 +11,8 @@ import com.cardesk.launcher.core.media.LyricAnchor
 import com.cardesk.launcher.core.media.LyricBlockLayout
 import com.cardesk.launcher.core.media.LyricLayout
 import com.cardesk.launcher.core.media.LyricSizeTier
+import com.cardesk.launcher.oem.widgets.OemGlassPalette
+import com.cardesk.launcher.oem.widgets.oemDp
 import com.cardesk.launcher.ui.pages.ScenePage
 
 /**
@@ -79,19 +81,16 @@ class LyricScalePreviewView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        // 底板：**固定深色**，不跟主题走。
-        //
-        // 日间主题的 `Skin.surface` 是半透明白，固定白 / 绿字压上去等于白底白字；
-        // 预览条又是用户调字号、行距时唯一能看的样本，必须日夜都读得清。
-        // 深色底 + 白绿字同时也和桌面夜间的观感一致。
+        // 底板：固定深色且与当前主题色协调（日间依然高对比清晰可读），圆角跟随 灵动/极简 双风格。
+        val darkPal = OemGlassPalette.of(true)
         box.set(0f, 0f, w, h)
-        val radius = 24f
+        val radius = oemDp(context, darkPal.tileRadiusDp)
         paint.style = Paint.Style.FILL
-        paint.color = CenterLyricPalette.PREVIEW_BACKDROP
+        paint.color = darkPal.canvasBg
         canvas.drawRoundRect(box, radius, radius, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 1.4f
-        paint.color = CenterLyricPalette.PREVIEW_STROKE
+        paint.color = darkPal.border
         canvas.drawRoundRect(box, radius, radius, paint)
         paint.style = Paint.Style.FILL
 
@@ -117,26 +116,33 @@ class LyricScalePreviewView(context: Context) : View(context) {
         }
 
         // 两种布局两套画法：
-        // - **居中块**（三行）：整块居中，1:1 画（宽度用真实的歌词最大宽度，
-        //   所以「一句能显示多少字」是真的）；
-        // - **锚定**（KTV 两行）：位置是定死的错落阶梯，整块横跨桌面 x=44~1464，
-        //   预览条只有 960 宽 —— 1:1 画不下，所以**等比缩小**（见 drawAnchored）。
+        // - **居中块**（三行）：整块居中，超出预览高度时按比例等比缩放防止上下裁切；
+        // - **锚定**（KTV 两行）：按比例缩放放进预览条，并同步响应行间距滑杆。
         val anchors = lay.anchors
         if (anchors != null) {
             drawAnchored(canvas, lay, anchors, sizes, asc, desc, w, h)
         } else {
-            val base = LyricBlockLayout.baselines(
-                asc,
-                desc,
-                ScenePage.LYRIC_GAP_MAIN * lay.gapScale * k * lineGapScale,
-                rows,
-                current,
-            )
+            var gap = ScenePage.LYRIC_GAP_MAIN * lay.gapScale * k * lineGapScale
+            var base = LyricBlockLayout.baselines(asc, desc, gap, rows, current)
+            val rawTop = (0 until rows).minOf { base[it] - asc[it] }
+            val rawBottom = (0 until rows).maxOf { base[it] + desc[it] }
+            val rawH = (rawBottom - rawTop).coerceAtLeast(1f)
+            val availH = (h - 24f).coerceAtLeast(60f)
+            if (rawH > availH) {
+                val fit = (availH / rawH).coerceIn(0.45f, 1f)
+                for (i in 0 until rows) {
+                    sizes[i] *= fit
+                    asc[i] *= fit
+                    desc[i] *= fit
+                }
+                gap *= fit
+                base = LyricBlockLayout.baselines(asc, desc, gap, rows, current)
+            }
             val shift = LyricBlockLayout.centerShift(asc, desc, base, h / 2f, rows)
             for (i in 0 until rows) base[i] += shift
 
             // 截断宽度跟桌面一致（预览 View 比它窄时按窄的来）。
-            val maxW = minOf(ScenePage.LYRIC_MAX_W, w - 16f)
+            val maxW = minOf(ScenePage.LYRIC_MAX_W, w - 24f)
             paint.textAlign = Paint.Align.CENTER
             for (i in 0 until rows) {
                 val s = lyricLines.getOrNull(i) ?: continue
@@ -193,8 +199,14 @@ class LyricScalePreviewView(context: Context) : View(context) {
                 safeRight = ScenePage.LYRIC_SAFE_RIGHT,
             )
         }
-        // 基线：同一份规则（桌面那边也是这么算的）。
+        // 基线：同一份规则，并让 KTV 预览也实时响应行间距滑杆。
         val base = LyricBlockLayout.anchoredBaselines(anchors)
+        if (rows > 1 && lineGapScale != 1f) {
+            val midY = base.average().toFloat()
+            for (i in 0 until rows) {
+                base[i] = midY + (base[i] - midY) * lineGapScale
+            }
+        }
 
         // —— 内容包围盒（设计 px）——
         val left = anchors.minOf { it.leftX }

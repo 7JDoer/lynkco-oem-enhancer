@@ -48,6 +48,9 @@ object MediaBridgePolicy {
         "com.netease.cloudmusic.iot",
         "com.tencent.qqmusiccar",
         "com.tencent.qqmusic",
+        "com.kugou.android.auto",
+        "cn.kuwo.kwmusiccar",
+        "cn.kuwo.kwmusiccarclone",
         "com.luna.music.car",
     )
 

@@ -22,7 +22,6 @@ import com.cardesk.launcher.core.Palettes
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SceneQuickControls
 import com.cardesk.launcher.core.Skin
-import com.cardesk.launcher.core.ambient.AmbientLightController
 import com.cardesk.launcher.core.WEATHER_KEY_CITY
 import com.cardesk.launcher.core.WEATHER_KEY_DISTRICT
 import com.cardesk.launcher.core.WEATHER_KEY_SKY
@@ -61,10 +60,10 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
 
     private val prefs = Prefs(context.applicationContext)
     private val scenePage = ScenePage(context).apply {
-        // -1 页隐藏旧版全套画布卡片，仅保留左上角紧凑导航引导卡 + 中央沉浸歌词 + 壁纸切换圆点，
-        // 底部 4 张紧凑磨砂小卡片由独立原生视图 [bottomCardsRow] 承载，与 60fps 歌词画布解耦。
+        // -1 页隐藏旧版全套画布卡片与左上角重复悬浮导航胶囊，仅保留中央沉浸歌词与壁纸切换圆点，
+        // 底部 1:2:1 三卡（导航 / 宽幅音乐+音源切换 / 快捷应用）由原生视图 [bottomCardsRow] 承载。
         hideAllCards = true
-        showTopLeftGuideWhenHidden = true
+        showTopLeftGuideWhenHidden = false
     }
     private lateinit var bottomCardsRow: OemLyricBottomCardsRow
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -192,19 +191,19 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
             onNext = { MusicController.get().next() },
             onFavoriteToggle = { MusicController.get().toggleFavorite() },
             onOpenMusic = { openMusicApp() },
-            onOpenVehicleDetail = { OemCardEnhancer.openVehicleDetail(context) },
+            onSelectAudioSource = { slot -> handleAudioSourceSwitch(slot) },
+            onLongPressCarSource = { cycleCarMusicPlayer() },
+            onCarPlayArmPrompt = { toast("再点一次进入 CarPlay（3秒内）") },
+            onOpenNav = { openAmapApp() },
+            onNavQuickDest = { isCompany -> launchAmapQuickDestination(isCompany) },
             onLaunchApp = { pkg -> launchApp(pkg) },
-            onQuickControl = { id -> executeQuickControl(id) },
             onEditQuickApps = {
                 OemCardEnhancer.openEnhancedSettings(context, OemSettingsActivity.DIALOG_QUICK_APPS)
-            },
-            onEditQuickControls = {
-                OemCardEnhancer.openEnhancedSettings(context, OemSettingsActivity.DIALOG_QUICK_CONTROLS)
             },
         )
         addView(
             bottomCardsRow,
-            LayoutParams(LayoutParams.MATCH_PARENT, oemDpInt(context, 188), Gravity.BOTTOM),
+            LayoutParams(LayoutParams.MATCH_PARENT, oemDpInt(context, 232), Gravity.BOTTOM),
         )
         addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             fitScale()
@@ -343,25 +342,21 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
     private fun applyNavGuide() {
         val navigating = navGuideSource?.isNavigating() == true
         val guide = navGuideRaw
-        if (navigating && guide != null) {
+        val model = if (navigating && guide != null) {
             val lanes = guide.lanes.ifEmpty { navLanesRaw.orEmpty() }
             val light = navGuideSource?.trafficLight()
-            scenePage.setGuide(
-                NavGuideModel.build(
-                    icon = guide.icon,
-                    segmentMeters = guide.segmentMeters,
-                    currentRoad = guide.currentRoad,
-                    nextRoad = guide.nextRoad,
-                    remainSeconds = guide.remainSeconds,
-                    remainMeters = guide.remainMeters,
-                    lanesRaw = lanes,
-                    trafficLight = light,
-                ),
+            NavGuideModel.build(
+                icon = guide.icon,
+                segmentMeters = guide.segmentMeters,
+                currentRoad = guide.currentRoad,
+                nextRoad = guide.nextRoad,
+                remainSeconds = guide.remainSeconds,
+                remainMeters = guide.remainMeters,
+                lanesRaw = lanes,
+                trafficLight = light,
             )
-            return
-        }
-        val cruise = navGuideSource?.cruise()
-        scenePage.setGuide(
+        } else {
+            val cruise = navGuideSource?.cruise()
             if (cruise == null) {
                 null
             } else {
@@ -371,8 +366,12 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
                     lanesRaw = cruise.lanes,
                     lights = cruise.lights,
                 )
-            },
-        )
+            }
+        }
+        scenePage.setGuide(model)
+        if (::bottomCardsRow.isInitialized) {
+            bottomCardsRow.bindNavGuide(model)
+        }
     }
 
     fun reloadStyleAndLayout(force: Boolean = false) {
@@ -381,9 +380,8 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         lastReloadAtMs = now
         val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
-        val basePal = if (night) Palettes.night else Palettes.day
-        val accent = prefs.accentColor
-        val pal = if (accent != 0) basePal.copy(accent = accent) else basePal
+        com.cardesk.launcher.oem.widgets.OemThemeConfig.ensureLoaded(context)
+        val pal = com.cardesk.launcher.oem.widgets.OemGlassPalette.of(night).toCorePalette()
         val cardPal = CardStyle.apply(
             base = pal,
             color = prefs.cardColor,
@@ -411,15 +409,13 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         val vState = runCatching { VehicleController.state }.getOrNull()
             ?: com.cardesk.launcher.vehicle.HvacState()
         scenePage.bind(latestVehicleInfo, vState, prefs.wallpaper)
-        bottomCardsRow.applyTheme(night)
+        bottomCardsRow.applyTheme(night, force = force)
         bottomCardsRow.refreshOrder()
         bottomCardsRow.refreshControls(force = true)
         bottomCardsRow.refreshApps(force = true)
         bottomCardsRow.bindVehicleInfo(latestVehicleInfo)
         bottomCardsRow.bindHvac(vState)
         bottomCardsRow.bindControlExtras(
-            issOn = scenePage.quickIssOn,
-            ambientOn = prefs.ambientEnabled,
             hotspotOn = HotspotController.isEnablingOrEnabled(context),
         )
         syncTrack(MusicController.get().track)
@@ -670,16 +666,6 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
                     }
                 }
             }
-            SceneQuickControls.ISS_TOGGLE -> {
-                val target = !(scenePage.quickIssOn ?: true)
-                VehicleController.setIssEnabled(target) { ok, msg ->
-                    if (ok) {
-                        scenePage.quickIssOn = target
-                        post { bottomCardsRow.bindControlExtras(issOn = target) }
-                    }
-                    toast(msg)
-                }
-            }
             SceneQuickControls.DRIVE_MODE_CYCLE -> {
                 val supported = VehicleController.supportedDriveModes(latestVehicleInfo.driveModeRaw)
                 if (supported.isEmpty()) {
@@ -691,13 +677,6 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
                 VehicleController.setDriveMode(supported[(curIdx + 1) % supported.size]) { ok, msg ->
                     toast(msg)
                 }
-            }
-            SceneQuickControls.AMBIENT_TOGGLE -> {
-                val next = !prefs.ambientEnabled
-                AmbientLightController.setEnabled(context, next)
-                scenePage.quickAmbientOn = next
-                bottomCardsRow.bindControlExtras(ambientOn = next)
-                toast(if (next) "已开启音乐氛围灯" else "已关闭音乐氛围灯")
             }
             SceneQuickControls.HOTSPOT_TOGGLE -> {
                 val target = !HotspotController.isEnablingOrEnabled(context)
@@ -717,6 +696,107 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
     }
 
+    private fun openAmapApp() {
+        val pkgs = listOf("com.autonavi.amapauto", "com.autonavi.amapautp.yh", "com.autonavi.amapautolite")
+        val hit = pkgs.firstOrNull { p ->
+            runCatching { context.packageManager.getLaunchIntentForPackage(p) != null }.getOrDefault(false)
+        }
+        if (hit != null) {
+            launchApp(hit)
+        } else {
+            toast("未检测到高德地图车机版")
+        }
+    }
+
+    private fun launchAmapQuickDestination(isCompany: Boolean) {
+        val destLabel = if (isCompany) "去公司" else "回家"
+        runCatching {
+            val intent = Intent("AUTONAVI_STANDARD_BROADCAST_RECV").apply {
+                putExtra("KEY_TYPE", 10040)
+                putExtra("DEST", if (isCompany) 1 else 0)
+                putExtra("IS_START_NAVI", 0)
+                putExtra("SOURCE_APP", "Neon")
+            }
+            context.sendBroadcast(intent)
+        }
+        openAmapApp()
+        toast("已发送「$destLabel」导航指令")
+    }
+
+    private fun installedCarMusicSources(): List<Triple<String, String, String>> {
+        val candidates = listOf(
+            Triple("qq", "QQ音乐", "com.tencent.qqmusiccar"),
+            Triple("kugou", "酷狗", "com.kugou.android.auto"),
+            Triple("netease", "网易云", "com.netease.cloudmusic.iot"),
+            Triple("kuwo", "酷我", "cn.kuwo.kwmusiccar"),
+            Triple("soda", "汽水", "com.luna.music.car"),
+        )
+        val pm = context.packageManager
+        val installed = candidates.filter { (_, _, pkg) ->
+            runCatching { pm.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false)
+        }
+        return installed.ifEmpty { listOf(candidates.first()) }
+    }
+
+    private fun resolvePreferredCarMusic(): Triple<String, String, String> {
+        val list = installedCarMusicSources()
+        val savedId = prefs.defaultMusicSource.ifBlank { prefs.musicSource }
+        return list.firstOrNull { it.first == savedId } ?: list.first()
+    }
+
+    private fun handleAudioSourceSwitch(slot: OemLyricBottomCardsRow.AudioSourceSlot) {
+        when (slot) {
+            OemLyricBottomCardsRow.AudioSourceSlot.CAR -> {
+                val (srcId, shortLabel, pkg) = resolvePreferredCarMusic()
+                prefs.musicSource = srcId
+                prefs.defaultMusicSource = srcId
+                // 仅暂停其他会话并锁定车机播放器，不自动开播
+                MusicController.get().selectCarMusicSourceStandby(srcId, pkg)
+                bottomCardsRow.setActiveAudioSlot(OemLyricBottomCardsRow.AudioSourceSlot.CAR, shortLabel)
+                toast("已切至车机音源（$shortLabel · 待机）")
+            }
+            OemLyricBottomCardsRow.AudioSourceSlot.BLUETOOTH -> {
+                prefs.musicSource = MediaSources.BLUETOOTH_ID
+                val hasBtSession = MusicController.get().selectBluetoothSource(context)
+                bottomCardsRow.setActiveAudioSlot(OemLyricBottomCardsRow.AudioSourceSlot.BLUETOOTH)
+                toast(
+                    if (hasBtSession) "已切至蓝牙音源"
+                    else "正在唤起原车蓝牙音乐…",
+                )
+            }
+            OemLyricBottomCardsRow.AudioSourceSlot.CARPLAY -> {
+                MusicController.get().pauseAllForExternalAudio("CarPlay / EasyPlay 切换")
+                bottomCardsRow.setActiveAudioSlot(OemLyricBottomCardsRow.AudioSourceSlot.CARPLAY)
+                val easyPlayPkg = OemLyricBottomCardsRow.EASYPLAY_PKG
+                val hasEasyPlay = runCatching {
+                    context.packageManager.getLaunchIntentForPackage(easyPlayPkg) != null
+                }.getOrDefault(false)
+                if (hasEasyPlay) {
+                    launchApp(easyPlayPkg)
+                } else {
+                    toast("未检测到 EasyPlay，请先安装")
+                }
+            }
+        }
+    }
+
+    private fun cycleCarMusicPlayer() {
+        val list = installedCarMusicSources()
+        if (list.size <= 1) {
+            val (_, label, _) = list.first()
+            toast("当前车机已装播放器：$label")
+            return
+        }
+        val cur = resolvePreferredCarMusic()
+        val curIdx = list.indexOfFirst { it.first == cur.first }.coerceAtLeast(0)
+        val next = list[(curIdx + 1) % list.size]
+        prefs.musicSource = next.first
+        prefs.defaultMusicSource = next.first
+        MusicController.get().selectCarMusicSourceStandby(next.first, next.third)
+        bottomCardsRow.setActiveAudioSlot(OemLyricBottomCardsRow.AudioSourceSlot.CAR, next.second)
+        toast("车机默认音源已切至：${next.second}（待机）")
+    }
+
     private fun openMusicApp() {
         val fallbackPkg = listOfNotNull(
             MediaSources.PRIMARY_PACKAGES[prefs.musicSource],
@@ -725,11 +805,17 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         ).firstOrNull { p ->
             runCatching { context.packageManager.getLaunchIntentForPackage(p) != null }.getOrDefault(false)
         } ?: "com.tencent.qqmusiccar"
-        val pkg = MusicController.get().track?.pkg?.takeIf { it.isNotBlank() } ?: fallbackPkg
+        val pkg = MusicController.get().track?.pkg?.takeIf { it.isNotBlank() && it != "com.android.bluetooth" } ?: fallbackPkg
         launchApp(pkg)
     }
 
     private fun launchApp(pkg: String) {
+        if (com.cardesk.launcher.core.SceneQuickApps.isVirtualShortcut(pkg)) {
+            if (pkg == com.cardesk.launcher.core.SceneQuickApps.SHORTCUT_BLUETOOTH) {
+                OemCardEnhancer.openBluetoothSettings(context)
+            }
+            return
+        }
         runCatching {
             val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

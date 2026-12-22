@@ -117,27 +117,34 @@ class PublicAttrValue private constructor(
                 val wire = (tag and 7L).toInt()
 
                 when (field) {
-                    // —— 枚举/整数标量：wire type 必须是 0（varint）——
+                    // —— 枚举/整数标量：wire type 必须是 0（varint）；
+                    // 兼容 E03 `VendorVehicleHalPAProto$PAFloatType`：field 2 且 wire==5 为 32-bit IEEE float data ——
                     1, 2, 3, 4, 8 -> {
-                        if (wire != 0) return null
-                        val encoded = c.varint() ?: return null
-                        // 与 UNI 一致：枚举字段不得超过 Integer.MAX_VALUE，
-                        // sint32 字段不得超过 u32 上限（负数用 ZigZag 表示）。
-                        if (field != 4 && (encoded < 0L || encoded > Int.MAX_VALUE.toLong())) return null
-                        if (field == 4 && (encoded < 0L || encoded > 0xFFFFFFFFL)) return null
-                        val value = encoded.toInt()
-                        when (field) {
-                            1 -> availability = value
-                            2 -> format = value
-                            3 -> status = value
-                            4 -> {
-                                int32Wire = encoded
-                                // sint32：protobuf 的 ZigZag 编码。
-                                // wire 上的无符号值 n 对应 (n ushr 1) xor -(n and 1)，
-                                // 所以 2 → 1、1 → -1、0xFFFFFFFF → Int.MIN_VALUE。
-                                data = ((encoded ushr 1) xor -(encoded and 1L)).toInt()
+                        if (field == 2 && wire == 5) {
+                            val bits = c.littleEndianInt() ?: return null
+                            data = java.lang.Float.intBitsToFloat(bits).toDouble()
+                            int32Wire = null
+                        } else {
+                            if (wire != 0) return null
+                            val encoded = c.varint() ?: return null
+                            // 与 UNI 一致：枚举字段不得超过 Integer.MAX_VALUE，
+                            // sint32 字段不得超过 u32 上限（负数用 ZigZag 表示）。
+                            if (field != 4 && (encoded < 0L || encoded > Int.MAX_VALUE.toLong())) return null
+                            if (field == 4 && (encoded < 0L || encoded > 0xFFFFFFFFL)) return null
+                            val value = encoded.toInt()
+                            when (field) {
+                                1 -> availability = value
+                                2 -> format = value
+                                3 -> status = value
+                                4 -> {
+                                    int32Wire = encoded
+                                    // sint32：protobuf 的 ZigZag 编码。
+                                    // wire 上的无符号值 n 对应 (n ushr 1) xor -(n and 1)，
+                                    // 所以 2 → 1、1 → -1、0xFFFFFFFF → Int.MIN_VALUE。
+                                    data = ((encoded ushr 1) xor -(encoded and 1L)).toInt()
+                                }
+                                8 -> level = value
                             }
-                            8 -> level = value
                         }
                     }
 
@@ -204,6 +211,17 @@ class PublicAttrValue private constructor(
             val text = String(bytes, position, n, Charsets.UTF_8)
             position += n
             return text
+        }
+
+        /** 读 4 字节小端（protobuf 的 fixed32 / float 都是小端）。 */
+        fun littleEndianInt(): Int? {
+            if (position + 4 > bytes.size) return null
+            var bits = 0
+            for (i in 0 until 4) {
+                bits = bits or ((bytes[position + i].toInt() and 0xFF) shl (8 * i))
+            }
+            position += 4
+            return bits
         }
 
         /** 读 8 字节小端（protobuf 的 fixed64 / double 都是小端）。 */

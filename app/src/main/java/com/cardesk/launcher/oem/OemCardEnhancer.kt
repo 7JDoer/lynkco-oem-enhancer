@@ -43,7 +43,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import com.cardesk.launcher.cluster.ClusterLyricsService
-import com.cardesk.launcher.core.AutomationEngine
+import com.cardesk.launcher.core.AltitudeDesk
 import com.cardesk.launcher.core.CustomWallpaper
 import com.cardesk.launcher.core.Design
 import com.cardesk.launcher.core.DoorAlert
@@ -55,14 +55,10 @@ import com.cardesk.launcher.core.Permissions
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.Skin
 import com.cardesk.launcher.core.SystemOps
-import com.cardesk.launcher.core.TaskScheduler
 import com.cardesk.launcher.core.VideoWallpaper
 import com.cardesk.launcher.core.WallpaperCarousel
 import com.cardesk.launcher.core.Wallpapers
-import com.cardesk.launcher.core.ambient.AdaptapiAmbientLightApi
-import com.cardesk.launcher.core.ambient.AmbientLightController
 import com.cardesk.launcher.core.car3d.Car3dAssets
-import com.cardesk.launcher.core.car3d.CarModelAutoSync
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.LyricTimeline
@@ -83,17 +79,22 @@ import com.cardesk.launcher.oem.widgets.OemPillProgressBar
 import com.cardesk.launcher.oem.widgets.OemQuickAppsCard
 import com.cardesk.launcher.oem.widgets.OemQuickControlCard
 import com.cardesk.launcher.oem.widgets.OemRangeEnergyWidgetCard
+import com.cardesk.launcher.oem.widgets.OemThemeConfig
+import com.cardesk.launcher.oem.widgets.OemThemeRefreshable
 import com.cardesk.launcher.oem.widgets.OemVehicleStateWidgetCard
 import com.cardesk.launcher.oem.widgets.OemWidgetKind
+import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
 import com.cardesk.launcher.oem.widgets.oemCardBg
 import com.cardesk.launcher.oem.widgets.oemDp
 import com.cardesk.launcher.oem.widgets.oemDpInt
 import com.cardesk.launcher.oem.widgets.oemIsNight
 import com.cardesk.launcher.oem.widgets.oemPillBg
+import com.cardesk.launcher.oem.widgets.oemSurfaceBg
 import com.cardesk.launcher.core.update.AppUpdate
 import com.cardesk.launcher.core.update.R2Release
 import com.cardesk.launcher.core.update.UpdateStartupCheck
 import com.cardesk.launcher.ui.OemKeyRegistry
+import com.cardesk.launcher.ui.dialogs.DialogSheet
 import com.cardesk.launcher.ui.dialogs.DoorAlertDialog
 import com.cardesk.launcher.ui.dialogs.UpdateAvailableDialog
 import com.cardesk.launcher.ui.dialogs.UpdateDialog
@@ -104,7 +105,6 @@ import com.cardesk.launcher.ui.pip.PipRatioStore
 import com.cardesk.launcher.ui.pip.PipSurface
 import com.cardesk.launcher.vehicle.HvacIds
 import com.cardesk.launcher.vehicle.HvacState
-import com.cardesk.launcher.vehicle.IssAutoStart
 import com.cardesk.launcher.vehicle.VehicleController
 import com.cardesk.launcher.vehicle.VehicleInfo
 import com.cardesk.launcher.vehicle.VehicleSignalSampler
@@ -117,8 +117,7 @@ import java.util.concurrent.CopyOnWriteArraySet
  * 保留 100% 原厂领克桌面 UI、原厂底部空调栏与 `:appsvr` 系统服务：
  * 1. 第 1 屏左侧 2 列（`ecarx.naviservice` 槽位）：`1220×830` 真·高德画中画（复用 [PipSurface]）；
  * 2. 第 1 屏右下槽位（`ecarx.calendar` 槽位）：媒体播放卡（封面、歌名/歌手/来源、实时双行歌词、进度条、收藏/上曲/播停/下曲/模式，复用 [MusicController]）；
- * 3. 第 2 屏左侧整列（`ecarx.membercenter` 槽位）：快捷车控增强卡（主/副驾座椅加热通风、最大风挡、空调电源、前后除霜、A/C、内外循环，复用 [VehicleController]）；
- * 4. 后台随原厂桌面同启启停自动控制（[IssAutoStart]）。
+ * 3. 第 2 屏左侧整列（`ecarx.membercenter` 槽位）：快捷车控增强卡（主/副驾座椅加热通风、最大风挡、空调电源、前后除霜、A/C、内外循环，复用 [VehicleController]）。
  */
 object OemCardEnhancer {
 
@@ -130,8 +129,6 @@ object OemCardEnhancer {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var backendStarted = false
-    @Volatile
-    private var ambientStarted = false
 
     /** 后端启动时记下的应用上下文（壁纸轮播心跳等无 Activity 的定时任务用）。 */
     @Volatile
@@ -196,7 +193,11 @@ object OemCardEnhancer {
         dockRroEnabled = ver >= targetVer && enabled
         mainHandler.post {
             activeWallpaperRef?.get()?.refresh()
-            if (dockRroEnabled) appDockBackdrop.ensureBelowNavBar()
+            if (dockRroEnabled) {
+                appDockBackdrop.ensureBelowNavBar()
+            } else {
+                appDockBackdrop.hide()
+            }
         }
     }
     private const val VEHICLE_PAGE_SCREEN_ID = 9000L
@@ -560,60 +561,7 @@ object OemCardEnhancer {
         mainHandler.removeCallbacks(vehicleSignalTicker)
         mainHandler.post(vehicleSignalTicker)
         scheduleWallpaperCarouselIfEnabled(activity.applicationContext)
-        scheduleScheduledTasks(activity)
         scheduleStartupUpdateCheck(activity)
-    }
-
-    /**
-     * 桌面回到前台时登记计划任务。
-     *
-     * ## 「进入桌面后」类任务
-     *
-     * 以前这条任务的登记挂在 `MainActivity.startLaunchServices` 上，
-     * 而 `MainActivity` **在成品 APK 里根本没注册**（成品是把原车
-     * `ecarx.launcher3.Launcher` 打补丁，HOME 活动是原车那个）——
-     * 于是这条任务在成品里**一次都不会触发**。
-     *
-     * 现在挂在原车桌面的 `onResume` 钩子上，也就是**每次真正回到桌面**。
-     *
-     * ## 「开机完成后」类任务
-     *
-     * 主路径是开机广播（`BootReceiver`）；这里只在**刚开机**（2 分钟内）兜底一次，
-     * 覆盖那些不发 `BOOT_COMPLETED` 的车机。
-     */
-    private fun scheduleScheduledTasks(activity: Activity) {
-        val ctx = activity.applicationContext
-        val prefs = Prefs(ctx)
-        runCatching { TaskScheduler.scheduleBootTasksOnLauncherStart(ctx, prefs) }
-            .onFailure { Logx.w(LogTags.TASK, "开机任务兜底登记失败", it) }
-        // 原车日夜切换会重建整个桌面 Activity：桌面**没离开过屏幕**，
-        // 那不是「用户进入桌面」，不该再触发一次「进入桌面后」的任务。
-        val prev = lastResumedActivity?.get()
-        val rebuilt = prev != null && prev !== activity
-        lastResumedActivity = WeakReference(activity)
-        val nowMs = SystemClock.uptimeMillis()
-        val awayMs = if (launcherPausedAtMs > 0L) nowMs - launcherPausedAtMs else Long.MAX_VALUE
-        val rebuiltInPlace = (rebuilt || configChangedRecreate) && awayMs < RECONFIG_RECREATE_WINDOW_MS
-        configChangedRecreate = false
-        // 排障场景：「进入桌面后」的任务该不该在这一次登记 —— 看这条判断依据
-        Logx.i(
-            LogTags.TASK,
-            "桌面回到前台：登记计划任务",
-            "rebuilt" to rebuilt,
-            "rebuiltInPlace" to rebuiltInPlace,
-            "awayMs" to if (awayMs == Long.MAX_VALUE) -1 else awayMs,
-            "activity" to activity.hashCode(),
-        )
-        if (rebuiltInPlace) {
-            Logx.i(
-                LogTags.TASK,
-                "日夜切换重建桌面，不重复登记进桌面任务",
-                "awayMs" to awayMs,
-            )
-            return
-        }
-        runCatching { TaskScheduler.scheduleLaunchTasks(ctx, prefs) }
-            .onFailure { Logx.w(LogTags.TASK, "进桌面任务登记失败", it) }
     }
 
     /**
@@ -649,9 +597,20 @@ object OemCardEnhancer {
     @JvmStatic
     fun refreshWallpaperAndCards() {
         mainHandler.post {
+            backendContext?.let { OemThemeConfig.reload(it) }
             activeWallpaperRef?.get()?.refresh()
             activeScenePageRef?.get()?.reloadStyleAndLayout(force = true)
             appDockBackdrop.invalidate()
+            activeVehicleCardRef?.get()?.refreshTheme(force = true)
+            for (ref in activeCustomHostByKind.values) {
+                val host = ref.get() ?: continue
+                for (i in 0 until host.childCount) {
+                    val child = host.getChildAt(i)
+                    if (child is OemThemeRefreshable) {
+                        runCatching { child.refreshTheme(force = true) }
+                    }
+                }
+            }
         }
     }
 
@@ -695,15 +654,29 @@ object OemCardEnhancer {
             activity.window.decorView.setBackgroundColor(Color.TRANSPARENT)
             val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
             content.setBackgroundColor(Color.TRANSPARENT)
-            val existing = content.findViewWithTag<OemWallpaperHost>(OemWallpaperHost.TAG_WALLPAPER_HOST)
+            // E03 关键防空白机制：原厂 LauncherAppState (o0OOOO00.OooOoO0 / ooOOO00O.o0ooOOo)
+            // 在多任务栈切换或重建 Launcher 时，硬编码取 `android.R.id.content.getChildAt(0)` 作为整个桌面根视图搬迁。
+            // 若把 OemWallpaperHost 直接插到 content 的第 0 位，原厂就会只把壁纸搬到新 Launcher，
+            // 把真正的 R.id.launcher (DragLayer/Workspace/所有卡片) 遗弃在后台任务里，导致桌面永久空白「卡死」！
+            // 因此必须将 OemWallpaperHost 挂载到原厂 R.id.launcher (FrameLayout) 内部的 index=0（紧贴 DragLayer 后方），
+            // 保证 content.getChildAt(0) 始终是原厂 R.id.launcher，随桌面整棵子树原子迁移。
+            val launcherRoot = (0 until content.childCount)
+                .mapNotNull { content.getChildAt(it) }
+                .firstOrNull { it is FrameLayout && it !is OemWallpaperHost } as? FrameLayout
+            if (launcherRoot == null) {
+                Log.w(TAG, "skip ensureWallpaperBackdrop: OEM launcher root not present in content (children=${content.childCount})")
+                return
+            }
+            launcherRoot.setBackgroundColor(Color.TRANSPARENT)
+            val existing = launcherRoot.findViewWithTag<OemWallpaperHost>(OemWallpaperHost.TAG_WALLPAPER_HOST)
             if (existing != null) {
                 activeWallpaperRef = WeakReference(existing)
-                clearWorkspaceOpaqueBg(content, existing)
+                clearWorkspaceOpaqueBg(launcherRoot, existing)
                 existing.refreshIfModeChanged()
                 return
             }
             val host = OemWallpaperHost(activity)
-            content.addView(
+            launcherRoot.addView(
                 host,
                 0,
                 FrameLayout.LayoutParams(
@@ -711,9 +684,9 @@ object OemCardEnhancer {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
-            clearWorkspaceOpaqueBg(content, host)
+            clearWorkspaceOpaqueBg(launcherRoot, host)
             activeWallpaperRef = WeakReference(host)
-            Log.i(TAG, "attached OemWallpaperHost behind OEM Launcher")
+            Log.i(TAG, "attached OemWallpaperHost inside OEM launcher root (content child 0 preserved)")
         }.onFailure {
             Log.w(TAG, "ensureWallpaperBackdrop failed", it)
         }
@@ -1376,12 +1349,29 @@ object OemCardEnhancer {
     fun returnToOemHome(activity: Activity): Boolean {
         return runCatching {
             writeIntField(activity, "mMoveBackCount", 0)
-            val intent = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_HOME)
-                component = ComponentName(activity.packageName, OemTargetProfile.launcherActivityClass)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            // 优先直接把已存活的 Launcher 任务切回前台（无论其位于 StackId=0 home 栈还是 standard 栈），
+            // 避免因 CATEGORY_HOME 跨栈派生重复的 Launcher 实例。
+            val launcherComp = ComponentName(activity.packageName, OemTargetProfile.launcherActivityClass)
+            val movedExisting = runCatching {
+                val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                @Suppress("DEPRECATION")
+                val existingTask = am?.getRunningTasks(20)?.firstOrNull { task ->
+                    task.baseActivity == launcherComp || task.topActivity == launcherComp
+                }
+                if (existingTask != null) {
+                    am.moveTaskToFront(existingTask.id, 0)
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+            if (!movedExisting) {
+                val intent = Intent(Intent.ACTION_MAIN).apply {
+                    component = launcherComp
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                activity.startActivity(intent)
             }
-            activity.startActivity(intent)
             activity.overridePendingTransition(0, 0)
             true
         }.getOrDefault(false)
@@ -1518,6 +1508,7 @@ object OemCardEnhancer {
             backendStarted = true
             runCatching {
                 Logx.init(appCtx)
+                OemThemeConfig.ensureLoaded(appCtx)
                 backendContext = appCtx
                 installCrashLogger()
                 Logx.i(
@@ -1543,6 +1534,15 @@ object OemCardEnhancer {
                 mainHandler.post { pushVehicleInfoIfChanged(info) }
             }
             VehicleSignalSampler.start(appCtx)
+            AltitudeDesk.onChanged = {
+                val snap = latestVehicleInfo
+                for (listener in vehicleInfoListeners) {
+                    runCatching { listener(snap) }
+                }
+                activeVehiclePageRef?.get()?.bind(snap)
+            }
+            runCatching { AltitudeDesk.start(appCtx) }
+                .onFailure { Logx.w(LogTags.ALT, "海拔采集启动失败", it) }
             MusicController.get().retain(appCtx, "OemCardEnhancer")
             appDockBackdrop.bindHost(appCtx)
             scheduleWallpaperCarouselIfEnabled(appCtx)
@@ -1555,16 +1555,9 @@ object OemCardEnhancer {
             runCatching {
                 val prefs = Prefs(appCtx)
                 OemKeepAliveService.ensureStarted(appCtx)
-                ensureAmbientStarted(appCtx)
                 runCatching { OemDayNightController.start(appCtx) }
                     .onFailure { Logx.w(LogTags.THEME, "全局日夜联动控制器启动失败", it) }
-                CarModelAutoSync.onUpdated = { dirs ->
-                    Logx.i(LogTags.HOME, "云端3D车模同步完成", "dirs" to dirs)
-                    Car3dAssets.reset()
-                    refreshWallpaperAndCards()
-                }
-                CarModelAutoSync.start(appCtx)
-                IssAutoStart.apply(appCtx, "oem_launcher_start", quiet = true)
+                Car3dAssets.purgeLegacyCacheAsync(appCtx)
                 runCatching { OemKeyRegistry.start(appCtx) }
                     .onFailure { Logx.w(LogTags.KEYS, "方控按键通道启动失败", it) }
                 runCatching { OemRecentsSuppressor.restoreIfNeeded(appCtx, prefs) }
@@ -1586,77 +1579,13 @@ object OemCardEnhancer {
                 runCatching { ClusterLyricsService.apply(appCtx) }
                     .onFailure { Logx.w(LogTags.CLUSTER, "启动仪表歌词投射失败", it) }
                 ensureNotificationListenerEnabled(appCtx)
-                ensureOemDockGlassOverlay(appCtx)
+                // Dock 羽化 RRO 已从开机自动安装移除，仅被动同步当前安装/启用状态
+                refreshDockOverlayState(appCtx)
                 Logx.i(LogTags.HOME, "OemCardEnhancer 后端初始化完成", "vehicleSource" to VehicleController.sourceLabel)
             }.onFailure {
                 Logx.e(LogTags.HOME, "OemCardEnhancer 后端后台阶段启动失败", it)
             }
         }, "cardesk-oem-backend-init").start()
-    }
-
-    /**
-     * 氛围灯后端（融合运行态必须自己起，幂等）。
-     *
-     * ## 为什么这里要补
-     *
-     * 氛围灯的接线全在 `MainActivity`（attach / setApi / 录音权限 / 恢复上次开关 / 日夜联动），
-     * 而成品是**原车桌面 + 定点增强**：入口是 `ecarx.launcher3.Launcher`，
-     * `MainActivity` 根本不会启动 —— 实车诊断包里启动分段只有 `draw:bg` / `draw:scene`，
-     * 氛围灯自检是「灯珠通道: 未接入」「频谱状态: 未启动」。
-     *
-     * 于是设置页把开关打开之后，颜色与开关全部写给空通道，灯不亮，界面上还看不出异常。
-     */
-    fun ensureAmbientStarted(appCtx: Context) {
-        if (ambientStarted) return
-        synchronized(this) {
-            if (ambientStarted) return
-            ambientStarted = true
-            runCatching {
-                val ambient = AmbientLightController
-                ambient.attach(appCtx)
-                ambient.setApi(AdaptapiAmbientLightApi())
-                // 频谱采集要 RECORD_AUDIO：system app 直接开 AppOps，不弹窗。
-                Thread {
-                    runCatching {
-                        if (!Permissions.hasRecordAudioAppOp(appCtx)) {
-                            Permissions.tryGrantRecordAudioAppOps(appCtx)
-                        }
-                        Logx.i(
-                            LogTags.AMBIENT,
-                            "录音权限检查（不弹窗）",
-                            "state" to Permissions.describeRecordAudioState(appCtx),
-                        )
-                    }.onFailure { Logx.w(LogTags.AMBIENT, "录音权限检查失败", it) }
-                }.apply { name = "cardesk-perm-audio" }.start()
-                registerAmbientDayNight(appCtx)
-                // 没开就**什么都不写**：`syncPolicy` 会把「关」写给车机，
-                // 那等于把原车自己的氛围灯也关掉。
-                if (!Prefs(appCtx).ambientEnabled) return@runCatching
-                Logx.i(LogTags.AMBIENT, "恢复上次开着的氛围灯")
-                ambient.onDayNightChanged(appCtx, resolveNight(appCtx))
-                ambient.syncPolicy(appCtx)
-            }.onFailure { Logx.e(LogTags.AMBIENT, "氛围灯启动失败", it) }
-        }
-    }
-
-    /**
-     * 车机日夜态：先问 `UiModeManager`（这台车机返回的是 1=白天 / 2=夜间），
-     * 再退到配置里的 `uiMode`。
-     */
-    private fun resolveNight(context: Context): Boolean =
-        AutomationEngine.currentNightState(context) ?: isNightMode(context)
-
-    /** 原车日夜切换会改 `uiMode` —— 「仅夜间」要靠这条跟着开 / 关灯。 */
-    private fun registerAmbientDayNight(appCtx: Context) {
-        appCtx.registerComponentCallbacks(object : ComponentCallbacks {
-            override fun onConfigurationChanged(newConfig: Configuration) {
-                if (!Prefs(appCtx).ambientEnabled) return
-                runCatching { AmbientLightController.onDayNightChanged(appCtx, resolveNight(appCtx)) }
-                    .onFailure { Logx.w(LogTags.AMBIENT, "氛围灯日夜联动失败", it) }
-            }
-
-            override fun onLowMemory() = Unit
-        })
     }
 
     /**
@@ -2044,7 +1973,8 @@ object OemCardEnhancer {
         ensureBackendStarted(ctx.applicationContext)
 
         val night = isNightMode(ctx)
-        val pal = if (night) Palettes.night else Palettes.day
+        OemThemeConfig.ensureLoaded(ctx)
+        val pal = OemGlassPalette.of(night).toCorePalette()
         Skin.apply(pal)
 
         val ratioStore = PipRatioStore(ctx)
@@ -2102,7 +2032,7 @@ object OemCardEnhancer {
             isClickable = false
         }
 
-        val pip = PipSurface(ctx, Palettes.night).apply {
+        val pip = PipSurface(ctx, pal).apply {
             role = PipSurface.ROLE_MAIN
             cornerRadius = dp(ctx, 16)
             skipOffscreenShift = true
@@ -2124,44 +2054,49 @@ object OemCardEnhancer {
             ),
         )
 
+        val barPal = OemGlassPalette.of(night)
         val topBar = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpInt(ctx, 12), dpInt(ctx, 6), dpInt(ctx, 10), dpInt(ctx, 6))
-            background = roundRect(0x9910151C.toInt(), dp(ctx, 18))
+            setPadding(dpInt(ctx, 14), dpInt(ctx, 8), dpInt(ctx, 10), dpInt(ctx, 8))
+            background = oemSurfaceBg(
+                ctx,
+                barPal,
+                radiusDp = if (barPal.isMuse) 20 else 12,
+                fillOverride = (barPal.cardBg and 0x00FFFFFF) or 0xDD000000.toInt(),
+                strokeOverride = barPal.border,
+                specular = barPal.isMuse,
+            )
         }
         val title = TextView(ctx).apply {
             text = "高德画中画"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(ctx, 13f))
+            setTextColor(barPal.textMain)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(ctx, 18f))
             typeface = Typeface.DEFAULT_BOLD
         }
         topBar.addView(title)
 
-        val refreshBtn = pillAction(ctx, "刷新") {
+        val refreshBtn = pillAction(ctx, "刷新", barPal) {
             val pkg = activePipPkg ?: detectAmapPackage(ctx)
             if (pkg != null) {
                 pip.manualRefresh(pkg, "高德地图")
             }
         }
-        topBar.addView(refreshBtn, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpInt(ctx, 10) })
+        topBar.addView(refreshBtn, LinearLayout.LayoutParams(-2, dpInt(ctx, 48)).apply { leftMargin = dpInt(ctx, 12) })
 
-        val swapBtn = pillAction(ctx, "⇄ 换位") {
-            sidesSwapped = !sidesSwapped
-            ratioStore.writeSidesSwapped(sidesSwapped)
-            // 由下方的 applySplitOrder 统一重排左右位置并刷新 ActivityView 坐标
-            splitRow.tag = TAG_PIP_OVERLAY
-        }
-        topBar.addView(swapBtn, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpInt(ctx, 8) })
+        val swapBtn = pillAction(ctx, "⇄ 换位", barPal) {}
+        topBar.addView(swapBtn, LinearLayout.LayoutParams(-2, dpInt(ctx, 48)).apply { leftMargin = dpInt(ctx, 8) })
 
         val fullBtn = TextView(ctx).apply {
-            text = "⛶ 全屏"
+            text = "全屏"
+            gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(ctx, 13f))
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(ctx, 18f))
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dpInt(ctx, 12), dpInt(ctx, 5), dpInt(ctx, 12), dpInt(ctx, 5))
-            background = roundRect(0xFF00B8A0.toInt(), dp(ctx, 14))
+            setPadding(dpInt(ctx, 16), dpInt(ctx, 8), dpInt(ctx, 16), dpInt(ctx, 8))
+            background = roundRect(barPal.accent, dp(ctx, barPal.pillRadiusDp.coerceAtMost(14)))
             isClickable = true
+            oemAttachTactilePress(this)
             setOnClickListener {
                 val pkg = activePipPkg ?: detectAmapPackage(ctx)
                 if (pkg != null) {
@@ -2172,7 +2107,7 @@ object OemCardEnhancer {
                 }
             }
         }
-        topBar.addView(fullBtn, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpInt(ctx, 8) })
+        topBar.addView(fullBtn, LinearLayout.LayoutParams(-2, dpInt(ctx, 48)).apply { leftMargin = dpInt(ctx, 8) })
 
         pipContainer.addView(
             topBar,
@@ -2312,13 +2247,25 @@ object OemCardEnhancer {
                 tag = TAG_VEHICLE_PAGE_OVERLAY
                 carModel = prefs.carModel
                 onClose = { closeVehicleDetail() }
+                onOpenMyCar = {
+                    closeVehicleDetail()
+                    openMyCar(activity)
+                }
                 onOpenClimate = {
                     closeVehicleDetail()
-                    openEnhancedSettings(activity)
+                    openOemClimate(activity)
+                }
+                onOpenBluetooth = {
+                    closeVehicleDetail()
+                    openBluetoothSettings(activity)
                 }
                 onOpenOem = {
                     closeVehicleDetail()
-                    openEnhancedSettings(activity)
+                    openOemCarSettings(activity)
+                }
+                onOpenDiagnostics = {
+                    closeVehicleDetail()
+                    openEnhancedSettings(activity, OemSettingsActivity.DIALOG_DIAGNOSTICS)
                 }
             }
             val info = VehicleSignalSampler.snapshot() ?: VehicleSignalSampler.ensureSnapshot()
@@ -2399,10 +2346,10 @@ object OemCardEnhancer {
 
     private fun closeDoorAlert() {
         val dialog = activeDoorAlertRef?.get()
-        if (dialog != null) {
-            (dialog.parent as? ViewGroup)?.removeView(dialog)
-        }
         activeDoorAlertRef = null
+        if (dialog != null) {
+            dialog.dismissAnimated { (dialog.parent as? ViewGroup)?.removeView(dialog) }
+        }
     }
 
     /**
@@ -2478,21 +2425,26 @@ object OemCardEnhancer {
 
     private fun closeUpdateDialog() {
         val dialog = activeUpdateDialogRef?.get()
-        if (dialog != null) {
+        activeUpdateDialogRef = null
+        if (dialog is DialogSheet) {
+            dialog.dismissAnimated { (dialog.parent as? ViewGroup)?.removeView(dialog) }
+        } else if (dialog != null) {
             (dialog.parent as? ViewGroup)?.removeView(dialog)
         }
-        activeUpdateDialogRef = null
     }
 
     private fun mountDesignOverlay(content: ViewGroup, overlay: View) {
+        if (overlay is DialogSheet) {
+            overlay.bottomReservePx = maxOf(overlay.bottomReservePx, 137)
+        }
         content.addView(
             overlay,
             FrameLayout.LayoutParams(Design.W.toInt(), Design.H.toInt()),
         )
-        content.post {
+        fun applyScale() {
             val w = content.width.toFloat()
             val h = content.height.toFloat()
-            if (w <= 0f || h <= 0f) return@post
+            if (w <= 0f || h <= 0f) return
             val s = minOf(w / Design.W, h / Design.H)
             overlay.pivotX = 0f
             overlay.pivotY = 0f
@@ -2501,12 +2453,106 @@ object OemCardEnhancer {
             overlay.translationX = (w - Design.W * s) / 2f
             overlay.translationY = (h - Design.H * s) / 2f
         }
+        if (content.width > 0 && content.height > 0) {
+            applyScale()
+        } else {
+            content.post { applyScale() }
+        }
+    }
+
+    private fun openMyCar(ctx: Context) {
+        val intent = runCatching { ctx.packageManager.getLaunchIntentForPackage("com.ecarx.mycar") }.getOrNull()
+        if (intent != null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { ctx.startActivity(intent); true }.getOrDefault(false)) return
+        }
+        openOemCarSettings(ctx)
+    }
+
+    private fun openOemClimate(ctx: Context) {
+        // 1. E03 原厂 SystemUI Dock 官方空调面板拉起通道（HvacControlService + HvacControl=0）
+        val hvacSvc = Intent("com.ecarx.hvac.HvacControlService").apply {
+            setPackage("com.ecarx.hvac")
+            putExtra("HvacControl", 0)
+        }
+        if (runCatching { ctx.startService(hvacSvc) != null }.getOrDefault(false)) return
+
+        // 2. XCHvac 显式导出 Activity（无 LAUNCHER 类别，必须按 Action 或 ComponentName 拉起）
+        val explicitIntents = listOf(
+            Intent("com.ecarx.hvac.action.HvacMainActivity")
+                .setPackage("com.ecarx.hvac")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent()
+                .setComponent(ComponentName("com.ecarx.hvac", "com.ecarx.hvac.HvacMainActivity"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent("android.settings.CLIMATE_SETTINGS")
+                .setPackage("com.ecarx.settings")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        for (intent in explicitIntents) {
+            if (runCatching { ctx.startActivity(intent); true }.getOrDefault(false)) return
+        }
+
+        // 3. 其它固件兼容兜底
+        val candidates = listOf("com.ecarx.hvac", "com.geely.hvac", "com.ecarx.climate")
+        for (pkg in candidates) {
+            val intent = runCatching { ctx.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (runCatching { ctx.startActivity(intent); true }.getOrDefault(false)) return
+            }
+        }
+        openOemCarSettings(ctx)
+    }
+
+    @JvmStatic
+    fun openBluetoothSettings(ctx: Context) {
+        val btIntents = listOf(
+            Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent("android.settings.BLUETOOTH_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        for (intent in btIntents) {
+            if (runCatching { ctx.startActivity(intent); true }.getOrDefault(false)) return
+        }
+        openOemCarSettings(ctx)
+    }
+
+    private fun openOemCarSettings(ctx: Context) {
+        // E03 SettingActivity 为 singleTask：若此前通过「蓝牙设置」跳入过蓝牙子页，
+        // 仅用普通 ACTION_MAIN 不会清除 isTo=IS_TO_BT 状态；用 CLEAR_TASK 重建主任务可稳定回到设置首页。
+        val e03SettingsIntents = listOf(
+            Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                component = ComponentName("com.ecarx.settings", "com.ecarx.settings.setting.SettingActivity")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            },
+            Intent("ecarx.intent.action.ECARX_VR_APP_OPEN").apply {
+                addCategory("ecarx.intent.category.ECARX_VR_APP_OPEN_SETTING")
+                setPackage("com.ecarx.settings")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+        )
+        for (intent in e03SettingsIntents) {
+            if (runCatching { ctx.startActivity(intent); true }.getOrDefault(false)) return
+        }
+        val pkgs = listOf("com.ecarx.settings", "com.ecarx.mycar", "com.android.settings")
+        for (pkg in pkgs) {
+            val intent = runCatching { ctx.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                if (runCatching { ctx.startActivity(intent); true }.getOrDefault(false)) return
+            }
+        }
+        runCatching {
+            ctx.startActivity(
+                Intent(android.provider.Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
     }
 
     private fun resolveActivePalette(ctx: Context, prefs: Prefs): Palette {
-        val base = if (isNightMode(ctx)) Palettes.night else Palettes.day
-        val accent = prefs.accentColor
-        val pal = if (accent != 0) base.copy(accent = accent) else base
+        OemThemeConfig.ensureLoaded(ctx)
+        val pal = OemGlassPalette.of(isNightMode(ctx)).toCorePalette()
         Skin.apply(pal, dialogPal = pal, dockOpacity = prefs.dockOpacity)
         return pal
     }
@@ -2552,9 +2598,11 @@ object OemCardEnhancer {
         private val compact: Boolean = false,
     ) : LinearLayout(context),
         MusicController.Listener,
-        MusicController.ActionStateListener {
+        MusicController.ActionStateListener,
+        OemThemeRefreshable {
 
         private var night: Boolean = initialNight
+        private var themeVersion: Int = OemThemeConfig.version
         private var headerTitle: TextView
         private var eqBars: OemEqBarsView
         private var settingsBtn: FrameLayout
@@ -2609,7 +2657,7 @@ object OemCardEnhancer {
 
             headerTitle = TextView(context).apply {
                 text = "媒体播放"
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 18f else 22f))
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 21f else 24f))
                 typeface = Typeface.DEFAULT_BOLD
             }
             header.addView(headerTitle, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -2618,24 +2666,26 @@ object OemCardEnhancer {
 
             sourceBadge = TextView(context).apply {
                 text = "通用音乐"
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 14f else 15f))
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, if (compact) 17f else 18f))
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(
-                    oemDpInt(context, if (compact) 10 else 14),
-                    oemDpInt(context, if (compact) 4 else 5),
-                    oemDpInt(context, if (compact) 10 else 14),
-                    oemDpInt(context, if (compact) 4 else 5),
+                    oemDpInt(context, if (compact) 12 else 14),
+                    oemDpInt(context, if (compact) 6 else 7),
+                    oemDpInt(context, if (compact) 12 else 14),
+                    oemDpInt(context, if (compact) 6 else 7),
                 )
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { openCurrentPlayer() }
             }
             header.addView(sourceBadge)
 
             settingsIcon = OemIconView(context, OemIcon.SETTINGS)
-            val sBtnSz = oemDpInt(context, if (compact) 34 else 38)
-            val sIconSz = oemDpInt(context, if (compact) 18 else 20)
+            val sBtnSz = oemDpInt(context, 48)
+            val sIconSz = oemDpInt(context, 22)
             settingsBtn = FrameLayout(context).apply {
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { openEnhancedSettings(context) }
                 addView(settingsIcon, FrameLayout.LayoutParams(sIconSz, sIconSz, Gravity.CENTER))
             }
@@ -2652,6 +2702,7 @@ object OemCardEnhancer {
             coverWrap = FrameLayout(context).apply {
                 clipToOutline = true
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { openCurrentPlayer() }
                 val discSz = oemDpInt(context, if (compact) 42 else 74)
                 addView(coverFallbackIcon, FrameLayout.LayoutParams(discSz, discSz, Gravity.CENTER))
@@ -2659,11 +2710,11 @@ object OemCardEnhancer {
             }
 
             if (compact) {
-                // 1×1 紧凑版：左封面 + 右歌名/歌手/进度条 + 独立大字歌词栏 + 3 大核心控制键
+                // 1×1 紧凑版：左封面 + 右歌名/歌手/进度条 + 独立大字歌词栏 + 5 大核心控制键
                 titleView = TextView(context).apply {
                     text = "暂无播放"
                     gravity = Gravity.START
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 21f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 23f))
                     typeface = Typeface.DEFAULT_BOLD
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -2671,7 +2722,7 @@ object OemCardEnhancer {
                 artistView = TextView(context).apply {
                     text = "点击播放开始听歌"
                     gravity = Gravity.START
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 15f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 18f))
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 }
@@ -2757,7 +2808,7 @@ object OemCardEnhancer {
                 titleView = TextView(context).apply {
                     text = "暂无播放"
                     gravity = Gravity.CENTER
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 24f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 26f))
                     typeface = Typeface.DEFAULT_BOLD
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -2765,7 +2816,7 @@ object OemCardEnhancer {
                 artistView = TextView(context).apply {
                     text = "点击播放开始听歌"
                     gravity = Gravity.CENTER
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 16f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 19f))
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 }
@@ -2818,7 +2869,7 @@ object OemCardEnhancer {
                 }
                 timeCurView = TextView(context).apply {
                     text = "00:00"
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 14f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 17f))
                 }
                 progressBar = OemPillProgressBar(context).apply {
                     max = 1000
@@ -2826,7 +2877,7 @@ object OemCardEnhancer {
                 }
                 timeTotalView = TextView(context).apply {
                     text = "00:00"
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 14f))
+                    setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(context, 17f))
                 }
                 progRow.addView(timeCurView)
                 progRow.addView(progressBar, LayoutParams(0, oemDpInt(context, 8), 1f).apply {
@@ -2871,9 +2922,15 @@ object OemCardEnhancer {
 
         override fun onConfigurationChanged(newConfig: Configuration?) {
             super.onConfigurationChanged(newConfig)
+            refreshTheme()
+        }
+
+        override fun refreshTheme(force: Boolean) {
             val nowNight = oemIsNight(context)
-            if (nowNight != night) {
+            val nowVer = OemThemeConfig.version
+            if (force || nowNight != night || nowVer != themeVersion) {
                 night = nowNight
+                themeVersion = nowVer
                 applyTheme()
             }
         }
@@ -2882,34 +2939,38 @@ object OemCardEnhancer {
 
         private fun applyTheme() {
             val p = pal()
-            background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+            background = oemSurfaceBg(context, p)
             headerTitle.setTextColor(p.textMain)
             eqBars.setState(currentTrack?.playing == true, p.accent)
             compactEqBars?.setState(currentTrack?.playing == true, p.accent)
+            val tileR = oemDp(context, p.tileRadiusDp)
+            val btnR = oemDp(context, p.buttonRadiusDp)
             sourceBadge.setTextColor(p.accent)
-            sourceBadge.background = oemCardBg(context, p.accentSoft, p.accentBorder, oemDp(context, 14))
-            settingsBtn.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 10))
+            sourceBadge.background = oemCardBg(context, p.accentSoft, p.accentBorder, oemDp(context, p.pillRadiusDp.coerceAtMost(14)))
+            settingsBtn.background = oemCardBg(context, p.softBg, p.border, btnR)
             settingsIcon.setColor(p.textSub)
-            coverWrap.background = oemCardBg(context, p.softBg, p.border, oemDp(context, if (compact) 14 else 20))
+            coverWrap.background = oemCardBg(context, p.softBg, p.border, if (compact) tileR else oemDp(context, p.cardRadiusDp))
             coverFallbackIcon.setColor(p.accent)
             titleView.setTextColor(p.textMain)
             artistView.setTextColor(p.textSub)
-            lyricBox.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+            lyricBox.background = oemCardBg(context, p.softBg, p.border, tileR)
             lyricPrevView.setTextColor(p.textSub)
             lyricMainView.setTextColor(p.accent)
             lyricNextView.setTextColor(p.textSub)
-            progressBar.setColors(if (night) 0x26FFFFFF else 0x1A0F172A, p.accent)
+            progressBar.setColors(p.divider, p.accent)
+            timeCurView.fontFeatureSettings = "tnum"
+            timeTotalView.fontFeatureSettings = "tnum"
             timeCurView.setTextColor(p.textSub)
             timeTotalView.setTextColor(p.textSub)
-            btnFav?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
-            iconFav?.setColor(if (currentFav.isFavorited) 0xFFE53935.toInt() else p.textSub)
-            btnPrev.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+            btnFav?.background = oemCardBg(context, p.softBg, p.border, btnR)
+            iconFav?.setColor(if (currentFav.isFavorited) p.danger else p.textSub)
+            btnPrev.background = oemCardBg(context, p.softBg, p.border, btnR)
             iconPrev.setColor(p.textMain)
-            btnPlay.background = oemPillBg(p.accent, oemDp(context, 12))
-            iconPlay.setColor(Color.WHITE)
-            btnNext.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+            btnPlay.background = oemPillBg(p.accent, btnR)
+            iconPlay.setColor(p.accentInk)
+            btnNext.background = oemCardBg(context, p.softBg, p.border, btnR)
             iconNext.setColor(p.textMain)
-            btnMode?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+            btnMode?.background = oemCardBg(context, p.softBg, p.border, btnR)
             iconMode?.setColor(p.textSub)
         }
 
@@ -2997,7 +3058,7 @@ object OemCardEnhancer {
                 currentMode = playMode
                 val favOn = favorite.isFavorited
                 iconFav?.setIcon(if (favOn) OemIcon.HEART_FILLED else OemIcon.HEART)
-                iconFav?.setColor(if (favOn) 0xFFE53935.toInt() else pal().textSub)
+                iconFav?.setColor(if (favOn) pal().danger else pal().textSub)
                 iconMode?.setIcon(
                     when (playMode.mode) {
                         MediaActions.PlayMode.REPEAT_ONE -> OemIcon.REPEAT_ONE
@@ -3021,14 +3082,7 @@ object OemCardEnhancer {
             launchFullscreen(context, pkg)
         }
 
-        private fun labelForPkg(pkg: String): String = when {
-            pkg.contains("qqmusic", ignoreCase = true) -> "QQ 音乐"
-            pkg.contains("netease", ignoreCase = true) -> "网易云"
-            pkg.contains("luna", ignoreCase = true) -> "汽水音乐"
-            pkg.contains("jimu", ignoreCase = true) -> "积木音乐"
-            pkg.contains("kugou", ignoreCase = true) -> "酷狗音乐"
-            else -> "车机媒体"
-        }
+        private fun labelForPkg(pkg: String): String = MediaSources.labelForPackage(pkg)
 
         private fun fmtTime(ms: Long): String {
             val sec = (ms / 1000L).coerceAtLeast(0L)
@@ -3040,6 +3094,7 @@ object OemCardEnhancer {
             val sz = oemDpInt(context, iconDp)
             val box = FrameLayout(context).apply {
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { onClick() }
                 addView(iv, FrameLayout.LayoutParams(sz, sz, Gravity.CENTER))
             }
@@ -3424,14 +3479,17 @@ object OemCardEnhancer {
         }
     }
 
-    private fun pillAction(ctx: Context, label: String, onClick: () -> Unit): TextView =
+    private fun pillAction(ctx: Context, label: String, p: OemGlassPalette, onClick: () -> Unit): TextView =
         TextView(ctx).apply {
             text = label
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(ctx, 12f))
-            setPadding(dpInt(ctx, 10), dpInt(ctx, 4), dpInt(ctx, 10), dpInt(ctx, 4))
-            background = roundRect(0x66FFFFFF, dp(ctx, 12))
+            gravity = Gravity.CENTER
+            setTextColor(p.textMain)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, spPx(ctx, 18f))
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dpInt(ctx, 14), dpInt(ctx, 8), dpInt(ctx, 14), dpInt(ctx, 8))
+            background = oemCardBg(ctx, p.softBg, p.border, dp(ctx, p.pillRadiusDp.coerceAtMost(14)))
             isClickable = true
+            oemAttachTactilePress(this)
             setOnClickListener { onClick() }
         }
 

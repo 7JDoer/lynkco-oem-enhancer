@@ -12,11 +12,10 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
-import com.cardesk.launcher.core.AutomationEngine
 import com.cardesk.launcher.core.DayNight
 import com.cardesk.launcher.core.DayNightSource
-import com.cardesk.launcher.core.NightResolver
 import com.cardesk.launcher.core.Prefs
+import com.cardesk.launcher.core.SolarTimes
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.nav.AmapDayNight
@@ -24,12 +23,12 @@ import com.cardesk.launcher.vehicle.AdaptapiDayNight
 import java.util.Calendar
 
 /**
- * 原厂桌面增强模式全局日夜切换控制器（820A / E03 共用）。
+ * 领克 E03 原厂桌面增强模式全局日夜切换控制器。
  *
  * 支持三种自动切换模式 + 手动一键全局切换：
- * 1. **跟随高德**（`MODE_FOLLOW_AMAP`）：监听高德 `AUTONAVI_STANDARD_BROADCAST_SEND` (`KEY_TYPE=10019`, `EXTRA_STATE=37/38`)，
- *    并在启动/切入时主动发 `13030` 查询高德当前日夜态，同步驱动车机全局日夜接口；
- * 2. **跟随系统光感**（`MODE_FOLLOW_SENSOR`）：挂载车机 AdaptAPI `IDayNightMode` 光感回调并恢复车端 `AUTO` 模式，
+ * 1. **日落日出**（`MODE_FOLLOW_SUN`，默认）：按当地经纬度离线计算当日日出/日落时刻，
+ *    监听系统分钟广播 `ACTION_TIME_TICK` 自动切换车机全局日夜并同步高德；
+ * 2. **系统光感**（`MODE_FOLLOW_SENSOR`）：挂载车机 AdaptAPI `IDayNightMode` 光感回调并恢复车端 `AUTO` 模式，
  *    光感变化时同步系统全局 `UiModeManager` 与高德地图日夜；
  * 3. **固定时间**（`MODE_FOLLOW_TIME`）：监听系统分钟广播 `ACTION_TIME_TICK`（零高频轮询），按设定白天/夜间起止时刻
  *    自动调用车机全局日夜切换接口并同步高德。
@@ -37,13 +36,18 @@ import java.util.Calendar
  * 全局日夜切换写入链路（保证原厂桌面、SystemUI 状态栏、底栏、设置页与车机全局一致）：
  * - Android 系统全局：`UiModeManager.setNightMode(YES/NO)`（需 `MODIFY_DAY_NIGHT_MODE`）+ `Settings.Secure.ui_night_mode`
  * - 车机 AdaptAPI 全局：`ICarFunction(0x20150100)` + `Device.setDayNightMode(1/2/3)`（后台单线程执行，零主线程阻塞）
- * - 高德同步（非跟随高德时）：`AUTONAVI_STANDARD_BROADCAST_RECV` (`KEY_TYPE=10048`, `EXTRA_DAY_NIGHT_MODE=1/2`)
+ * - 高德同步：`AUTONAVI_STANDARD_BROADCAST_RECV` (`KEY_TYPE=10048`, `EXTRA_DAY_NIGHT_MODE=1/2`)
  */
 object OemDayNightController {
 
     private const val WRITE_DEBOUNCE_MS = 600L
 
+    /** 系统光感模式持续态滞回防抖窗口（5 秒），防止过短隧道/高架桥时屏幕与高德黑白频闪。 */
+    private const val SENSOR_HYSTERESIS_MS = 5_000L
+
     private val main = Handler(Looper.getMainLooper())
+    private var pendingSensorNight: Boolean? = null
+    private var pendingSensorTask: Runnable? = null
     private val workerThread by lazy {
         HandlerThread("oem-daynight-worker").apply { start() }
     }
@@ -56,9 +60,6 @@ object OemDayNightController {
     private var started = false
 
     @Volatile
-    private var amapReceiverRegistered = false
-
-    @Volatile
     private var timeReceiverRegistered = false
 
     @Volatile
@@ -67,39 +68,9 @@ object OemDayNightController {
     @Volatile
     private var lastWriteAtMs = 0L
 
-    /** 固定时间模式下上一次分钟评估的结果，避免手动「立即切换」后 1 分钟内被 tick 立刻翻回去。 */
+    /** 定时/日出日落模式下上一次分钟评估的结果，避免手动「立即切换」后 1 分钟内被 tick 立刻翻回去。 */
     @Volatile
     private var lastTimeRuleNight: Boolean? = null
-
-    private val amapReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent?) {
-            if (intent == null || intent.action != AmapDayNight.ACTION_SEND) return
-            val keyType = intent.getIntExtra(AmapDayNight.KEY_TYPE, -1)
-            if (keyType != AmapDayNight.KEY_TYPE_AUTO_STATUS) return
-            val state = intent.getIntExtra(AmapDayNight.EXTRA_STATE, Int.MIN_VALUE)
-            val night = AmapDayNight.nightFromAutoState(state) ?: return
-            NightResolver.onAmapDayNight(night)
-            val ctx = appContext ?: context.applicationContext
-            val prefs = Prefs(ctx)
-            Logx.i(
-                LogTags.THEME,
-                "收到高德日夜广播",
-                "state" to state,
-                "night" to night,
-                "enabled" to prefs.dayNightEnabled,
-                "mode" to prefs.dayNightMode,
-            )
-            if (prefs.dayNightEnabled && DayNight.normalizeMode(prefs.dayNightMode) == DayNight.MODE_FOLLOW_AMAP) {
-                applyGlobalNight(
-                    context = ctx,
-                    night = night,
-                    reason = "follow_amap",
-                    pushToAmap = false,
-                    writeVehicle = true,
-                )
-            }
-        }
-    }
 
     private val timeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
@@ -117,19 +88,44 @@ object OemDayNightController {
             return
         }
         started = true
-        ensureAmapReceiver(ctx)
         AdaptapiDayNight.listener = { sensorNight ->
             val c = appContext
             if (c != null) {
-                val p = Prefs(c)
-                if (p.dayNightEnabled && DayNight.normalizeMode(p.dayNightMode) == DayNight.MODE_FOLLOW_SENSOR) {
-                    applyGlobalNight(
-                        context = c,
-                        night = sensorNight,
-                        reason = "follow_sensor_cb",
-                        pushToAmap = true,
-                        writeVehicle = false,
-                    )
+                main.post {
+                    val p = Prefs(c)
+                    if (!p.dayNightEnabled || DayNight.normalizeMode(p.dayNightMode) != DayNight.MODE_FOLLOW_SENSOR) {
+                        cancelPendingSensorSwitch()
+                        return@post
+                    }
+                    // 若新光感已与当前实际全局状态一致，取消未执行的反向切换（过滤高架桥/短隧道瞬间抖动）
+                    if (isGlobalNight(c) == sensorNight) {
+                        cancelPendingSensorSwitch()
+                        return@post
+                    }
+                    if (pendingSensorNight == sensorNight && pendingSensorTask != null) {
+                        return@post
+                    }
+                    cancelPendingSensorSwitch()
+                    pendingSensorNight = sensorNight
+                    val task = Runnable {
+                        pendingSensorTask = null
+                        val want = pendingSensorNight ?: return@Runnable
+                        pendingSensorNight = null
+                        val latestPrefs = Prefs(c)
+                        if (latestPrefs.dayNightEnabled &&
+                            DayNight.normalizeMode(latestPrefs.dayNightMode) == DayNight.MODE_FOLLOW_SENSOR
+                        ) {
+                            applyGlobalNight(
+                                context = c,
+                                night = want,
+                                reason = "follow_sensor_cb_5s",
+                                pushToAmap = true,
+                                writeVehicle = false,
+                            )
+                        }
+                    }
+                    pendingSensorTask = task
+                    main.postDelayed(task, SENSOR_HYSTERESIS_MS)
                 }
             }
         }
@@ -141,33 +137,33 @@ object OemDayNightController {
     fun onConfigChanged(context: Context, fromStart: Boolean = false) {
         val ctx = context.applicationContext
         appContext = ctx
-        ensureAmapReceiver(ctx)
         val prefs = Prefs(ctx)
         val enabled = prefs.dayNightEnabled
         val mode = DayNight.normalizeMode(prefs.dayNightMode)
 
-        updateTimeReceiver(ctx, need = enabled && mode == DayNight.MODE_FOLLOW_TIME)
+        updateTimeReceiver(
+            ctx,
+            need = enabled && (mode == DayNight.MODE_FOLLOW_SUN || mode == DayNight.MODE_FOLLOW_TIME),
+        )
 
         if (!enabled) {
             lastTimeRuleNight = null
+            cancelPendingSensorSwitch()
             Logx.i(LogTags.THEME, "自动日夜切换已关闭")
             return
         }
 
+        if (mode != DayNight.MODE_FOLLOW_SENSOR) {
+            cancelPendingSensorSwitch()
+        }
+
         when (mode) {
-            DayNight.MODE_FOLLOW_AMAP -> {
-                lastTimeRuleNight = null
-                val known = NightResolver.amapNightUi
-                if (known != null) {
-                    applyGlobalNight(
-                        context = ctx,
-                        night = known,
-                        reason = if (fromStart) "start_amap_cached" else "switch_to_amap",
-                        pushToAmap = false,
-                        writeVehicle = true,
-                    )
-                }
-                worker.post { queryAmapDayNight(ctx, prefs) }
+            DayNight.MODE_FOLLOW_SUN -> {
+                evaluateTimeRule(
+                    context = ctx,
+                    forceApply = true,
+                    reason = if (fromStart) "start_sun" else "switch_to_sun",
+                )
             }
 
             DayNight.MODE_FOLLOW_SENSOR -> {
@@ -209,16 +205,26 @@ object OemDayNightController {
         }
     }
 
+    private fun cancelPendingSensorSwitch() {
+        pendingSensorTask?.let { main.removeCallbacks(it) }
+        pendingSensorTask = null
+        pendingSensorNight = null
+    }
+
     /** 手动一键切换全车全局日夜模式（返回切换后的目标状态：true=夜间，false=日间）。 */
     fun toggleGlobalNow(context: Context): Boolean {
+        cancelPendingSensorSwitch()
         val ctx = context.applicationContext
         appContext = ctx
         val current = isGlobalNight(ctx)
         val target = !current
-        // 若正处于固定时间模式，记录当前时段判定值，防止下一个 ACTION_TIME_TICK 立刻把手动切换翻回去
+        // 若正处于日落日出或固定时间模式，记录当前时段判定值，防止下一个 ACTION_TIME_TICK 立刻把手动切换翻回去
         val prefs = Prefs(ctx)
-        if (prefs.dayNightEnabled && DayNight.normalizeMode(prefs.dayNightMode) == DayNight.MODE_FOLLOW_TIME) {
-            lastTimeRuleNight = DayNight.isNight(currentMinuteOfDay(), prefs.dayStartMin, prefs.nightStartMin)
+        if (prefs.dayNightEnabled) {
+            val mode = DayNight.normalizeMode(prefs.dayNightMode)
+            if (mode == DayNight.MODE_FOLLOW_SUN || mode == DayNight.MODE_FOLLOW_TIME) {
+                lastTimeRuleNight = resolveScheduledNight(ctx, prefs, mode)
+            }
         }
         applyGlobalNight(
             context = ctx,
@@ -233,18 +239,37 @@ object OemDayNightController {
 
     /** 读取当前全车全局夜间态（优先 UiModeManager，回落配置 uiMode）。 */
     fun isGlobalNight(context: Context): Boolean {
-        AutomationEngine.currentNightState(context)?.let { return it }
+        val umNight = runCatching {
+            val um = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            when (um?.nightMode) {
+                UiModeManager.MODE_NIGHT_YES -> true
+                UiModeManager.MODE_NIGHT_NO -> false
+                else -> null
+            }
+        }.getOrNull()
+        if (umNight != null) return umNight
         return (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun resolveScheduledNight(context: Context, prefs: Prefs, mode: Int): Boolean {
+        val minute = currentMinuteOfDay()
+        return if (mode == DayNight.MODE_FOLLOW_SUN) {
+            val sun = SolarTimes.todayWindow(context, prefs)
+            DayNight.isNight(minute, sun.sunriseMin, sun.sunsetMin)
+        } else {
+            DayNight.isNight(minute, prefs.dayStartMin, prefs.nightStartMin)
+        }
+    }
+
     private fun evaluateTimeRule(context: Context, forceApply: Boolean, reason: String) {
         val prefs = Prefs(context)
-        if (!prefs.dayNightEnabled || DayNight.normalizeMode(prefs.dayNightMode) != DayNight.MODE_FOLLOW_TIME) {
+        if (!prefs.dayNightEnabled) return
+        val mode = DayNight.normalizeMode(prefs.dayNightMode)
+        if (mode != DayNight.MODE_FOLLOW_SUN && mode != DayNight.MODE_FOLLOW_TIME) {
             return
         }
-        val minute = currentMinuteOfDay()
-        val desired = DayNight.isNight(minute, prefs.dayStartMin, prefs.nightStartMin)
+        val desired = resolveScheduledNight(context, prefs, mode)
         val prevRule = lastTimeRuleNight
         lastTimeRuleNight = desired
         if (!forceApply && prevRule != null && prevRule == desired) {
@@ -336,19 +361,6 @@ object OemDayNightController {
         return ok
     }
 
-    private fun ensureAmapReceiver(context: Context) {
-        if (amapReceiverRegistered) return
-        synchronized(this) {
-            if (amapReceiverRegistered) return
-            runCatching {
-                context.registerReceiver(amapReceiver, IntentFilter(AmapDayNight.ACTION_SEND))
-                amapReceiverRegistered = true
-            }.onFailure { t ->
-                Logx.w(LogTags.THEME, "注册高德日夜广播接收器失败", t)
-            }
-        }
-    }
-
     private fun updateTimeReceiver(context: Context, need: Boolean) {
         synchronized(this) {
             if (need && !timeReceiverRegistered) {
@@ -357,11 +369,12 @@ object OemDayNightController {
                         addAction(Intent.ACTION_TIME_TICK)
                         addAction(Intent.ACTION_TIME_CHANGED)
                         addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                        addAction(Intent.ACTION_DATE_CHANGED)
                     }
                     context.registerReceiver(timeReceiver, filter)
                     timeReceiverRegistered = true
                 }.onFailure { t ->
-                    Logx.w(LogTags.THEME, "注册固定时间日夜监听失败", t)
+                    Logx.w(LogTags.THEME, "注册定时日夜监听失败", t)
                 }
             } else if (!need && timeReceiverRegistered) {
                 runCatching { context.unregisterReceiver(timeReceiver) }
@@ -395,18 +408,6 @@ object OemDayNightController {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(AmapDayNight.KEY_TYPE, AmapDayNight.KEY_TYPE_SET_DAY_NIGHT)
                 putExtra(AmapDayNight.EXTRA_DAY_NIGHT_MODE, mode)
-            }
-            sendBroadcastSafe(context, intent)
-        }
-    }
-
-    private fun queryAmapDayNight(context: Context, prefs: Prefs) {
-        for (pkg in amapTargetPackages(context, prefs)) {
-            val intent = Intent(AmapDayNight.ACTION_RECV).apply {
-                setPackage(pkg)
-                setClassName(pkg, AmapDayNight.AMAP_RECEIVER)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                putExtra(AmapDayNight.KEY_TYPE, AmapDayNight.KEY_TYPE_QUERY_DAY_NIGHT)
             }
             sendBroadcastSafe(context, intent)
         }

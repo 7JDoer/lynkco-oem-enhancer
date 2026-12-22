@@ -16,7 +16,6 @@ import com.cardesk.launcher.core.SystemOps
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MediaNotificationListener
-import com.cardesk.launcher.ui.LanTransferServer
 import com.cardesk.launcher.ui.OemKeyRegistry
 import com.cardesk.launcher.ui.SettingsOverlay
 import java.io.File
@@ -39,6 +38,7 @@ object OemMaintenance {
         "logs",
         "wallpapers",
         "custom_wallpapers",
+        "car3d-models",
         "car3d",
         "car_models",
         "lyric_cache",
@@ -78,11 +78,34 @@ object OemMaintenance {
     fun clearEnhancerData(context: Context): Long {
         val appCtx = context.applicationContext
         var freed = clearCache(appCtx)
+        // 先清空进程内 SharedPreferences 内存缓存，防止系统退出时把旧内存值写回已删除的 xml
+        val dataRoot = appCtx.filesDir?.parentFile
+        val prefsDir = dataRoot?.let { File(it, "shared_prefs") }
+        prefsDir?.listFiles()?.forEach { f ->
+            val name = f.name
+            val lower = name.lowercase()
+            if (lower.startsWith("cardesk") && lower.endsWith(".xml")) {
+                val prefName = name.substring(0, name.length - 4)
+                runCatching {
+                    appCtx.getSharedPreferences(prefName, Context.MODE_PRIVATE).edit().clear().commit()
+                }
+            }
+        }
         for (target in enhancerDataFiles(appCtx)) {
             freed += deleteRecursivelyCount(target)
         }
         Logx.i(LogTags.SYS, "清理增强桌面缓存与配置数据完成", "freedBytes" to freed)
         return freed
+    }
+
+    /** 安全重启增强桌面进程（释放浮层并刷新日志后结束进程，系统约 1 秒内自动拉起干净新实例）。 */
+    fun restartLauncher(context: Context) {
+        Logx.i(LogTags.SYS, "用户触发重启增强桌面")
+        runCatching { OemCardEnhancer.releaseOverlaysForUninstall() }
+        runCatching { Logx.flush(500L) }
+        mainHandler.postDelayed({
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }, 250L)
     }
 
     /**
@@ -114,7 +137,6 @@ object OemMaintenance {
         runCatching { SystemOps.setStatusBarDisabled(appCtx, 0) }
         runCatching { appCtx.stopService(Intent(appCtx, ClusterLyricsService::class.java)) }
         runCatching { appCtx.stopService(Intent(appCtx, OemKeepAliveService::class.java)) }
-        runCatching { LanTransferServer.stop() }
         runCatching { OemCardEnhancer.releaseOverlaysForUninstall() }
         runCatching { removeNotificationListener(appCtx) }
         Logx.i(LogTags.SYS, "已复原方控、按键增强与系统状态")
@@ -214,23 +236,38 @@ object OemMaintenance {
         val rroPkgs = (KNOWN_RRO_PKGS + OemTargetProfile.dockRroPkg)
             .filter { it.isNotBlank() }
             .distinct()
+        var rroRemoved = false
         for (rro in rroPkgs) {
             if (isPackageInstalled(appCtx, rro)) {
                 disableOverlay(rro)
-                if (SystemOps.uninstallPackage(appCtx, rro)) removed++
+                if (SystemOps.uninstallPackage(appCtx, rro)) {
+                    removed++
+                    rroRemoved = true
+                }
             }
+        }
+        if (rroRemoved) {
+            Thread.sleep(500L)
+            OemCardEnhancer.refreshDockOverlayState(appCtx)
+            OemPluginInstaller.reloadProcessSafely(appCtx, "com.android.systemui")
         }
 
         if (isUpdatedSystemApp(appCtx, MEDIACENTER_PKG)) {
             report("正在恢复原厂媒体中心（ecarx.xsf.mediacenter）…")
-            if (SystemOps.uninstallPackage(appCtx, MEDIACENTER_PKG)) removed++
-            Thread.sleep(600L)
+            if (SystemOps.uninstallPackage(appCtx, MEDIACENTER_PKG)) {
+                removed++
+                Thread.sleep(600L)
+                OemPluginInstaller.reloadProcessSafely(appCtx, MEDIACENTER_PKG)
+            }
         }
 
         if (isUpdatedSystemApp(appCtx, XIAOKAGUI_PKG)) {
             report("正在恢复原厂小咔语音助手（$XIAOKAGUI_PKG）…")
-            if (SystemOps.uninstallPackage(appCtx, XIAOKAGUI_PKG)) removed++
-            Thread.sleep(600L)
+            if (SystemOps.uninstallPackage(appCtx, XIAOKAGUI_PKG)) {
+                removed++
+                Thread.sleep(600L)
+                OemPluginInstaller.reloadProcessSafely(appCtx, XIAOKAGUI_PKG)
+            }
         }
         return removed
     }

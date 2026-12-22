@@ -61,6 +61,10 @@ OEM_DOCK_RRO_VERSION="${OEM_DOCK_RRO_VERSION:-0}"
 OEM_MEDIACENTER_ASSET="${OEM_MEDIACENTER_ASSET:-}"
 OEM_MEDIACENTER_PKG="${OEM_MEDIACENTER_PKG:-}"
 OEM_MEDIACENTER_VERSION="${OEM_MEDIACENTER_VERSION:-0}"
+if [[ -z "${OEM_DIAG_UPLOAD_TOKEN:-}" && -f "$ROOT_DIR/diag-upload.secret" ]]; then
+  OEM_DIAG_UPLOAD_TOKEN="$(tr -d '[:space:]' < "$ROOT_DIR/diag-upload.secret")"
+fi
+OEM_DIAG_UPLOAD_TOKEN="${OEM_DIAG_UPLOAD_TOKEN:-}"
 if [[ -z "$OUT_APK" ]]; then
   OUT_APK="$CARDESK_DIR/dist/${OEM_PACKAGE}-${TARGET}-oem-enhanced.apk"
 fi
@@ -85,6 +89,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     -PoemMediaCenterAsset="$OEM_MEDIACENTER_ASSET" \
     -PoemMediaCenterPkg="$OEM_MEDIACENTER_PKG" \
     -PoemMediaCenterVersion="$OEM_MEDIACENTER_VERSION" \
+    -PoemDiagUploadToken="$OEM_DIAG_UPLOAD_TOKEN" \
     --offline)
 fi
 
@@ -130,7 +135,7 @@ fi
 cp "$CARDESK_DIR/app/src/main/res/drawable/ic_cardesk.xml" "$WORK/oem/res/drawable/ic_cardesk.xml"
 cp "$CARDESK_DIR/app/src/main/res/drawable/launch_background.xml" "$WORK/oem/res/drawable/launch_background.xml"
 cp "$CARDESK_DIR/app/src/main/res/drawable-nodpi/qq_group_qr.webp" "$WORK/oem/res/drawable-nodpi/qq_group_qr.webp"
-cp "$CARDESK_DIR/app/src/main/res/mipmap-xxhdpi/ic_launcher.png" "$WORK/oem/res/drawable-nodpi/ic_cardesk_launcher.png"
+cp "$CARDESK_DIR/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" "$WORK/oem/res/drawable-nodpi/ic_cardesk_launcher.png"
 cp "$CARDESK_DIR/app/src/main/res/drawable-nodpi"/oem_widget_preview_*.webp "$WORK/oem/res/drawable-nodpi/"
 
 cat > "$WORK/oem/res/layout/oem_card_widget_placeholder.xml" <<'EOF'
@@ -348,7 +353,7 @@ extra_components_xml = """
         android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|density"
         android:exported="true"
         android:icon="@drawable/ic_cardesk_launcher"
-        android:label="LynkScape增强设置"
+        android:label="Neon"
         android:launchMode="singleTask"
         android:resizeableActivity="false"
         android:screenOrientation="landscape"
@@ -366,7 +371,7 @@ extra_components_xml = """
     <service
         android:name="com.cardesk.launcher.core.media.MediaNotificationListener"
         android:exported="true"
-        android:label="LynkScape增强设置"
+        android:label="Neon"
         android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
         <intent-filter>
             <action android:name="android.service.notification.NotificationListenerService" />
@@ -376,7 +381,7 @@ extra_components_xml = """
     <service
         android:name="com.ecarx.qq.tool.service.MusicBridgeService"
         android:exported="true"
-        android:label="LynkScape增强设置"
+        android:label="Neon"
         android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
         <intent-filter>
             <action android:name="android.service.notification.NotificationListenerService" />
@@ -386,14 +391,14 @@ extra_components_xml = """
     <service
         android:name="com.cardesk.launcher.cluster.ClusterLyricsService"
         android:exported="false"
-        android:label="LynkScape增强设置" />
+        android:label="Neon" />
 
     <provider
         android:name="com.cardesk.launcher.core.media.ArtworkProvider"
         android:authorities="ecarx.launcher3.artwork"
         android:exported="true"
         android:grantUriPermissions="true"
-        android:label="LynkScape增强设置" />
+        android:label="Neon" />
 
     <provider
         android:name="com.cardesk.launcher.core.update.ApkFileProvider"

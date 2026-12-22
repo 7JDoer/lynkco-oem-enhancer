@@ -394,13 +394,47 @@ object AdbBridge {
             return "$head\n\n$lastAction\n\n${diagnostics(context)}"
         }
 
-        /** 打开原生开发者选项页。 */
+        /** 打开原生开发者选项页（按 E03 Android 10 多路径依次探测：标准 Action → CarDeveloperOptions → AOSP Settings）。 */
         fun openDevSettings(context: Context): Boolean {
-            val intent = android.content.Intent().apply {
+            val app = context.applicationContext
+            // 确保开发者开关已打开，防止 Android 10 直接拦截跳转
+            runCatching {
+                Settings.Global.putInt(app.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 1)
+            }
+            val candidates = mutableListOf<android.content.Intent>()
+            candidates += android.content.Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching {
+                app.packageManager.getLaunchIntentForPackage("com.android.car.developeroptions")?.let {
+                    candidates += it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            candidates += android.content.Intent().apply {
+                component = ComponentName(
+                    "com.android.car.developeroptions",
+                    "com.android.car.developeroptions.CarDevelopmentSettingsDashboardActivity",
+                )
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            candidates += android.content.Intent().apply {
+                component = ComponentName(
+                    "com.android.settings",
+                    "com.android.settings.Settings\$DevelopmentSettingsDashboardActivity",
+                )
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            candidates += android.content.Intent().apply {
                 component = ComponentName(AdbDebug.COMPONENT_PACKAGE, AdbDebug.COMPONENT_ACTIVITY)
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            return runCatching { context.startActivity(intent); true }.getOrDefault(false)
+            for (intent in candidates) {
+                val ok = runCatching { context.startActivity(intent); true }.getOrDefault(false)
+                if (ok) {
+                    Logx.i(LogTags.SYS, "已打开系统开发者选项页", "intent" to intent.toString())
+                    return true
+                }
+            }
+            return false
         }
 
         /** 设备策略是否禁止开启调试。 */

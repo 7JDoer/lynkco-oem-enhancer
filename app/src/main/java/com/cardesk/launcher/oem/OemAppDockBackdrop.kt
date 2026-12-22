@@ -335,9 +335,9 @@ internal class OemAppDockBackdrop {
                 bmpPaint.alpha = (255 * scale).toInt().coerceIn(0, 255)
                 canvas.drawBitmap(bd, srcRect, dstRect, bmpPaint)
             } else {
-                // 模糊底图尚未生成：退化为与日夜匹配的实色磨砂底，绝不透出应用的黑色导航栏底
+                // 模糊底图尚未生成：退化为与当前日夜与主题色匹配的实色磨砂底
                 tintPaint.shader = null
-                tintPaint.color = if (night) 0xFF1A1F28.toInt() else 0xFFEDEFF3.toInt()
+                tintPaint.color = com.cardesk.launcher.oem.widgets.OemGlassPalette.of(night).cardBg
                 canvas.drawRect(0f, 0f, w, h, tintPaint)
             }
             tintPaint.shader = null

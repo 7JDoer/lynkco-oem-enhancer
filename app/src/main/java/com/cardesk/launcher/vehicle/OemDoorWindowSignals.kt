@@ -114,6 +114,8 @@ object OemDoorWindowSignals {
      *
      * @return 通道此刻是否可用
      */
+    private var unavailableLogged = false
+
     @Synchronized
     fun attach(context: Context): Boolean {
         if (resolved) return doorWindow != null
@@ -125,7 +127,10 @@ object OemDoorWindowSignals {
         if (apiObj == null) {
             lastError = "VehicleAPI 类不存在或取不到实例"
             unavailableUntil = now + NEGATIVE_CACHE_MS
-            Logx.w(LogTags.SIGNAL, "BCM 车身通道不可用", "reason" to lastError)
+            if (!unavailableLogged) {
+                unavailableLogged = true
+                Logx.i(LogTags.SIGNAL, "BCM 车身通道不可用（已切换主信号通道）", "reason" to lastError)
+            }
             return false
         }
         api = apiObj
@@ -134,11 +139,15 @@ object OemDoorWindowSignals {
         if (dw == null) {
             lastError = "取不到 IDoorAndWindow（getBcm/getDoorAndWindowState 失败）"
             unavailableUntil = now + NEGATIVE_CACHE_MS
-            Logx.w(LogTags.SIGNAL, "BCM 车身通道不可用", "reason" to lastError)
+            if (!unavailableLogged) {
+                unavailableLogged = true
+                Logx.i(LogTags.SIGNAL, "BCM 车身通道不可用（已切换主信号通道）", "reason" to lastError)
+            }
             return false
         }
         doorWindow = dw
         resolved = true
+        unavailableLogged = false
         lastError = null
         Logx.i(
             LogTags.SIGNAL,

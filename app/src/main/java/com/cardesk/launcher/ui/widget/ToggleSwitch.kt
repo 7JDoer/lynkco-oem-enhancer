@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
 import com.cardesk.launcher.core.Skin
+import com.cardesk.launcher.oem.widgets.OemGlassPalette
 
 /**
  * 开关外观：76×44 圆角轨 + 36 圆点（中的 switch helper 尺寸）。
@@ -46,7 +47,7 @@ class ToggleSwitch(context: Context) : View(context) {
 
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 1.5f
-        paint.color = if (on) Skin.dialogSurfaceStrong else Skin.dialogSurfaceStrong
+        paint.color = if (on) tint else OemGlassPalette.of(Skin.isNight).border
         canvas.drawRoundRect(rect, h / 2f, h / 2f, paint)
 
         paint.style = Paint.Style.FILL

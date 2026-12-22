@@ -29,7 +29,6 @@ internal object VehicleLog {
         HvacIds.TEMP_DUAL -> "双区同步"
         HvacIds.BLOWING -> "吹风模式"
         DriveMode.FUNCTION_DRIVE_MODE_SELECT -> "驾驶模式"
-        IssControl.FUNCTION_ENGINE_STOP_START -> "发动机启停"
         else -> "未知属性"
     }
 

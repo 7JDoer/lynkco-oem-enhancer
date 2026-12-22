@@ -47,15 +47,11 @@ object CarModels {
     /** 车型持久化键。 */
     const val KEY = "tpms_car_model"
 
-    const val MODEL_01 = "01"
-    const val MODEL_02 = "02"
-    const val MODEL_02HB = "02HB"
     const val MODEL_03 = "03"
     const val MODEL_03PLUS = "03+"
-    const val MODEL_05 = "05"
 
-    /** 全部车型（顺序）。 */
-    val MODEL_IDS: List<String> = listOf(MODEL_01, MODEL_02, MODEL_02HB, MODEL_03, MODEL_03PLUS, MODEL_05)
+    /** 纯 E03 车型清单（仅保留 03 / 03+）。 */
+    val MODEL_IDS: List<String> = listOf(MODEL_03, MODEL_03PLUS)
 
     /** 车模设计空间宽（`canvas.scale(width / 120f,...)`）。 */
     const val DESIGN_W = 120f
@@ -71,83 +67,37 @@ object CarModels {
 
     /** 车身类型。 */
     enum class Body {
-        /** SUV / 轿跑 SUV / 猎装：方正、敦实。 */
+        /** SUV 家族（保留枚举兼容绘制层）。 */
         SUV,
 
-        /** 轿车：细长、流线。 */
+        /** 轿车：领克 03 / 03+。 */
         SEDAN,
     }
 
-    /**
-     * 车型 → 车身类型。
-     *
-     * `01` / `02` / `02HB` / `05` 是 SUV 家族，`03` / `03+` 是轿车家族。
-     */
-    fun bodyOf(modelId: String): Body = when (normalize(modelId)) {
-        MODEL_01, MODEL_02, MODEL_02HB, MODEL_05 -> Body.SUV
-        else -> Body.SEDAN
-    }
+    /** 车型 → 车身类型（纯 03 / 03+ 均为轿车家族）。 */
+    fun bodyOf(modelId: String): Body = Body.SEDAN
 
     /**
-     * 归一化车型编号。
-     *
-     * - 空 → `03`；
-     * - 不区分大小写匹配 [MODEL_IDS]（`02hb` → `02HB`）；
-     * - `03plus` → `03+`；
-     * - 其余一律 → `03`（兜底也是 03）。
+     * 归一化车型编号（仅保留 `03` 与 `03+`，其余历史值自动归落 `03`）。
      */
     fun normalize(raw: String?): String {
         if (raw == null) return MODEL_03
         val t = raw.trim()
-        MODEL_IDS.firstOrNull { it.equals(t, ignoreCase = true) }?.let { return it }
         return when {
-            t.equals("03plus", ignoreCase = true) -> MODEL_03PLUS
-            t.equals("02hb", ignoreCase = true) -> MODEL_02HB
+            t.equals(MODEL_03PLUS, ignoreCase = true) || t.equals("03plus", ignoreCase = true) -> MODEL_03PLUS
             else -> MODEL_03
         }
     }
 
-    /**
-     * 车型对应的远程车模文件名。
-     *
-     * 我们不下载，这里只保留口径（便于对照/ 将来接真正的车型资源）。
-     */
+    /** 车型对应的远程车模文件名。 */
     fun remoteFileName(modelId: String): String? = when (normalize(modelId)) {
-        MODEL_01 -> "vc_car_model_01.webp"
-        MODEL_02 -> "vc_car_model_02.webp"
-        MODEL_02HB -> "vc_car_model_02hb.webp"
         MODEL_03PLUS -> "vc_car_model_03plus.webp"
-        MODEL_05 -> "vc_car_model_05.webp"
         else -> null
     }
 
-    /** —— 只有 `03` 是内置资源。 */
+    /** `03` 为内置基准车型。 */
     fun isBundled(modelId: String): Boolean = normalize(modelId) == MODEL_03
 
-    /**
-     * 车型 → 写实车模（`core/car3d`）的资产目录名（即 `car3d/<dir>/` 资源包目录）。
-     *
-     * 返回 `null` / 目录不存在都表示「这台车没有烘焙图」，运行时静默回退
-     * [CarTopPainter] 自绘车模，**不会崩、也不会每次重试 IO**（见 `core/car3d/Car3dAssets.kt`）。
-     *
-     * （占位阶段）：六个车型**全部**指向 `lynk01` 的占位资产，
-     * 这样 preview 截图、真机演示都能看到 3D 效果。真实烘焙图按车型逐个替换后，
-     * 这里改成 `MODEL_01 -> "lynk01"` / `MODEL_05 -> "lynk05"` / `MODEL_03 -> "lynk03"`，
-     * 没烘焙的车型返回 `null` 即可（自动回退 2D）。
-     */
-    /**
-     * 车型编号 → `car3d/<dir>/` 资源包目录名（01/05 已各自烘焙）。
-     *
-     * 还没烘焙的车型先回退 `lynk01`（领克 01 是主资产，形状最接近），
-     * 缺目录时由 [com.cardesk.launcher.core.car3d.Car3dAssets.effectiveDir] 再兜底一次。
-     */
-    fun assetDir(modelId: String): String? = when (normalize(modelId)) {
-        MODEL_01 -> "lynk01"
-        MODEL_05 -> "lynk05"
-        MODEL_03, MODEL_03PLUS -> "lynk03"
-        // 02/02HB 还没有烘焙资产：先借 01 的图（车身都是 SUV，比例接近），
-        // 资产到了改成各自的目录即可。
-        MODEL_02, MODEL_02HB -> "lynk01"
-        else -> null
-    }
+    /** 车型编号 → `car3d/<dir>/` 资源包目录名（03 / 03+ 统一指向 `lynk03`）。 */
+    fun assetDir(modelId: String): String = "lynk03"
 }

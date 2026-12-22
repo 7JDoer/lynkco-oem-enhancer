@@ -440,6 +440,55 @@ object CarSignalMath {
     }
 
     /**
+     * E03/CMA 车机挡位融合判定（`GearIndcn` + `DrvrDesDir` + `EpbLampReq` + 车速/溜车状态）。
+     *
+     * ## 为什么必须做多信号融合（E03 `car_service` 固件底层限制）
+     * 经实车反编译 `ecarx.car.jar` / `ecarx.adaptapi.jar` 与 `dumpsys car_service` 核实：
+     * 1. E03 网关未向车机透传变速箱 P 挡锁止信号（`TrsmPosn3` / `TrsmParkLock1` / `SnsrPark2` 均不在 `car_service` 中）；
+     * 2. 标准 Android VHAL `0x11400400 (GEAR_SELECTION)` 常年处于 `status=2 (UNAVAILABLE)` 死值；
+     * 3. 车机可见的 `GearIndcn` (`0x743B`) 无 P 挡枚举（仅 `0=NoIndcn, 1..13=前进档, 14=Neut, 15=Rvs`），
+     *    `DrvrDesDir` (`0x73FD`) 也无 P 挡枚举（仅 `0=Undefd, 1=Fwd, 2=Rvs, 3=Neut`），
+     *    实车在 P 与 N 挡时往往同时报 `GearIndcn=0` 且 `DrvrDesDir=3`。
+     *
+     * ## 融合规则
+     * 1. 明确的前进/倒挡优先：`GearIndcn in 1..13` 或 `DrvrDesDir == 1` → `D`；`GearIndcn == 15` 或 `DrvrDesDir == 2` → `R`；
+     * 2. 明确空挡枚举：`GearIndcn == 14 (Neut)` → `N`；
+     * 3. 进入 P/N 重叠区（`GearIndcn == 0` 或 `DrvrDesDir == 3`）：
+     *    - 若车辆正在移动/滑行（`vehSpdLgtSafe > 10` 或 `vehMtnStSafe in 4..7`），物理上不可能是 P 挡 → `N`；
+     *    - 否则依据电子手刹灯 `EpbLampReq`（`EpbLampReqType1`：`0=On` 驻车制动拉起、`1=Off` 驻车制动释放）：
+     *      领克 03 挂 P 挡自动拉起电子手刹（`0=On` → `P`），挂 N 挡默认释放电子手刹（`1=Off` → `N`）。
+     *    - 若 `epbLampReq` 缺失或处于闪烁态，则 `GearIndcn == 0` 兜底 `P`，否则 `N`。
+     */
+    fun resolveE03Gear(
+        gearIndcn: Int?,
+        drvrDesDir: Int?,
+        epbLampReq: Int?,
+        vehSpdLgtSafe: Int?,
+        vehMtnStSafe: Int?,
+    ): Char? {
+        when (gearIndcn) {
+            in 1..13 -> return 'D'
+            15 -> return 'R'
+        }
+        when (drvrDesDir) {
+            1 -> return 'D'
+            2 -> return 'R'
+        }
+        if (gearIndcn == 14) return 'N'
+        if (gearIndcn == 0 || drvrDesDir == 3) {
+            val moving = (vehSpdLgtSafe != null && vehSpdLgtSafe > 10) ||
+                (vehMtnStSafe != null && vehMtnStSafe in 4..7)
+            if (moving) return 'N'
+            return when (epbLampReq) {
+                1 -> 'N'
+                0 -> 'P'
+                else -> if (gearIndcn == 0) 'P' else 'N'
+            }
+        }
+        return null
+    }
+
+    /**
      * 由**本行程油耗**反解出平均油耗（L/100km）。
      *
      * ## 为什么要反解，而不是直接拿行程油耗顶
@@ -465,6 +514,36 @@ object CarSignalMath {
         if (tripKm.isNaN() || tripKm.isInfinite()) return null
         if (tripFuelL < 0.0 || tripKm <= 0.0) return null
         return tripFuelL * 100.0 / tripKm
+    }
+
+    /**
+     * 将 E03/CMA 仪表盘广播的 `CarSignalManager.getFuCnsAvg()` 原始整数换算为 **L/100km**。
+     *
+     * 口径依据（E03 691/512 `ecarx.car.jar` + 实车 `VehicleHal` 帧验证）：
+     * - `FuCnsAvg` (`0x7356` / `29526`) 与 `DstToEmpty` / `FuLvlIndcdVal` 同属 DIM 仪表盘广播帧；
+     * - 返回值为无符号定点数（CMA 仪表表显保留 1 位小数，通常分辨率 0.1，例如 `89 -> 8.9 L/100km`；
+     *   部分固件分辨率 0.01，例如 `890 -> 8.90 L/100km`）；
+     * - 单位字段 `FuCnsAvgUnit` (`0x7357` / `29527`) 对应 `FuCnsIndcdUnit`：
+     *   `0 = L/100km`、`1 = km/L`、`2 = mpg(UK)`、`3 = mpg(US)`、`4 = UkwnUnit`；
+     * - 过滤 `<= 0` 及常见位宽无效哨兵值（`0xFF / 0x1FF / 0x3FF / 0x7FF / 0xFFF / 0xFFFF`）。
+     */
+    fun normalizeClusterAvgFuel(raw: Int, unit: Int?): Double? {
+        if (raw <= 0) return null
+        if (raw == 255 || raw == 511 || raw == 1023 || raw == 2047 || raw == 4095 || raw == 65535) {
+            return null
+        }
+        val scaled = when {
+            raw in 10..450 -> raw / 10.0
+            raw in 451..4500 -> raw / 100.0
+            else -> return null
+        }
+        val l100 = when (unit) {
+            1 -> if (scaled > 0.0) 100.0 / scaled else return null
+            2 -> if (scaled > 0.0) 282.481 / scaled else return null
+            3 -> if (scaled > 0.0) 235.215 / scaled else return null
+            else -> scaled
+        }
+        return if (l100 in 1.0..40.0) l100 else null
     }
 
     /**

@@ -51,9 +51,10 @@ class OemQuickControlCard(
     context: Context,
     initialNight: Boolean,
     private val compact: Boolean = false,
-) : LinearLayout(context) {
+) : LinearLayout(context), OemThemeRefreshable {
 
     private var night: Boolean = initialNight
+    private var themeVersion: Int = OemThemeConfig.version
     private var latestState: HvacState = runCatching { VehicleController.state }.getOrDefault(HvacState())
 
     private val headerBadge: OemHeaderBadge
@@ -99,7 +100,7 @@ class OemQuickControlCard(
         }
         headerBadge = OemHeaderBadge(context, OemIcon.CAR, sizeDp = if (compact) 30 else 36, iconDp = if (compact) 18 else 22)
         titleView = oemText(context, "快捷车控", if (compact) 21f else 25f, bold = true)
-        statusBadge = oemText(context, "空调待命", if (compact) 14f else 15f, bold = true).apply {
+        statusBadge = oemText(context, "空调待命", if (compact) 17f else 18f, bold = true).apply {
             setPadding(oemDpInt(context, 12), oemDpInt(context, 5), oemDpInt(context, 12), oemDpInt(context, 5))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -198,10 +199,12 @@ class OemQuickControlCard(
         VehicleController.removeObserver(observer)
     }
 
-    private fun refreshTheme() {
+    override fun refreshTheme(force: Boolean) {
         val nowNight = oemIsNight(context)
-        if (nowNight != night) {
+        val nowVer = OemThemeConfig.version
+        if (force || nowNight != night || nowVer != themeVersion) {
             night = nowNight
+            themeVersion = nowVer
             applyTheme()
             render(latestState)
         }
@@ -211,7 +214,7 @@ class OemQuickControlCard(
 
     private fun applyTheme() {
         val p = pal()
-        background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+        background = oemSurfaceBg(context, p)
         headerBadge.applyPalette(p)
         titleView.setTextColor(p.textMain)
     }
@@ -260,13 +263,14 @@ class OemQuickControlCard(
     ) : LinearLayout(ctx) {
         private val iconView = OemIconView(ctx, icon)
         private val dotsView = OemSeatDotsView(ctx)
-        private val titleTv = oemText(ctx, title, 20f, true)
-        private val subTv = oemText(ctx, "已关闭", 15f, false)
+        private val titleTv = oemText(ctx, title, 21f, true)
+        private val subTv = oemText(ctx, "已关闭", 18f, false)
 
         init {
             orientation = VERTICAL
             setPadding(oemDpInt(ctx, 16), oemDpInt(ctx, 14), oemDpInt(ctx, 16), oemDpInt(ctx, 14))
             isClickable = true
+            oemAttachTactilePress(this)
             setOnClickListener { onClick() }
 
             val topRow = LinearLayout(ctx).apply {
@@ -288,15 +292,16 @@ class OemQuickControlCard(
             val accent = if (isHeat) p.warm else p.cool
             val soft = if (isHeat) p.warmSoft else p.coolSoft
             val border = if (isHeat) p.warmBorder else p.coolBorder
+            val r = oemDp(context, p.tileRadiusDp)
             if (active) {
-                background = oemCardBg(context, soft, border, oemDp(context, 14))
+                background = oemCardBg(context, soft, border, r)
                 iconView.setColor(accent)
                 titleTv.setTextColor(accent)
                 subTv.setTextColor(accent)
                 subTv.text = if (isHeat) "$level 档加热中" else "$level 档送风"
                 dotsView.setState(level, accent, (accent and 0x00FFFFFF) or 0x40000000)
             } else {
-                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+                background = oemCardBg(context, p.softBg, p.border, r)
                 iconView.setColor(p.textSub)
                 titleTv.setTextColor(p.textMain)
                 subTv.setTextColor(p.textSub)
@@ -313,13 +318,14 @@ class OemQuickControlCard(
         onClick: () -> Unit,
     ) : LinearLayout(ctx) {
         private val iconView = OemIconView(ctx, icon)
-        private val textView = oemText(ctx, label, 20f, true)
+        private val textView = oemText(ctx, label, 21f, true)
 
         init {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(oemDpInt(ctx, 14), oemDpInt(ctx, 10), oemDpInt(ctx, 14), oemDpInt(ctx, 10))
             isClickable = true
+            oemAttachTactilePress(this)
             setOnClickListener { onClick() }
             val iSz = oemDpInt(ctx, 28)
             addView(iconView, LayoutParams(iSz, iSz))
@@ -328,15 +334,16 @@ class OemQuickControlCard(
 
         fun bind(label: String, active: Boolean, isTeal: Boolean, isCool: Boolean, p: OemGlassPalette) {
             textView.text = label
+            val r = oemDp(context, p.buttonRadiusDp)
             if (active) {
                 val fg = if (isCool) p.cool else p.accent
                 val bg = if (isCool) p.coolSoft else p.accentSoft
                 val bd = if (isCool) p.coolBorder else p.accentBorder
-                background = oemCardBg(context, bg, bd, oemDp(context, 14))
+                background = oemCardBg(context, bg, bd, r)
                 iconView.setColor(fg)
                 textView.setTextColor(fg)
             } else {
-                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+                background = oemCardBg(context, p.softBg, p.border, r)
                 iconView.setColor(if (isCool) p.cool else p.textSub)
                 textView.setTextColor(p.textMain)
             }
@@ -350,7 +357,7 @@ class OemQuickControlCard(
         onClick: () -> Unit,
     ) : LinearLayout(ctx) {
         private val iconView = OemIconView(ctx, icon)
-        private val textView = oemText(ctx, label, 15f, true).apply {
+        private val textView = oemText(ctx, label, 18f, true).apply {
             gravity = Gravity.CENTER
             maxLines = 1
         }
@@ -360,6 +367,7 @@ class OemQuickControlCard(
             gravity = Gravity.CENTER
             setPadding(oemDpInt(ctx, 6), oemDpInt(ctx, 10), oemDpInt(ctx, 6), oemDpInt(ctx, 10))
             isClickable = true
+            oemAttachTactilePress(this)
             setOnClickListener { onClick() }
             val iSz = oemDpInt(ctx, 24)
             addView(iconView, LayoutParams(iSz, iSz))
@@ -368,15 +376,16 @@ class OemQuickControlCard(
 
         fun bind(label: String, active: Boolean, isWarm: Boolean, p: OemGlassPalette) {
             textView.text = label
+            val r = oemDp(context, p.buttonRadiusDp)
             if (active) {
                 val fg = if (isWarm) p.warm else p.accent
                 val bg = if (isWarm) p.warmSoft else p.accentSoft
                 val bd = if (isWarm) p.warmBorder else p.accentBorder
-                background = oemCardBg(context, bg, bd, oemDp(context, 12))
+                background = oemCardBg(context, bg, bd, r)
                 iconView.setColor(fg)
                 textView.setTextColor(fg)
             } else {
-                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+                background = oemCardBg(context, p.softBg, p.border, r)
                 iconView.setColor(p.textSub)
                 textView.setTextColor(p.textMain)
             }
@@ -390,7 +399,7 @@ class OemQuickControlCard(
         onClick: () -> Unit,
     ) : LinearLayout(ctx) {
         private val iconView = OemIconView(ctx, icon)
-        private val textView = oemText(ctx, label, 17f, true).apply {
+        private val textView = oemText(ctx, label, 18f, true).apply {
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -401,6 +410,7 @@ class OemQuickControlCard(
             gravity = Gravity.CENTER
             setPadding(oemDpInt(ctx, 8), oemDpInt(ctx, 8), oemDpInt(ctx, 8), oemDpInt(ctx, 8))
             isClickable = true
+            oemAttachTactilePress(this)
             setOnClickListener { onClick() }
             val iSz = oemDpInt(ctx, 28)
             addView(iconView, LayoutParams(iSz, iSz))
@@ -409,15 +419,16 @@ class OemQuickControlCard(
 
         fun bind(label: String, active: Boolean, isWarm: Boolean, isCool: Boolean, p: OemGlassPalette) {
             textView.text = label
+            val r = oemDp(context, p.buttonRadiusDp)
             if (active) {
                 val fg = when { isWarm -> p.warm; isCool -> p.cool; else -> p.accent }
                 val bg = when { isWarm -> p.warmSoft; isCool -> p.coolSoft; else -> p.accentSoft }
                 val bd = when { isWarm -> p.warmBorder; isCool -> p.coolBorder; else -> p.accentBorder }
-                background = oemCardBg(context, bg, bd, oemDp(context, 12))
+                background = oemCardBg(context, bg, bd, r)
                 iconView.setColor(fg)
                 textView.setTextColor(fg)
             } else {
-                background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+                background = oemCardBg(context, p.softBg, p.border, r)
                 iconView.setColor(p.textSub)
                 textView.setTextColor(p.textMain)
             }
@@ -433,9 +444,10 @@ class OemQuickAppsCard(
     context: Context,
     initialNight: Boolean,
     private val compact: Boolean = false,
-) : LinearLayout(context) {
+) : LinearLayout(context), OemThemeRefreshable {
 
     private var night: Boolean = initialNight
+    private var themeVersion: Int = OemThemeConfig.version
     private val headerBadge: OemHeaderBadge
     private val titleView: TextView
     private val subBadge: TextView
@@ -454,7 +466,7 @@ class OemQuickAppsCard(
         }
         headerBadge = OemHeaderBadge(context, OemIcon.APPS_GRID, sizeDp = if (compact) 30 else 36, iconDp = if (compact) 18 else 22)
         titleView = oemText(context, "快捷应用", if (compact) 21f else 25f, bold = true)
-        subBadge = oemText(context, if (compact) "精选 4 项" else "常用直达", if (compact) 14f else 15f, bold = true).apply {
+        subBadge = oemText(context, if (compact) "精选 4 项" else "常用直达", if (compact) 17f else 18f, bold = true).apply {
             setPadding(oemDpInt(context, 12), oemDpInt(context, 5), oemDpInt(context, 12), oemDpInt(context, 5))
         }
         header.addView(headerBadge)
@@ -471,9 +483,15 @@ class OemQuickAppsCard(
 
     override fun onConfigurationChanged(newConfig: Configuration?) {
         super.onConfigurationChanged(newConfig)
+        refreshTheme()
+    }
+
+    override fun refreshTheme(force: Boolean) {
         val nowNight = oemIsNight(context)
-        if (nowNight != night) {
+        val nowVer = OemThemeConfig.version
+        if (force || nowNight != night || nowVer != themeVersion) {
             night = nowNight
+            themeVersion = nowVer
             applyTheme()
             rebuildApps()
         }
@@ -483,11 +501,11 @@ class OemQuickAppsCard(
 
     private fun applyTheme() {
         val p = pal()
-        background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+        background = oemSurfaceBg(context, p)
         headerBadge.applyPalette(p)
         titleView.setTextColor(p.textMain)
         subBadge.setTextColor(p.textSub)
-        subBadge.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+        subBadge.background = oemCardBg(context, p.softBg, p.border, oemDp(context, p.pillRadiusDp.coerceAtMost(14)))
     }
 
     private fun resolvePackages(limit: Int): List<String> {
@@ -552,12 +570,14 @@ class OemQuickAppsCard(
                 val cell = LinearLayout(context).apply {
                     orientation = if (compact) HORIZONTAL else VERTICAL
                     gravity = if (compact) Gravity.CENTER_VERTICAL else Gravity.CENTER
-                    background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+                    background = oemCardBg(context, p.softBg, p.border, oemDp(context, p.tileRadiusDp))
                     val ph = oemDpInt(context, if (compact) 14 else 10)
                     val pv = oemDpInt(context, if (compact) 10 else 14)
                     setPadding(ph, pv, ph, pv)
                 }
                 if (pkg != null) {
+                    cell.isClickable = true
+                    oemAttachTactilePress(cell)
                     val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
                     val icon = runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
                     val label = runCatching { appInfo?.let { pm.getApplicationLabel(it).toString() } }
@@ -565,7 +585,7 @@ class OemQuickAppsCard(
 
                     val iconSz = oemDpInt(context, if (compact) 54 else 68)
                     val iconFrame = FrameLayout(context).apply {
-                        background = oemPillBg(if (night) 0x26FFFFFF else 0x120F172A, oemDp(context, 14))
+                        background = oemPillBg(if (night) 0x26FFFFFF else 0x120F172A, oemDp(context, p.buttonRadiusDp))
                         clipToOutline = true
                         val pad = oemDpInt(context, 6)
                         setPadding(pad, pad, pad, pad)
@@ -616,9 +636,10 @@ class OemClockWeatherCard(
     context: Context,
     initialNight: Boolean,
     private val compact: Boolean = false,
-) : LinearLayout(context) {
+) : LinearLayout(context), OemThemeRefreshable {
 
     private var night: Boolean = initialNight
+    private var themeVersion: Int = OemThemeConfig.version
     private val pinIcon: OemIconView
     private val cityText: TextView
     private var refreshBtn: FrameLayout? = null
@@ -690,15 +711,16 @@ class OemClockWeatherCard(
         header.addView(cityText, LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 8) })
 
         if (compact) {
-            dateText = oemText(context, "--", 16f, bold = false).apply { gravity = Gravity.END }
+            dateText = oemText(context, "--", 18f, bold = false).apply { gravity = Gravity.END }
             header.addView(dateText)
         } else {
-            dateText = oemText(context, "--", 18f, bold = false)
+            dateText = oemText(context, "--", 20f, bold = false)
             refreshIcon = OemIconView(context, OemIcon.REFRESH)
-            val rSz = oemDpInt(context, 40)
-            val riSz = oemDpInt(context, 20)
+            val rSz = oemDpInt(context, 52)
+            val riSz = oemDpInt(context, 24)
             refreshBtn = FrameLayout(context).apply {
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { refreshWeather() }
                 addView(refreshIcon, FrameLayout.LayoutParams(riSz, riSz, Gravity.CENTER))
             }
@@ -712,12 +734,12 @@ class OemClockWeatherCard(
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            timeText = oemText(context, "--:--", 64f, bold = true)
+            timeText = oemText(context, "--:--", 64f, bold = true, tabularNums = true)
             midRow.addView(timeText, LayoutParams(0, -2, 1f))
 
             weatherGraphic = OemWeatherGraphicView(context)
-            tempText = oemText(context, "--°", 34f, bold = true)
-            skyText = oemText(context, "获取中", 16f, bold = true).apply {
+            tempText = oemText(context, "--°", 34f, bold = true, tabularNums = true)
+            skyText = oemText(context, "获取中", 18f, bold = true).apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
@@ -731,6 +753,7 @@ class OemClockWeatherCard(
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(oemDpInt(context, 14), oemDpInt(context, 10), oemDpInt(context, 16), oemDpInt(context, 10))
                 isClickable = true
+                oemAttachTactilePress(this)
                 setOnClickListener { refreshWeather() }
                 addView(weatherGraphic, LayoutParams(oemDpInt(context, 56), oemDpInt(context, 56)))
                 addView(wCol, LayoutParams(-2, -2).apply { leftMargin = oemDpInt(context, 10) })
@@ -738,10 +761,10 @@ class OemClockWeatherCard(
             midRow.addView(compactWeatherPill, LayoutParams(-2, -2))
             addView(midRow, LayoutParams(-1, 0, 1f).apply { topMargin = oemDpInt(context, 6) })
 
-            // 1×1 底栏：车外温度条
-            ambientIcon = OemIconView(context, OemIcon.THERMOMETER)
-            ambientLabelText = oemText(context, "车外实测温度", 17f, bold = false)
-            ambientValText = oemText(context, "--°C", 19f, bold = true).apply { gravity = Gravity.END }
+            // 1×1 底栏：有效车外温优先，无真实车温时自动显示今日日出/日落（零「--°C」废格）
+            ambientIcon = OemIconView(context, OemIcon.SUN_MOON)
+            ambientLabelText = oemText(context, "今日日出/日落", 18f, bold = false)
+            ambientValText = oemText(context, "--", 20f, bold = true, tabularNums = true).apply { gravity = Gravity.END }
             compactAmbientBar = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -753,7 +776,7 @@ class OemClockWeatherCard(
             addView(compactAmbientBar, LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 6) })
         } else {
             // 1×2 上半区：大时钟 + 日期 + 简约指针表盘
-            timeText = oemText(context, "--:--", 72f, bold = true)
+            timeText = oemText(context, "--:--", 72f, bold = true, tabularNums = true)
             calIcon = OemIconView(context, OemIcon.CALENDAR)
             val dateRow = LinearLayout(context).apply {
                 orientation = HORIZONTAL
@@ -776,13 +799,13 @@ class OemClockWeatherCard(
             }
             addView(clockBox, LayoutParams(-1, 0, 0.92f).apply { topMargin = oemDpInt(context, 14) })
 
-            // 1×2 下半区：大号彩色天气图 + 温度 + 车外实测/出行建议
-            tempText = oemText(context, "--°", 64f, bold = true)
+            // 1×2 下半区：大号彩色天气图 + 温度 + 车外实测(或日出日落)/出行建议
+            tempText = oemText(context, "--°", 64f, bold = true, tabularNums = true)
             skyText = oemText(context, "正在获取天气...", 22f, bold = true).apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
-            tipSubText = oemText(context, "点击右上角刷新天气", 15f, bold = false)
+            tipSubText = oemText(context, "点击右上角刷新天气", 18f, bold = false)
             val wTextCol = LinearLayout(context).apply {
                 orientation = VERTICAL
                 addView(tempText)
@@ -798,9 +821,9 @@ class OemClockWeatherCard(
             }
 
             sensorDivider = View(context)
-            ambientIcon = OemIconView(context, OemIcon.THERMOMETER)
-            ambientLabelText = oemText(context, "车外实测", 15f, false)
-            ambientValText = oemText(context, "--°C", 20f, true)
+            ambientIcon = OemIconView(context, OemIcon.SUN_MOON)
+            ambientLabelText = oemText(context, "日出/日落", 18f, false)
+            ambientValText = oemText(context, "--", 21f, true, tabularNums = true)
             val ambCell = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -814,8 +837,8 @@ class OemClockWeatherCard(
             }
 
             adviceIcon = OemIconView(context, OemIcon.DROPLET)
-            adviceLabelText = oemText(context, "出行建议", 15f, false)
-            adviceValText = oemText(context, "适宜出行", 20f, true)
+            adviceLabelText = oemText(context, "出行建议", 18f, false)
+            adviceValText = oemText(context, "适宜出行", 21f, true)
             val advCell = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -868,9 +891,15 @@ class OemClockWeatherCard(
 
     override fun onConfigurationChanged(newConfig: Configuration?) {
         super.onConfigurationChanged(newConfig)
+        refreshTheme()
+    }
+
+    override fun refreshTheme(force: Boolean) {
         val nowNight = oemIsNight(context)
-        if (nowNight != night) {
+        val nowVer = OemThemeConfig.version
+        if (force || nowNight != night || nowVer != themeVersion) {
             night = nowNight
+            themeVersion = nowVer
             applyTheme()
         }
     }
@@ -879,10 +908,12 @@ class OemClockWeatherCard(
 
     private fun applyTheme() {
         val p = pal()
-        background = oemCardBg(context, p.cardBg, p.border, oemDp(context, 16))
+        background = oemSurfaceBg(context, p)
+        val tileR = oemDp(context, p.tileRadiusDp)
+        val btnR = oemDp(context, p.buttonRadiusDp)
         pinIcon.setColor(p.accent)
         cityText.setTextColor(p.textMain)
-        refreshBtn?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+        refreshBtn?.background = oemCardBg(context, p.softBg, p.border, btnR)
         refreshIcon?.setColor(p.accent)
         timeText.setTextColor(p.textMain)
         dateText.setTextColor(p.textSub)
@@ -897,11 +928,11 @@ class OemClockWeatherCard(
         adviceIcon?.setColor(p.cool)
         adviceLabelText?.setTextColor(p.textSub)
         adviceValText?.setTextColor(p.textMain)
-        clockBox?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
-        weatherBox?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
+        clockBox?.background = oemCardBg(context, p.softBg, p.border, tileR)
+        weatherBox?.background = oemCardBg(context, p.softBg, p.border, tileR)
         sensorDivider?.setBackgroundColor(p.divider)
-        compactWeatherPill?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 14))
-        compactAmbientBar?.background = oemCardBg(context, p.softBg, p.border, oemDp(context, 12))
+        compactWeatherPill?.background = oemCardBg(context, p.softBg, p.border, tileR)
+        compactAmbientBar?.background = oemCardBg(context, p.softBg, p.border, btnR)
     }
 
     private fun loadCachedWeather() {
@@ -977,14 +1008,29 @@ class OemClockWeatherCard(
         }
 
         val ambient = runCatching { VehicleSignalSampler.snapshot()?.ambientTemp }.getOrNull()
-        val aStr = if (ambient != null && !ambient.isNaN()) {
-            String.format(Locale.US, "%.1f°C", ambient)
+        val hasValidAmbient = ambient != null && !ambient.isNaN() && ambient > -60f && ambient < 85f
+        val (iconKind, lbl, valStr) = if (hasValidAmbient) {
+            Triple(
+                OemIcon.THERMOMETER,
+                if (compact) "车外实测温度" else "车外实测",
+                String.format(Locale.US, "%.1f°C", ambient),
+            )
         } else {
-            "--°C"
+            val sun = runCatching {
+                com.cardesk.launcher.core.SolarTimes.todayWindow(context, Prefs(context.applicationContext)).formattedRange()
+            }.getOrDefault("06:30 - 18:30")
+            Triple(
+                OemIcon.SUN_MOON,
+                if (compact) "今日日出 / 日落" else "日出 / 日落",
+                sun,
+            )
         }
-        if (aStr != lastAmbientStr) {
-            lastAmbientStr = aStr
-            ambientValText.text = aStr
+        val stateKey = "$iconKind:$lbl:$valStr"
+        if (stateKey != lastAmbientStr) {
+            lastAmbientStr = stateKey
+            ambientIcon.setIcon(iconKind)
+            ambientLabelText?.text = lbl
+            ambientValText.text = valStr
         }
     }
 }
@@ -996,19 +1042,25 @@ class OemClockWeatherCard(
 class OemAmapPipCard(
     context: Context,
     private val amapPkg: String,
-    private val night: Boolean,
+    initialNight: Boolean,
     initialSpanX: Int = 2,
-) : FrameLayout(context) {
+) : FrameLayout(context), OemThemeRefreshable {
 
+    private var night: Boolean = initialNight
+    private var themeVersion: Int = OemThemeConfig.version
     private var currentSpanX: Int = if (initialSpanX == 1) 1 else 2
+    private val titlePill: TextView
     private val sizeToggleBtn: TextView
+    private val toolbar: LinearLayout
+    private val refreshPill: TextView
+    private val fullPill: TextView
 
     /** 切换 1×2 ↔ 2×2 尺寸的回调（由 OemCardEnhancer 更新 CellLayout 跨度并持久化）。 */
     var onToggleSpan: ((wantSpanX: Int) -> Unit)? = null
 
-    val pipSurface = PipSurface(context, if (night) Palettes.night else Palettes.day).apply {
+    val pipSurface = PipSurface(context, OemGlassPalette.of(initialNight).toCorePalette()).apply {
         role = PipSurface.ROLE_MAIN
-        cornerRadius = oemDp(context, 16)
+        cornerRadius = oemDp(context, OemGlassPalette.of(initialNight).cardRadiusDp)
         skipOffscreenShift = true
         setContentVisible(false)
         disableHeaderOverlay()
@@ -1029,12 +1081,11 @@ class OemAmapPipCard(
     var onDetachedCallback: ((PipSurface) -> Unit)? = null
 
     init {
-        val radius = oemDp(context, 16)
-        background = oemPillBg(if (night) 0xFF141923.toInt() else 0xFFEAF0F6.toInt(), radius)
         clipToOutline = true
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, radius)
+                val r = oemDp(context, OemGlassPalette.of(night).cardRadiusDp)
+                outline.setRoundRect(0, 0, view.width, view.height, r)
             }
         }
 
@@ -1043,74 +1094,98 @@ class OemAmapPipCard(
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
 
-        val bar = LinearLayout(context).apply {
+        toolbar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = oemPillBg(0xCC12161E.toInt(), oemDp(context, 12))
-            setPadding(oemDpInt(context, 8), oemDpInt(context, 4), oemDpInt(context, 8), oemDpInt(context, 4))
+            setPadding(oemDpInt(context, 12), oemDpInt(context, 6), oemDpInt(context, 10), oemDpInt(context, 6))
         }
-        bar.addView(
-            TextView(context).apply {
-                text = "高德画中画"
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(oemDpInt(context, 4), 0, oemDpInt(context, 6), 0)
-            },
-        )
-        bar.addView(
-            makePill("刷新", 0xFF334155.toInt()) {
-                Logx.i(LogTags.HOME, "独立画中画卡片点击刷新", "pkg" to amapPkg)
-                pipSurface.manualRefresh(amapPkg, "高德地图")
-            },
-        )
-        sizeToggleBtn = makePill(if (currentSpanX == 2) "1×2" else "2×2", 0xFF334155.toInt()) {
+        titlePill = oemText(context, "高德画中画", 18f, bold = true).apply {
+            setPadding(oemDpInt(context, 4), 0, oemDpInt(context, 10), 0)
+        }
+        toolbar.addView(titlePill)
+        refreshPill = makePill("刷新") {
+            Logx.i(LogTags.HOME, "独立画中画卡片点击刷新", "pkg" to amapPkg)
+            pipSurface.manualRefresh(amapPkg, "高德地图")
+        }
+        toolbar.addView(refreshPill)
+        sizeToggleBtn = makePill(if (currentSpanX == 2) "1×2" else "2×2") {
             val next = if (currentSpanX == 2) 1 else 2
             updateSpanLabel(next)
             onToggleSpan?.invoke(next)
         }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = oemDpInt(context, 6)
+            (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = oemDpInt(context, 8)
         }
-        bar.addView(sizeToggleBtn)
-        bar.addView(
-            makePill("全屏", 0xFF00C2A8.toInt()) {
-                runCatching {
-                    if (pipSurface.moveHostToMainDisplayForFullscreen()) return@runCatching
-                    val launch = context.packageManager.getLaunchIntentForPackage(amapPkg)?.apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    if (launch != null) {
-                        pipSurface.notifyUserOpenedFullscreen()
-                        context.startActivity(launch)
-                    }
+        toolbar.addView(sizeToggleBtn)
+        fullPill = makePill("全屏") {
+            runCatching {
+                if (pipSurface.moveHostToMainDisplayForFullscreen()) return@runCatching
+                val launch = context.packageManager.getLaunchIntentForPackage(amapPkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-            }.apply {
-                (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = oemDpInt(context, 6)
-            },
-        )
+                if (launch != null) {
+                    pipSurface.notifyUserOpenedFullscreen()
+                    context.startActivity(launch)
+                }
+            }
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.leftMargin = oemDpInt(context, 8)
+        }
+        toolbar.addView(fullPill)
         addView(
-            bar,
+            toolbar,
             LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END,
             ).apply {
-                topMargin = oemDpInt(context, 10)
-                rightMargin = oemDpInt(context, 10)
+                topMargin = oemDpInt(context, 12)
+                rightMargin = oemDpInt(context, 12)
             },
         )
+        applyTheme()
     }
 
-    private fun makePill(label: String, bg: Int, onClick: () -> Unit): TextView = TextView(context).apply {
-        text = label
-        setTextColor(Color.WHITE)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        background = oemPillBg(bg, oemDp(context, 8))
-        setPadding(oemDpInt(context, 10), oemDpInt(context, 4), oemDpInt(context, 10), oemDpInt(context, 4))
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        refreshTheme()
+    }
+
+    override fun refreshTheme(force: Boolean) {
+        val nowNight = oemIsNight(context)
+        val nowVer = OemThemeConfig.version
+        if (force || nowNight != night || nowVer != themeVersion) {
+            night = nowNight
+            themeVersion = nowVer
+            applyTheme()
+        }
+    }
+
+    private fun applyTheme() {
+        val p = OemGlassPalette.of(night)
+        val cardR = oemDp(context, p.cardRadiusDp)
+        val pillR = oemDp(context, if (p.isMuse) 999 else 8)
+        pipSurface.cornerRadius = cardR
+        background = oemPillBg(p.canvasBg, cardR)
+        invalidateOutline()
+        toolbar.background = oemCardBg(context, p.elevatedBg, p.border, oemDp(context, if (p.isMuse) 18 else 10))
+        titlePill.setTextColor(p.textMain)
+        refreshPill.setTextColor(p.textMain)
+        refreshPill.background = oemCardBg(context, p.softBg, p.border, pillR)
+        sizeToggleBtn.setTextColor(p.textMain)
+        sizeToggleBtn.background = oemCardBg(context, p.softBg, p.border, pillR)
+        fullPill.setTextColor(Color.WHITE)
+        fullPill.background = oemPillBg(p.accent, pillR)
+    }
+
+    private fun makePill(label: String, onClick: () -> Unit): TextView = oemText(context, label, 18f, bold = true).apply {
+        gravity = Gravity.CENTER
+        minHeight = oemDpInt(context, 46)
+        setPadding(oemDpInt(context, 16), oemDpInt(context, 6), oemDpInt(context, 16), oemDpInt(context, 6))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         )
+        oemAttachTactilePress(this)
         setOnClickListener { onClick() }
     }
 

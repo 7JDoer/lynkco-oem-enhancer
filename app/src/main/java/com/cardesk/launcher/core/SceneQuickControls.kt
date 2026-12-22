@@ -31,14 +31,12 @@ object SceneQuickControls {
     const val DEFROST_REAR = "defrost_rear"
     const val HVAC_SYNC = "hvac_sync"
 
-    // —— 车身与视野（3 项）——
+    // —— 车身与视野（2 项）——
     const val WINDOWS_CLOSE = "windows_close"
     const val WINDOWS_OPEN = "windows_open"
-    const val ISS_TOGGLE = "iss_toggle"
 
-    // —— 驾驶与座舱（3 项）——
+    // —— 驾驶与座舱（2 项）——
     const val DRIVE_MODE_CYCLE = "drive_mode_cycle"
-    const val AMBIENT_TOGGLE = "ambient_toggle"
     const val HOTSPOT_TOGGLE = "hotspot_toggle"
 
     enum class Category(val title: String) {
@@ -75,10 +73,8 @@ object SceneQuickControls {
         // 车身与视野
         ControlDef(WINDOWS_CLOSE, "一键关窗", "四扇车窗全关", Category.BODY),
         ControlDef(WINDOWS_OPEN, "一键透气", "四扇车窗半开", Category.BODY),
-        ControlDef(ISS_TOGGLE, "自动启停", "切换发动机启停", Category.BODY),
         // 驾驶与座舱
         ControlDef(DRIVE_MODE_CYCLE, "驾驶模式", "按顺序循环切换", Category.CABIN),
-        ControlDef(AMBIENT_TOGGLE, "氛围灯", "音乐氛围灯开关", Category.CABIN),
         ControlDef(HOTSPOT_TOGGLE, "车载热点", "Wi-Fi 热点开关", Category.CABIN),
     )
 

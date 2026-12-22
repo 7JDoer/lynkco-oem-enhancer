@@ -34,6 +34,7 @@ val oemDockRroVersion = (project.findProperty("oemDockRroVersion") as String?)?.
 val oemMediaCenterAsset = (project.findProperty("oemMediaCenterAsset") as String?)?.trim().orEmpty()
 val oemMediaCenterPkg = (project.findProperty("oemMediaCenterPkg") as String?)?.trim().orEmpty()
 val oemMediaCenterVersion = (project.findProperty("oemMediaCenterVersion") as String?)?.toIntOrNull() ?: 0
+val oemDiagUploadToken = (project.findProperty("oemDiagUploadToken") as String?)?.trim().orEmpty()
 
 android {
     namespace = "com.cardesk.launcher"
@@ -57,6 +58,7 @@ android {
         buildConfigField("String", "OEM_MEDIACENTER_ASSET", "\"$oemMediaCenterAsset\"")
         buildConfigField("String", "OEM_MEDIACENTER_PKG", "\"$oemMediaCenterPkg\"")
         buildConfigField("int", "OEM_MEDIACENTER_VERSION", "$oemMediaCenterVersion")
+        buildConfigField("String", "OEM_DIAG_UPLOAD_TOKEN", "\"$oemDiagUploadToken\"")
     }
 
     buildFeatures {
