@@ -28,6 +28,9 @@ object MediaButtonTransport {
     /** 网易云音乐车机版（IoT 版）包名；与 [MediaSources] 的 `netease` 来源一致。 */
     const val NETEASE_PACKAGE = "com.netease.cloudmusic.iot"
 
+    /** EasyPlay（CarPlay 投屏）包名：基于 `RemoteControlClient` + `LegacyMediaKeyReceiver` 接收定向媒体按键。 */
+    const val EASYPLAY_PACKAGE = "com.shihab.diplay.legacy"
+
     /** `KeyEvent.KEYCODE_UNKNOWN`：没有对应按键（例如 seek 不走按键）。 */
     const val KEYCODE_UNKNOWN = 0
 
@@ -74,6 +77,9 @@ object MediaButtonTransport {
      * 只有 IoT/车机版才有那套定向按键行为，手机版混进来会连累别的路径。
      */
     fun isNetease(pkg: String?): Boolean = pkg?.trim() == NETEASE_PACKAGE
+
+    /** 这个包是不是 EasyPlay（CarPlay 投屏，`RemoteControlClient` 仅响应媒体键派发）。 */
+    fun isEasyPlay(pkg: String?): Boolean = pkg?.trim() == EASYPLAY_PACKAGE
 
     /**
      * 动作 → `KeyEvent` 按键码。
@@ -132,6 +138,14 @@ object MediaButtonTransport {
                 canSeek = true,
             )
         }
+        if (isEasyPlay(pkg)) {
+            return Caps(
+                canToggle = hasMediaButtonsFlag,
+                canNext = hasMediaButtonsFlag,
+                canPrevious = hasMediaButtonsFlag,
+                canSeek = false,
+            )
+        }
         val toggleBits = TransportIntent.ACTION_PLAY or TransportIntent.ACTION_PAUSE or TransportIntent.ACTION_PLAY_PAUSE
         return Caps(
             canToggle = (actions and toggleBits) != 0L,
@@ -179,7 +193,7 @@ object MediaButtonTransport {
      */
     fun effectiveActions(pkg: String?, actions: Long, flags: Long): Long {
         val toggle = TransportIntent.ACTION_PLAY or TransportIntent.ACTION_PAUSE
-        if (isNetease(pkg)) {
+        if (isNetease(pkg) || isEasyPlay(pkg)) {
             return if (canMediaButtons(flags) || canTransport(flags)) actions or toggle else actions
         }
         if (actions != 0L) return actions
@@ -194,7 +208,7 @@ object MediaButtonTransport {
      * 给别的 App 多发一路广播，出现过「暂停把车机音乐会话搞没了」的事故）。
      */
     fun shouldDispatchMediaButton(pkg: String?, hasMediaButtonsFlag: Boolean): Boolean =
-        isNetease(pkg) && hasMediaButtonsFlag
+        (isNetease(pkg) || isEasyPlay(pkg)) && hasMediaButtonsFlag
 
     /**
      * 这个动作要不要走 `transportControls` 而不是**定向按键**。

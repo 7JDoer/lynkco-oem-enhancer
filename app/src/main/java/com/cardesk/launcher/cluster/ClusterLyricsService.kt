@@ -19,13 +19,12 @@ import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
 import android.view.WindowManager
-import com.cardesk.launcher.MainActivity
-import com.cardesk.launcher.R
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.NightResolver
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MusicController
+import com.cardesk.launcher.oem.OemSettingsActivity
 import java.lang.ref.WeakReference
 
 /**
@@ -500,7 +499,7 @@ class ClusterLyricsService : Service() {
         val open = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, OemSettingsActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val stop = PendingIntent.getService(
@@ -515,9 +514,13 @@ class ClusterLyricsService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        val smallIconId = resources.getIdentifier("ic_cardesk_launcher", "drawable", packageName)
+            .takeIf { it != 0 }
+            ?: applicationInfo.icon.takeIf { it != 0 }
+            ?: android.R.drawable.sym_def_app_icon
         return builder
-            .setSmallIcon(com.cardesk.launcher.FusedHost.drawableId(this, "ic_cardesk", R.drawable.ic_cardesk))
-            .setContentTitle("CarDesk 仪表歌词投射")
+            .setSmallIcon(smallIconId)
+            .setContentTitle("Neon 仪表歌词投射")
             .setContentText("正在把歌词投到副屏，点此停止")
             .setOngoing(true)
             .setContentIntent(open)

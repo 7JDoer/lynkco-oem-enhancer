@@ -207,6 +207,7 @@ private object SignalTrace {
     var fuelPercent: Int? = null
     var odometerKm: Int? = null
     var windows: BooleanArray? = null
+    var ambientTemp: Float? = null
     var avgFuel: Double? = null
     var tripFuel: Double? = null
 }
@@ -341,23 +342,32 @@ fun currentVehicleInfo(): VehicleInfo {
             // 属性通道退成兜底 —— 万一将来它在别的车型上能用。
             val odoSensor = AdaptapiSensors.odometerKm().takeIf { it > 0 }
             val odometer = odoSensor ?: CarBodySignals.readOdometerKm() ?: -1
-            // 实车行驶日志验证（E03 691）：car_signal 通道（DrvrDesDir + GearIndcn）毫秒级精准反映 P/R/N/D 真实换挡；
+            // 实车行驶日志验证（E03 512）：car_signal 通道（GearIndcn + DrvrDesDir）直出 P / R / D 三挡（已精简去掉 N 挡显示）；
             // 标准 VHAL 0x11400400 在 E03 上常年停在 status=2(UNAVAILABLE) 的死值 4(P)，不可抢占真车通道。
             val rawGear = (if (signalsReady) EcarxSignals.gear() else null)
                 ?: AdaptapiSensors.gearChar()
                 ?: CarBodySignals.readGearChar()
-            val resolvedGear = rawGear?.toString() ?: "P"
+            val resolvedGear = when (rawGear) {
+                'D' -> "D"
+                'R' -> "R"
+                else -> "P"
+            }
             val battVoltage = BatteryVoltageProbe.readVoltage(ctx, signalsReady)
             val battEnergyLevel = BatteryVoltageProbe.readEnergyLevel()
                 ?: battVoltage?.takeIf { it > 0f }?.let { v ->
                     if (v >= 11.8f) BatteryVoltageProbe.ENERGY_LEVEL_HIGH else BatteryVoltageProbe.ENERGY_LEVEL_LOW
                 }
+            val phevClusterFuel = if (signalsReady) EcarxSignals.phevClusterAlignedFuel() else null
+            val resolvedAmbientTemp = EcarxSignals.ambientTempC()
+                ?: gw.ambientTempC()
+                ?: CarBodySignals.readOutsideTempC()
+                ?: Float.NaN
             VehicleInfo(
                 rangeKm = range,
                 odometerKm = odometer,
                 speedKmh = 0,
                 gear = resolvedGear,
-                ambientTemp = gw.ambientTempC() ?: CarBodySignals.readOutsideTempC() ?: Float.NaN,
+                ambientTemp = resolvedAmbientTemp,
                 driveModeLabel = driveMode,
                 driveModeRaw = driveModeRaw,
                 tires = tires ?: floatArrayOf(Float.NaN, Float.NaN, Float.NaN, Float.NaN),
@@ -373,13 +383,14 @@ fun currentVehicleInfo(): VehicleInfo {
                 trunkClosed = body.trunk,
                 windowsOpen = windows.open,
                 windowsAllClosed = windows.allClosed,
-                // 平均油耗优先级（E03 实车日志与字节码核实）：
+                // 平均油耗优先级（E03 实车 27.8km 全程日志与字节码核实）：
                 // 1. 优先读 DIM 仪表盘广播表显平均油耗（CarSignalManager.getFuCnsAvg / 0x7356）；
-                // 2. 次选 ECarXCarPhevManager.getPA_TS_TripAverageConsumption（行程 2 平均油耗）；
-                // 3. 其次 VHAL TripSignals（PAFloatType + area 0x20000000）；
-                // 4. 再退回 ITripData 行程油耗反解（tripFuel × 100 / tripKm）；
-                // 5. 最后兜底 ITripData onAvgEnergyInfoUpdate（E03 上该回调按 20 桶均分易偏低）。
+                // 2. 次选 PA_TS_fuelStats100(5km桶) + PA_TS_fuelStats10(0.5km桶) + 尾段 + 驻车怠速全程融合（对齐仪表盘行程 2 表显）；
+                // 3. 其次 ECarXCarPhevManager.getPA_TS_TripAverageConsumption（最近 10km 滚动平均油耗）；
+                // 4. 其次 VHAL TripSignals（PAFloatType + area 0x20000000）；
+                // 5. 再退回 ITripData 行程油耗反解 / onAvgEnergyInfoUpdate。
                 avgFuelConsumption = (if (signalsReady) EcarxSignals.avgFuelConsumptionL100() else null)
+                    ?: phevClusterFuel?.avgL100?.takeIf { it in 1.0..40.0 }
                     ?: (if (signalsReady) EcarxSignals.phevTripAvgFuelL100() else null)
                     ?: trip1?.avgFuelL100?.takeIf { it in 1.0..40.0 }
                     ?: trip2Fallback?.avgFuelL100?.takeIf { it in 1.0..40.0 }
@@ -395,7 +406,7 @@ fun currentVehicleInfo(): VehicleInfo {
                 brakeFluidEvent = AdaptapiSensors.brakeFluidEvent().takeIf { it > 0 },
                 coolantWarnEvent = AdaptapiSensors.coolantWarnEvent().takeIf { it > 0 },
                 fuelLowWarnEvent = AdaptapiSensors.fuelLowWarnEvent().takeIf { it > 0 },
-                tripFuelConsumption = trip.tripFuelConsumption,
+                tripFuelConsumption = phevClusterFuel?.totalLiters ?: trip.tripFuelConsumption,
                 tripKm = trip.tripKm ?: trip2Fallback?.distanceKm,
                 tripDurationMs = trip.tripDurationMs ?: trip2Fallback?.durationMs?.toDouble(),
                 trip1Km = trip1?.distanceKm,
@@ -520,6 +531,18 @@ private fun logSignalChanges(info: VehicleInfo, driveModeRaw: Int?) {
             "to" to (windows?.joinToString(",") ?: "不可读"),
         )
         trace.windows = windows?.copyOf()
+    }
+
+    val ambDouble = if (info.ambientTemp.isNaN()) null else info.ambientTemp.toDouble()
+    val prevAmbDouble = trace.ambientTemp?.takeIf { !it.isNaN() }?.toDouble()
+    if (!sameDoubleRounded(prevAmbDouble, ambDouble, 10.0)) {
+        Logx.i(
+            LogTags.SIGNAL,
+            "车外环温变化",
+            "from" to formatDecimal(prevAmbDouble, "%.1f"),
+            "to" to formatDecimal(ambDouble, "%.1f"),
+        )
+        trace.ambientTemp = if (info.ambientTemp.isNaN()) null else info.ambientTemp
     }
 
     // 按 0.1 L/100km（平均油耗）与 0.05 L（本行程油耗）去抖，消除浮点第 7 位尾差导致的 INFO 刷屏。

@@ -53,7 +53,7 @@ class OnlineWallpaperDialog(
     private var allItems: List<OnlineWallpaperEntry> = emptyList()
     private var downloadDialog: WallpaperDownloadDialog? = null
 
-    private val subtitleView = Ui.text(context, "自建云端静态壁纸库 · ota.jdoer.com", 20f, glassPal.textSub)
+    private val subtitleView = Ui.text(context, "云端静态壁纸库 · ota.jdoer.com", 20f, glassPal.textSub)
     private val statusText = Ui.text(context, "正在加载在线壁纸清单…", 20f, glassPal.textSub)
     private val gridBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val refreshBtn: TextView

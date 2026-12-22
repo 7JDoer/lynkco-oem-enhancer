@@ -159,9 +159,10 @@ object OemDayNightController {
 
         when (mode) {
             DayNight.MODE_FOLLOW_SUN -> {
+                // 开机冷启动（fromStart=true）采用静默校验：若系统已处于目标日夜态，严禁强写 UiModeManager 触发桌面 recreate 闪烁
                 evaluateTimeRule(
                     context = ctx,
-                    forceApply = true,
+                    forceApply = !fromStart,
                     reason = if (fromStart) "start_sun" else "switch_to_sun",
                 )
             }
@@ -181,8 +182,9 @@ object OemDayNightController {
                                 context = ctx,
                                 night = sensorNight,
                                 reason = if (fromStart) "start_sensor" else "switch_to_sensor",
-                                pushToAmap = true,
+                                pushToAmap = !fromStart,
                                 writeVehicle = false,
+                                force = !fromStart,
                             )
                         }
                     } else if (!fromStart) {
@@ -198,7 +200,7 @@ object OemDayNightController {
             DayNight.MODE_FOLLOW_TIME -> {
                 evaluateTimeRule(
                     context = ctx,
-                    forceApply = true,
+                    forceApply = !fromStart,
                     reason = if (fromStart) "start_time" else "switch_to_time",
                 )
             }
@@ -209,6 +211,32 @@ object OemDayNightController {
         pendingSensorTask?.let { main.removeCallbacks(it) }
         pendingSensorTask = null
         pendingSensorNight = null
+    }
+
+    /**
+     * 卸载增强桌面回退原厂前复原车机原厂自动日夜联动，并解绑全部监听与定时任务，确保不残留手动日/夜锁死状态。
+     */
+    fun restoreOemDefaultAndStop(context: Context) {
+        val ctx = context.applicationContext
+        val wasEnabled = runCatching { Prefs(ctx).dayNightEnabled }.getOrDefault(false)
+        updateTimeReceiver(ctx, need = false)
+        cancelPendingSensorSwitch()
+        AdaptapiDayNight.listener = null
+        started = false
+        lastTimeRuleNight = null
+        lastAppliedNight = null
+        if (wasEnabled) {
+            runCatching {
+                AdaptapiDayNight.writeVehicleDayNightMode(ctx, DayNightSource.MODE_AUTO)
+            }.onFailure { t ->
+                Logx.w(LogTags.THEME, "卸载复原车机原厂自动日夜模式失败", t)
+            }
+            runCatching {
+                val um = ctx.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+                um?.nightMode = UiModeManager.MODE_NIGHT_AUTO
+            }
+        }
+        Logx.i(LogTags.THEME, "OemDayNightController 已停止并复原原厂日夜策略", "wasEnabled" to wasEnabled)
     }
 
     /** 手动一键切换全车全局日夜模式（返回切换后的目标状态：true=夜间，false=日间）。 */
@@ -307,7 +335,9 @@ object OemDayNightController {
         val ctx = context.applicationContext
         val now = SystemClock.elapsedRealtime()
         val currentGlobal = isGlobalNight(ctx)
-        if (!force && currentGlobal == night && lastAppliedNight == night) {
+        if (!force && currentGlobal == night) {
+            lastAppliedNight = night
+            lastWriteAtMs = now
             return
         }
         if (!force && lastAppliedNight == night && now - lastWriteAtMs < WRITE_DEBOUNCE_MS) {

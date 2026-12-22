@@ -97,7 +97,6 @@ class CloudDownloadDialog(
 
     private fun setPercent(text: String) {
         if (percentText.text == text) return
-        Motion.nudge(percentText)
         percentText.text = text
     }
 

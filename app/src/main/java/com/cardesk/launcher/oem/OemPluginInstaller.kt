@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * 领克 E03 配套修改插件云端一键安装器：
  * - 不将大体积插件打进桌面安装包（保持桌面包轻量）；
- * - 从云端应用库（`https://file.chuxi.bid/cardesk/apks.json`）精准匹配 E03 适配包，
+ * - 从云端应用库（`https://ota.jdoer.com/apks/apks.json`）精准匹配 E03 适配包，
  *   经 [ApkStore.download] 下载并校验大小与 SHA-256 后静默安装并安全重载生效；
  * - 极轻量（~8KB）的 E03 透明底栏 RRO 支持云端优先 + 本地 8KB 资产兜底。
  */
@@ -80,11 +80,10 @@ object OemPluginInstaller {
             get() = when {
                 cloudEntry != null -> {
                     val sizeText = if (cloudEntry.size > 0L) formatSize(cloudEntry.size) else "未知大小"
-                    val prefix = if (cloudEntry.sourceLabel == ApkStore.SOURCE_SELF) "自建源" else "上游源"
-                    "$prefix：${cloudEntry.file}（$sizeText）"
+                    "云端包：${cloudEntry.file}（$sizeText）"
                 }
                 assetFallbackAvailable -> "内置轻量覆盖层（8 KB）"
-                else -> "云端应用库暂未匹配到适配包"
+                else -> "云端应用库暂未上传适配包"
             }
 
         val statusLabel: String
@@ -115,18 +114,17 @@ object OemPluginInstaller {
     /** 返回领克 E03 配套修改插件定义。 */
     fun specsForCurrentTarget(): List<PluginSpec> {
         val list = mutableListOf<PluginSpec>()
-        if (OemTargetProfile.dockRroPkg.isNotBlank()) {
-            list += PluginSpec(
-                id = "dock_rro",
-                type = PluginType.DOCK_RRO_OVERLAY,
-                title = "透明 Dock 栏毛玻璃插件（RRO）",
-                description = "覆盖原厂底栏实心背景为透明，配合桌面底部毛玻璃壁纸羽化显示（E03 专用）",
-                pkg = OemTargetProfile.dockRroPkg,
-                fallbackAssetName = OemTargetProfile.dockRroAsset,
-                targetVersion = OemTargetProfile.dockRroVersion.coerceAtLeast(1),
-                reloadProcessPkg = null,
-            )
-        }
+        // 仅用于检测并一键清理已退役的旧版透明毛玻璃 Dock RRO（座舱实心 Dock RRO 已内置于「外观与日夜 → 底栏样式」）
+        list += PluginSpec(
+            id = "dock_rro",
+            type = PluginType.DOCK_RRO_OVERLAY,
+            title = "旧版透明 Dock 栏插件（已退役 · 建议卸载）",
+            description = "旧版全透明毛玻璃底栏覆盖层已退役，卸载后由「外观与日夜 → 底栏样式」统一接管",
+            pkg = "com.cardesk.oemdock.glass.overlay",
+            fallbackAssetName = "",
+            targetVersion = 7,
+            reloadProcessPkg = null,
+        )
         if (OemTargetProfile.mediaCenterPkg.isNotBlank() && OemTargetProfile.mediaCenterVersion > 0) {
             list += PluginSpec(
                 id = "mediacenter",
@@ -143,13 +141,54 @@ object OemPluginInstaller {
             id = "xiaoka_ai",
             type = PluginType.XIAOKA_AI_PATCH,
             title = "小咔 AI 语音增强插件（GKAIServiceUI）",
-            description = "支持自定义唤醒词、云端大模型连续对话、硅基流动模板与手机扫码配置（E03 专用）",
+            description = "纯 E03 专属：单通道精准控音、大模型多轮对话、Keystore 加密配网与一次性扫码防嗅探",
             pkg = "com.ecarx.xiaokagui",
             fallbackAssetName = "",
             targetVersion = 20990101,
             reloadProcessPkg = "com.ecarx.xiaokagui",
         )
         return list
+    }
+
+    /**
+     * 本地同步检测车机是否仍残留已退役的历史修改插件（旧版透明 Dock RRO / 媒体中心覆盖补丁）。
+     * 干净车机返回空列表，仅在升级遗留车机上供「云端应用」页展示一键退回原厂入口。
+     */
+    fun detectLegacyResidues(context: Context): List<PluginStatus> {
+        val appCtx = context.applicationContext
+        return specsForCurrentTarget().mapNotNull { spec ->
+            when (spec.type) {
+                PluginType.DOCK_RRO_OVERLAY -> {
+                    val ver = listOf(
+                        spec.pkg,
+                        "com.cardesk.oemdock.glass.overlay",
+                        "com.cardesk.oemdock.glass.overlay.e03",
+                    ).filter { it.isNotBlank() }.distinct().maxOfOrNull { installedVersionCode(appCtx, it) } ?: 0
+                    if (ver <= 0) return@mapNotNull null
+                    PluginStatus(
+                        spec = spec,
+                        cloudEntry = null,
+                        assetFallbackAvailable = false,
+                        installedVersion = ver,
+                        isUpdatedSystemApp = false,
+                        rroEnabled = isOverlayEnabled(spec.pkg),
+                    )
+                }
+                PluginType.MEDIACENTER_PATCH -> {
+                    if (!isUpdatedSystemApp(appCtx, spec.pkg)) return@mapNotNull null
+                    val ver = installedVersionCode(appCtx, spec.pkg)
+                    PluginStatus(
+                        spec = spec,
+                        cloudEntry = null,
+                        assetFallbackAvailable = false,
+                        installedVersion = ver,
+                        isUpdatedSystemApp = true,
+                        rroEnabled = false,
+                    )
+                }
+                PluginType.XIAOKA_AI_PATCH -> null
+            }
+        }
     }
 
     /** 异步拉取云端应用清单并检测当前车机各适配插件状态（回调在主线程）。 */
@@ -175,9 +214,10 @@ object OemPluginInstaller {
             val matched = matchCloudEntry(spec, cloudItems)
             val fallbackAsset = hasAsset(appCtx, spec.fallbackAssetName)
             val ver = installedVersionCode(appCtx, spec.pkg)
-            // Dock 羽化 RRO 已从默认安装移除：仅当车机仍残留安装时展示（方便用户一键卸载恢复原厂底栏）
+            // Dock 羽化 RRO 与旧版 MediaCenter 补丁已退役：仅当车机仍残留安装时展示（方便用户一键退回原厂）
             if (spec.type == PluginType.DOCK_RRO_OVERLAY && ver <= 0) return@mapNotNull null
             val updated = isUpdatedSystemApp(appCtx, spec.pkg)
+            if (spec.type == PluginType.MEDIACENTER_PATCH && !updated) return@mapNotNull null
             val rroOn = if (spec.type == PluginType.DOCK_RRO_OVERLAY && ver > 0) {
                 isOverlayEnabled(spec.pkg)
             } else {
@@ -211,10 +251,7 @@ object OemPluginInstaller {
             }
         }
         if (candidates.isEmpty()) return null
-        // 自建源（ota.jdoer.com）严格优先于上游源（file.chuxi.bid），同源内按 addedAt 倒序取最新
-        val selfCandidates = candidates.filter { it.sourceLabel == ApkStore.SOURCE_SELF }
-        val pool = if (selfCandidates.isNotEmpty()) selfCandidates else candidates
-        return pool.maxByOrNull { it.addedAt }
+        return candidates.maxByOrNull { it.addedAt }
     }
 
     /** 一键从云端下载并安装当前车机全部适配插件。 */
@@ -225,7 +262,10 @@ object OemPluginInstaller {
         onProgress: (String) -> Unit,
         onFinished: (Boolean, String) -> Unit,
     ) {
-        val installable = statuses.filter { it.spec.type != PluginType.DOCK_RRO_OVERLAY }
+        val installable = statuses.filter {
+            it.spec.type != PluginType.DOCK_RRO_OVERLAY &&
+                it.spec.type != PluginType.MEDIACENTER_PATCH
+        }
         if (installable.isEmpty()) {
             mainHandler.post { onFinished(false, "当前机型暂无可安装的适配插件") }
             return
@@ -291,6 +331,9 @@ object OemPluginInstaller {
                     }
                     PluginType.MEDIACENTER_PATCH,
                     PluginType.XIAOKA_AI_PATCH -> {
+                        if (spec.type == PluginType.XIAOKA_AI_PATCH) {
+                            OemMaintenance.prepareXiaokaAiForUninstall(appCtx, ::report)
+                        }
                         report("正在将「$shortName」退回原厂版本…")
                         if (isUpdatedSystemApp(appCtx, spec.pkg)) {
                             removedAny = SystemOps.uninstallPackage(appCtx, spec.pkg)

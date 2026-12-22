@@ -21,7 +21,6 @@
 -keep class com.cardesk.launcher.core.media.ArtworkProvider { *; }
 -keep class com.cardesk.launcher.core.update.ApkFileProvider { *; }
 -keep class com.cardesk.launcher.core.SystemOps$InstallResultReceiver { *; }
--keep class com.cardesk.launcher.core.TaskReceiver { *; }
 -keep class com.cardesk.launcher.BootReceiver { *; }
 -keep class com.cardesk.launcher.ui.OemKeyReceiver { *; }
 

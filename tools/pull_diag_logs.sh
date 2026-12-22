@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 从自建服务器（app-updater:/srv/diag-logs/）列出或拉取车机上传的诊断包
+# 从服务器（app-updater:/srv/diag-logs/）列出或拉取车机上传的诊断包
 # 用法：
 #   bash tools/pull_diag_logs.sh           # 拉取最新一份到 ../diag-logs/
 #   bash tools/pull_diag_logs.sh --list    # 列出服务器上的所有诊断包
@@ -14,14 +14,14 @@ MODE="${1:-latest}"
 mkdir -p "$OUT_DIR"
 
 if [[ "$MODE" == "--list" ]]; then
-  ssh "$SSH_HOST" "sudo ls -lh --time-style=long-iso /srv/diag-logs/*.zip 2>/dev/null || echo '(暂无诊断包)'"
+  ssh "$SSH_HOST" "sudo sh -c 'ls -lh --time-style=long-iso /srv/diag-logs/*.zip 2>/dev/null' || echo '(暂无诊断包)'"
   exit 0
 fi
 
 if [[ "$MODE" == "--all" ]]; then
-  FILES="$(ssh "$SSH_HOST" "sudo ls -1t /srv/diag-logs/*.zip 2>/dev/null || true")"
+  FILES="$(ssh "$SSH_HOST" "sudo sh -c 'ls -1t /srv/diag-logs/*.zip 2>/dev/null' || true")"
 else
-  FILES="$(ssh "$SSH_HOST" "sudo ls -1t /srv/diag-logs/*.zip 2>/dev/null | head -n 1 || true")"
+  FILES="$(ssh "$SSH_HOST" "sudo sh -c 'ls -1t /srv/diag-logs/*.zip 2>/dev/null | head -n 1' || true")"
 fi
 
 if [[ -z "$FILES" ]]; then

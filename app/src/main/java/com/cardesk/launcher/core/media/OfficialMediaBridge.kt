@@ -1119,8 +1119,8 @@ object OfficialMediaBridge {
                 // 唯独不 requestPlay / updateCurrentSourceType —— 那会把原车当前音源
                 // 切走，进而把手机那条 A2DP 通路暂停掉（BUG-20261203-04）。
                 Logx.i(
-                    LogTags.MEDIA, "OEM 媒体桥：蓝牙音乐只转报，不抢播放入口",
-                    "playing" to next.playing, "title" to next.title,
+                    LogTags.MEDIA, "OEM 媒体桥：外部通路音源只转报，不抢播放入口",
+                    "source" to next.source, "playing" to next.playing, "title" to next.title,
                     "stateChanged" to stateChanged, "sourceChanged" to sourceChanged,
                 )
             }

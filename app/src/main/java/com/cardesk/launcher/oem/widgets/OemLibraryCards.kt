@@ -672,6 +672,7 @@ class OemClockWeatherCard(
     private val dateFmtShort = SimpleDateFormat("M月d日 E", Locale.CHINA)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var weatherDesk: WeatherDesk? = null
+    private var pendingWeatherStart: Runnable? = null
 
     private var lastTimeStr: String = ""
     private var lastDateStr: String = ""
@@ -879,11 +880,20 @@ class OemClockWeatherCard(
         super.onAttachedToWindow()
         mainHandler.removeCallbacks(clockTicker)
         mainHandler.post(clockTicker)
-        refreshWeather()
+        // 先立即渲染本地缓存天气，延后 3.5s 再联网/定位拉取，避免冷启动抢占首帧资源
+        pendingWeatherStart?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingWeatherStart = null
+            if (isAttachedToWindow) refreshWeather()
+        }
+        pendingWeatherStart = r
+        mainHandler.postDelayed(r, 3500L)
     }
 
     override fun onDetachedFromWindow() {
         mainHandler.removeCallbacks(clockTicker)
+        pendingWeatherStart?.let { mainHandler.removeCallbacks(it) }
+        pendingWeatherStart = null
         runCatching { weatherDesk?.stop() }
         weatherDesk = null
         super.onDetachedFromWindow()

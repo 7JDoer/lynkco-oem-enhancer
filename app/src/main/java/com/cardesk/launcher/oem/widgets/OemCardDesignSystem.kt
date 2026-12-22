@@ -29,11 +29,7 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * 增强桌面双 UI 风格（与 4 套主题色正交解耦）。
- *
- * - [MUSE_FLOW]（显示名「灵动」，默认）：1px 顶部高光边、22dp 连续大圆角、
- *   滑动水银导航胶囊、0.96x 弹簧触感回弹；-2 车况屏与「极简」共享同一套无界骨架。
- * - [TESLA]（显示名「极简」）：哑光直觉平面、14dp 利落圆角、水平分段控制条、零多余光效。
+ * Neon 统一视觉风格（融合原「灵动」的 1px 顶部微高光、连续柔和圆角与弹性触感，以及原「极简」的克制哑光矿石实底）。
  */
 enum class OemUiStyle(
     val id: String,
@@ -41,20 +37,15 @@ enum class OemUiStyle(
     val subtitle: String,
 ) {
     MUSE_FLOW(
-        id = "muse",
-        label = "灵动",
-        subtitle = "流体水银导航 · 顶部 1px 高光 · 弹性触感",
-    ),
-    TESLA(
-        id = "tesla",
-        label = "极简",
-        subtitle = "哑光无界卡片 · 水平分段条 · 克制直觉反馈",
+        id = "neon",
+        label = "Neon",
+        subtitle = "哑光矿石实底 · 顶部 1px 微高光 · 柔和胶囊与弹性触感",
     ),
     ;
 
     companion object {
-        fun fromId(id: String?): OemUiStyle =
-            if (id == TESLA.id) TESLA else MUSE_FLOW
+        @Suppress("UNUSED_PARAMETER")
+        fun fromId(id: String?): OemUiStyle = MUSE_FLOW
     }
 }
 
@@ -142,8 +133,8 @@ object OemThemeConfig {
     @Volatile
     private var loaded: Boolean = false
 
-    val isMuse: Boolean get() = style == OemUiStyle.MUSE_FLOW
-    val isTesla: Boolean get() = style == OemUiStyle.TESLA
+    val isMuse: Boolean get() = true
+    val isTesla: Boolean get() = false
 
     fun ensureLoaded(ctx: Context) {
         if (loaded) return
@@ -239,12 +230,12 @@ data class OemGlassPalette(
     val colorTheme: OemColorTheme = OemColorTheme.COBALT,
     val night: Boolean = true,
 ) {
-    val isMuse: Boolean get() = uiStyle == OemUiStyle.MUSE_FLOW
-    val isTesla: Boolean get() = uiStyle == OemUiStyle.TESLA
-    val cardRadiusDp: Int get() = if (isMuse) 22 else 14
-    val tileRadiusDp: Int get() = if (isMuse) 16 else 10
-    val buttonRadiusDp: Int get() = if (isMuse) 14 else 10
-    val pillRadiusDp: Int get() = if (isMuse) 999 else 10
+    val isMuse: Boolean get() = true
+    val isTesla: Boolean get() = false
+    val cardRadiusDp: Int get() = 20
+    val tileRadiusDp: Int get() = 16
+    val buttonRadiusDp: Int get() = 14
+    val pillRadiusDp: Int get() = 999
 
     /**
      * 映射为 CarDesk 核心 [Palette]：供全屏 `VehiclePage`、`DoorAlertDialog`、`UpdateDialog`、
@@ -285,18 +276,10 @@ data class OemGlassPalette(
             theme: OemColorTheme = OemThemeConfig.theme,
             style: OemUiStyle = OemThemeConfig.style,
         ): OemGlassPalette {
-            val isMuse = style == OemUiStyle.MUSE_FLOW
-            // Muse-Flow 稍微通透以承托 1px 顶部高光；特斯拉极简采用克制哑光实底
-            val cardAlpha = if (night) {
-                if (isMuse) 0xE8 else 0xF5
-            } else {
-                if (isMuse) 0xF0 else 0xFA
-            }
-            val softAlpha = if (night) {
-                if (isMuse) 0xE6 else 0xF5
-            } else {
-                if (isMuse) 0xF2 else 0xFA
-            }
+            val isMuse = true
+            // 统一 Neon 哑光防眩光矿石实底 + 1px 顶部微高光（零毛玻璃）
+            val cardAlpha = if (night) 0xF2 else 0xF8
+            val softAlpha = if (night) 0xF0 else 0xF6
             fun a(alpha: Int, rgb: Int): Int = ((alpha and 0xFF) shl 24) or (rgb and 0x00FFFFFF)
 
             return when (theme) {

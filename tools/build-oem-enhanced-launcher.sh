@@ -101,6 +101,26 @@ fi
 VER_CODE="$(grep -E '^versionCode=' "$CARDESK_DIR/version.properties" | cut -d= -f2 | tr -d '[:space:]')"
 VER_NAME="$(grep -E '^versionName=' "$CARDESK_DIR/version.properties" | cut -d= -f2 | tr -d '[:space:]')"
 [[ -n "$VER_CODE" && "$VER_CODE" -gt 999 ]] || VER_CODE=4400
+
+if [[ "$SKIP_BUILD" -eq 1 ]]; then
+  META_JSON="$(dirname "$CARDESK_APK")/output-metadata.json"
+  COMPILED_VER_CODE=""
+  if [[ -f "$META_JSON" ]]; then
+    COMPILED_VER_CODE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["elements"][0]["versionCode"])' "$META_JSON" 2>/dev/null || true)"
+  fi
+  if [[ -z "$COMPILED_VER_CODE" ]] && command -v aapt2 >/dev/null 2>&1; then
+    COMPILED_VER_CODE="$(aapt2 dump badging "$CARDESK_APK" 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
+  fi
+  if [[ -z "$COMPILED_VER_CODE" ]]; then
+    echo "ERROR: --skip-build rejected: unable to verify versionCode of $CARDESK_APK (run without --skip-build first)" >&2
+    exit 1
+  fi
+  if [[ "$COMPILED_VER_CODE" != "$VER_CODE" ]]; then
+    echo "ERROR: --skip-build version mismatch: $CARDESK_APK has versionCode=$COMPILED_VER_CODE, but version.properties has versionCode=$VER_CODE. Re-run without --skip-build." >&2
+    exit 1
+  fi
+fi
+
 if [[ "$CHANNEL" == "preview" ]]; then
   ENHANCED_VER_NAME="${VER_NAME:-2.0.5}-preview"
 else
@@ -120,7 +140,7 @@ if [[ -d "$CARDESK_DIR/app/src/main/assets" ]]; then
   (cd "$CARDESK_DIR/app/src/main/assets" && tar --exclude='.gitignore' -cf - .) | (cd "$WORK/oem/assets" && tar -xf -)
 fi
 if [[ -z "$OEM_DOCK_RRO_ASSET" ]]; then
-  rm -f "$WORK/oem/assets/oem-dock-glass-overlay.apk"
+  rm -f "$WORK/oem/assets/oem-dock-glass-overlay.apk" "$WORK/oem/assets/oem-dock-cockpit-overlay.apk"
 fi
 if [[ -n "$OEM_MEDIACENTER_ASSET" ]]; then
   MC_SRC="$CARDESK_DIR/oem-base/$OEM_MEDIACENTER_ASSET"
@@ -134,7 +154,6 @@ fi
 
 cp "$CARDESK_DIR/app/src/main/res/drawable/ic_cardesk.xml" "$WORK/oem/res/drawable/ic_cardesk.xml"
 cp "$CARDESK_DIR/app/src/main/res/drawable/launch_background.xml" "$WORK/oem/res/drawable/launch_background.xml"
-cp "$CARDESK_DIR/app/src/main/res/drawable-nodpi/qq_group_qr.webp" "$WORK/oem/res/drawable-nodpi/qq_group_qr.webp"
 cp "$CARDESK_DIR/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" "$WORK/oem/res/drawable-nodpi/ic_cardesk_launcher.png"
 cp "$CARDESK_DIR/app/src/main/res/drawable-nodpi"/oem_widget_preview_*.webp "$WORK/oem/res/drawable-nodpi/"
 
@@ -199,9 +218,9 @@ if generated == 0:
         )
 
 # E03 原厂页面指示器 sw720dp 为 96dp，指示点位于 y=914..924px 与卡片底边（y=913px）紧贴叠加，
-# 下移 10dp（15px@240dpi）至 y=929..939px，与卡片底边留出 16px 间距且仍在 Dock 顶边（943px）之上。
+# 下移 6dp（9px@240dpi）至 y=923..933px，精准居中于卡片底边（913px）与实心 Dock 顶边（943px）正中央（上下各 10px 呼吸距）。
 dock_dp = float(os.environ.get("OEM_DOCK_HEIGHT_DP", "91"))
-delta = 10.0
+delta = 6.0
 if abs(delta) > 1e-6:
     pi_re = re.compile(r'(<dimen name="page_indicator_margin_bottom">)([0-9.]+)dp(</dimen>)')
     for entry in sorted(os.listdir(res_dir)):
@@ -221,7 +240,7 @@ if abs(delta) > 1e-6:
         print(f"  [page-indicator] {entry}: margin_bottom 下移 {delta:g}dp (dock={dock_dp:g}dp)")
 PYEOF
 
-for key in quick_control music_lyric vehicle_status climate quick_apps clock_weather trip_energy carlink_fusion; do
+for key in quick_control music_lyric vehicle_status climate quick_apps clock_weather trip_energy; do
   cat > "$WORK/oem/res/xml/oem_widget_${key}_1x2.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
@@ -309,7 +328,6 @@ extra_perms = [
     "android.permission.BLUETOOTH",
     "android.permission.ACCESS_COARSE_LOCATION",
     "android.permission.ACCESS_FINE_LOCATION",
-    "android.permission.RECORD_AUDIO",
     "android.permission.MODIFY_AUDIO_SETTINGS",
     "android.permission.WAKE_LOCK",
     "android.permission.CHANGE_WIFI_STATE",
@@ -328,8 +346,6 @@ extra_perms = [
     "android.permission.MANAGE_USB",
     "android.permission.REBOOT",
     "android.permission.INJECT_EVENTS",
-    "android.permission.DEVICE_POWER",
-    "android.permission.MOUNT_UNMOUNT_FILESYSTEMS",
     "android.permission.SET_APPOP",
 ]
 
@@ -342,7 +358,7 @@ for perm in extra_perms:
         app_idx += 1
 
 app_el.set(A + "usesCleartextTraffic", "true")
-# E03-521 原厂 Manifest 关闭了硬件加速（android:hardwareAccelerated="false"），
+# E03 (512) 原厂 Manifest 关闭了硬件加速（android:hardwareAccelerated="false"），
 # 会导致整屏 1920x1080 壁纸/卡片/毛玻璃全部退化为 CPU 纯软件渲染而严重卡顿，统一强制开启 GPU 加速。
 app_el.set(A + "hardwareAccelerated", "true")
 
@@ -379,16 +395,6 @@ extra_components_xml = """
     </service>
 
     <service
-        android:name="com.ecarx.qq.tool.service.MusicBridgeService"
-        android:exported="true"
-        android:label="Neon"
-        android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-        <intent-filter>
-            <action android:name="android.service.notification.NotificationListenerService" />
-        </intent-filter>
-    </service>
-
-    <service
         android:name="com.cardesk.launcher.cluster.ClusterLyricsService"
         android:exported="false"
         android:label="Neon" />
@@ -413,10 +419,6 @@ extra_components_xml = """
             <action android:name="com.cardesk.launcher.action.INSTALL_COMMIT" />
         </intent-filter>
     </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.core.TaskReceiver"
-        android:exported="false" />
 
     <receiver
         android:name="com.cardesk.launcher.BootReceiver"
@@ -603,29 +605,6 @@ extra_components_xml = """
         <meta-data
             android:name="android.appwidget.provider"
             android:resource="@xml/oem_widget_amap_pip_1x2" />
-    </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemCarLinkFusionWidgetProvider1x2"
-        android:exported="true"
-        android:label="手机融合">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_carlink_fusion_1x2" />
-    </receiver>
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemCarLinkFusionWidgetProvider1x1"
-        android:exported="true"
-        android:label="手机融合">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_carlink_fusion_1x1" />
     </receiver>
 </components>
 """
@@ -883,7 +862,7 @@ screen_order_m = re.search(
 )
 screen_order_name = "updateWorkspaceScreenOrder"
 if not screen_order_m:
-    # E03（521/691）原厂 LauncherModel.smali 经过混淆（如 o00000O），通过明文日志锚点定位
+    # E03 (512) 原厂 LauncherModel.smali 经过混淆（如 o00000O），通过明文日志锚点定位
     for m_cand in re.finditer(
         r"\.method public ([A-Za-z0-9_$]+)\(Landroid/content/Context;Ljava/util/ArrayList;[^\)]*\)V(.*?)\.end method",
         lm_text,
@@ -901,18 +880,40 @@ if screen_order_m:
         arr_reg = arr_reg_m.group(1)
         new_body = re.sub(
             r"(\s*\.locals\s+\d+\n)",
-            r"\1\n    invoke-static {" + arr_reg + "}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->filterVirtualScreenIds(Ljava/util/ArrayList;)V\n",
+            r"\1\n    invoke-static {"
+            + arr_reg
+            + r"}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->filterVirtualScreenIdsCopy(Ljava/util/ArrayList;)Ljava/util/ArrayList;\n\n    move-result-object "
+            + arr_reg
+            + "\n",
             body,
             count=1,
         )
         lm_text = lm_text[: screen_order_m.start(body_idx)] + new_body + lm_text[screen_order_m.end(body_idx) :]
         with open(launcher_model_smali, "w", encoding="utf-8") as f:
             f.write(lm_text)
-        print(f"    Hooked LauncherModel.{screen_order_name} (virtual screen ids filtered, reg={arr_reg})")
+        print(f"    Hooked LauncherModel.{screen_order_name} (virtual screen ids cloned & filtered, reg={arr_reg})")
     else:
-        print(f"    WARN: {screen_order_name}: ArrayList register not found, virtual screen ids may leak into OEM DB")
+        sys.exit(f"ERROR: {screen_order_name}: ArrayList register not found in LauncherModel.smali, aborting to prevent virtual screen id leak into OEM DB")
 else:
-    print("    WARN: updateWorkspaceScreenOrder not found in LauncherModel.smali, virtual screen ids may leak into OEM DB")
+    sys.exit("ERROR: updateWorkspaceScreenOrder not found in LauncherModel.smali, aborting to prevent virtual screen id leak into OEM DB")
+
+# --- 3h. 注入 CellLayout.addViewToCellLayout / OooO0OO 父容器解绑兜底钩子，彻底杜绝编辑态 AddWidgetView 重复 addView 崩溃 ---
+cell_layout_smali = os.path.join(smali_dir, "CellLayout.smali")
+with open(cell_layout_smali, "r", encoding="utf-8") as f:
+    cl_text = f.read()
+
+cl_add_re = re.compile(
+    r"(invoke-virtual \{[vp]\d+, (p1), [vp]\d+, [vp]\d+\}, [^\n]+->addView\(Landroid/view/View;ILandroid/view/ViewGroup\$LayoutParams;\)V)"
+)
+assert cl_add_re.search(cl_text), "CellLayout addView(View, int, LayoutParams) anchor not found in CellLayout.smali"
+cl_text = cl_add_re.sub(
+    r"invoke-static {\2}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->detachViewFromParentIfNeeded(Landroid/view/View;)V\n\n    \1",
+    cl_text,
+    count=1,
+)
+with open(cell_layout_smali, "w", encoding="utf-8") as f:
+    f.write(cl_text)
+print("    Hooked CellLayout.addViewToCellLayout parent-detach safety guard")
 
 # --- 4. 更新 apktool.yml 与 AndroidManifest.xml 的 versionCode / versionName ---
 yml_path = os.path.join(oem_dir, "apktool.yml")
@@ -1010,7 +1011,7 @@ mkdir -p "$(dirname "$OUT_APK")"
 TARGET_UPPER="$(echo "$OEM_TARGET" | tr '[:lower:]' '[:upper:]')"
 FW_PART="${OEM_FIRMWARE_VER:+-${OEM_FIRMWARE_VER}}"
 RELEASE_APK="$(dirname "$OUT_APK")/LynkScape-OEM-${TARGET_UPPER}${FW_PART}-${VER_CODE}-${CHANNEL}.apk"
-cp -f "$OUT_APK" "$RELEASE_APK"
+[[ "$OUT_APK" -ef "$RELEASE_APK" ]] || cp -f "$OUT_APK" "$RELEASE_APK"
 ls -lh "$OUT_APK" "$RELEASE_APK"
 echo "DONE: $OUT_APK"
 echo "RELEASE_APK: $RELEASE_APK"

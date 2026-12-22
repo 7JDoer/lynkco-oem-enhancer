@@ -12,6 +12,7 @@ import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.net.FileDownload
 import com.cardesk.launcher.core.update.AppUpdate
 import com.cardesk.launcher.oem.OemCardEnhancer
+import com.cardesk.launcher.oem.OemMaintenance
 import com.cardesk.launcher.oem.OemPluginInstaller
 import com.cardesk.launcher.oem.OemTargetProfile
 import java.io.File
@@ -36,25 +37,11 @@ import java.util.concurrent.atomic.AtomicReference
  * ```
  * 手机浏览器 ──上传──▶ Cloudflare Worker ──▶ R2（cardesk/apks/）
  *                                              │
- * 车机 CarDesk ──GET https://file.chuxi.bid/cardesk/apks.json ──▶ 清单
- *                    └── 下载 APK ──校验──▶ 静默安装 / 系统安装器
+ * 车机 Neon ──GET https://ota.jdoer.com/apks/apks.json ──▶ 清单
+ *                    └── 下载 APK（强制 HTTPS + 64位 SHA-256 校验）──▶ 静默安装 / 系统安装器
  * ```
  *
- * **出门前在手机上上传，到车上直接装** —— 不用带 U 盘，
- * 也不用和车机连同一个局域网（车机走 4G 就行）。
- *
- * ## 和「在线更新」的关系
- *
- * 两者共用同一套基础设施：同一个 R2 bucket、同一个公开自定义域、同一套
- * 「下载 → 校验长度和 SHA-256 → 安装」链路（下载与校验见 [AppUpdate.download]，
- * 安装见 [AppUpdate.installExternal] —— 装的是别人的包，不走自更新那道包名判断）。
- * 区别只在于**清单和语义**：
- *
- * | | 在线更新 | 云端应用库 |
- * |---|---|---|
- * | 清单 | `cardesk/latest.json` | `cardesk/apks.json` |
- * | 条目 | 一个（CarDesk 自己） | 多个（任意 APK） |
- * | 版本比较 | 要比 versionCode | 不用比（列表全给你） |
+ * **仅信任单一 HTTPS 云端源（`ota.jdoer.com`）**。
  *
  * ## 线程
  *
@@ -62,38 +49,23 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object ApkStore {
 
-    /** 自建云端应用源标签（优先展示在列表最前，且插件安装器优先命中）。 */
-    const val SOURCE_SELF = "自建源"
+    /** 云端应用源标签（单一源下留空，列表不展示冗余前缀）。 */
+    const val SOURCE_SELF = ""
 
-    /** 上游原作者云端应用源标签。 */
-    const val SOURCE_UPSTREAM = "上游源"
-
-    /** 自建云端应用库域名（复用当前 OTA 自建域，默认 `ota.jdoer.com`）。 */
+    /** 云端应用库域名（默认 `ota.jdoer.com`）。 */
     val SELF_HOST: String = BuildConfig.OEM_UPDATE_HOST.trim().ifEmpty { "ota.jdoer.com" }
 
-    /** 自建云端应用清单路径（`https://ota.jdoer.com/apks/apks.json`）。 */
+    /** 云端应用清单路径（`https://ota.jdoer.com/apks/apks.json`）。 */
     const val SELF_INDEX_PATH = "apks/apks.json"
 
-    /** 自建清单完整地址。 */
+    /** 清单完整地址。 */
     val SELF_INDEX_URL: String = "https://$SELF_HOST/$SELF_INDEX_PATH"
 
-    /** 自建域名根。 */
+    /** 域名根。 */
     val SELF_ROOT_URL: String = "https://$SELF_HOST/"
 
-    /** 上游原作者云端应用库的域名（自定义域，走 Cloudflare CDN）。 */
-    const val HOST = "file.chuxi.bid"
-
-    /** 上游清单的路径（R2 对象 key）。 */
-    const val INDEX_PATH = "cardesk/apks.json"
-
-    /** 上游清单的完整地址。 */
-    const val INDEX_URL = "https://$HOST/$INDEX_PATH"
-
-    /** 上游域名根（清单里写相对 key 时按它拼开）。 */
-    const val ROOT_URL = "https://$HOST/"
-
-    /** 设置页展示用的双源摘要。 */
-    val SOURCES_SUMMARY: String = "自建 $SELF_HOST（优先） · 上游 $HOST"
+    /** 设置页展示用的下载源摘要。 */
+    val SOURCES_SUMMARY: String = "$SELF_HOST（HTTPS + SHA-256 强校验）"
 
     private data class SourceDef(
         val label: String,
@@ -102,10 +74,19 @@ object ApkStore {
         val treat404AsEmpty: Boolean,
     )
 
-    private val SOURCES: List<SourceDef> = listOf(
-        SourceDef(SOURCE_SELF, SELF_INDEX_URL, SELF_ROOT_URL, treat404AsEmpty = true),
-        SourceDef(SOURCE_UPSTREAM, INDEX_URL, ROOT_URL, treat404AsEmpty = false),
+    private val SELF_SOURCE = SourceDef(
+        label = SOURCE_SELF,
+        indexUrl = SELF_INDEX_URL,
+        rootUrl = SELF_ROOT_URL,
+        treat404AsEmpty = true,
     )
+
+    internal fun isValidSha256Hex(raw: String): Boolean {
+        val s = raw.trim()
+        return s.length == 64 && s.all { ch ->
+            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+        }
+    }
 
     /**
      * 判断云端应用条目是否适配领克 E03，严格过滤 820A / 753 专用包：
@@ -132,58 +113,10 @@ object ApkStore {
     }
 
     /**
-     * 并行拉取双源云端应用清单（阻塞）：**自建源（`ota.jdoer.com`）排在最前，上游原作者源（`file.chuxi.bid`）紧随其后**。
-     *
-     * 容错策略：
-     * - 任一源拉取成功即返回合并结果，不因另一源临时抖动或尚未上传包而阻断整个列表；
-     * - 仅当全部源均网络失败时才返回 [FetchResult.Failed]。
+     * 拉取云端应用清单（阻塞）：仅请求 `ota.jdoer.com`，不再连接任何第三方源。
      */
     fun fetchIndex(context: Context, timeoutMs: Int = 10_000): FetchResult {
-        val results = Array<AtomicReference<FetchResult?>>(SOURCES.size) { AtomicReference(null) }
-        val latch = CountDownLatch(SOURCES.size)
-        SOURCES.forEachIndexed { idx, src ->
-            Thread({
-                try {
-                    results[idx].set(fetchSingleSource(src, timeoutMs))
-                } finally {
-                    latch.countDown()
-                }
-            }, "cardesk-apkstore-$idx").start()
-        }
-        runCatching { latch.await((timeoutMs + 2_000).toLong(), TimeUnit.MILLISECONDS) }
-
-        val mergedItems = ArrayList<ApkEntry>()
-        var latestUpdatedAt = ""
-        var anyOk = false
-        val errors = ArrayList<String>()
-
-        SOURCES.forEachIndexed { idx, src ->
-            when (val r = results[idx].get()) {
-                is FetchResult.Ok -> {
-                    anyOk = true
-                    mergedItems.addAll(r.index.items)
-                    if (r.index.updatedAt > latestUpdatedAt) {
-                        latestUpdatedAt = r.index.updatedAt
-                    }
-                }
-                is FetchResult.Failed -> errors.add("${src.label}:${r.reason}")
-                null -> errors.add("${src.label}:超时")
-            }
-        }
-
-        return if (anyOk) {
-            Logx.i(
-                LogTags.APK_STORE, "云端应用双源清单已拉取",
-                "total" to mergedItems.size,
-                "selfCount" to mergedItems.count { it.sourceLabel == SOURCE_SELF },
-                "upstreamCount" to mergedItems.count { it.sourceLabel == SOURCE_UPSTREAM },
-                "updatedAt" to latestUpdatedAt,
-                "partialErrors" to errors.joinToString(";"),
-            )
-            FetchResult.Ok(ApkIndex(latestUpdatedAt, mergedItems))
-        } else {
-            FetchResult.Failed(errors.joinToString("；").ifBlank { "网络异常" })
-        }
+        return fetchSingleSource(SELF_SOURCE, timeoutMs)
     }
 
     private fun fetchSingleSource(src: SourceDef, timeoutMs: Int): FetchResult {
@@ -220,8 +153,10 @@ object ApkStore {
     /**
      * 下载一个 APK（阻塞）。
      *
-     * 走 [FileDownload]：下载完校验**长度**和 **SHA-256**（清单给了才校验），
-     * 对不上就删掉半成品、判失败 —— 车机装一个残缺的 APK 比不装更糟。
+     * 强制安全边界：
+     * 1. 仅允许 `https://` 下载地址，拒绝一切明文 `http://`；
+     * 2. 清单必须提供合法的 64 位十六进制 **SHA-256** 摘要，缺失或格式非法直接拒装；
+     * 3. 下载完经 [FileDownload] 强校验字节长度与 SHA-256，不匹配立即删除半成品。
      */
     fun download(
         context: Context,
@@ -229,19 +164,29 @@ object ApkStore {
         onProgress: (Int) -> Unit = {},
         onDetail: (Long, Long, Long) -> Unit = { _, _, _ -> },
     ): File? {
+        val rawUrl = entry.url.trim()
+        if (!rawUrl.startsWith("https://")) {
+            Logx.w(LogTags.APK_STORE, "云端应用下载拦截：仅允许 HTTPS 地址", "file" to entry.file, "url" to rawUrl)
+            return null
+        }
+        val sha = entry.sha256.trim().lowercase(java.util.Locale.ROOT)
+        if (!isValidSha256Hex(sha)) {
+            Logx.w(LogTags.APK_STORE, "云端应用下载拦截：缺少合法的 64 位 SHA-256 摘要", "file" to entry.file)
+            return null
+        }
         // 文件名来自清单（外部数据）—— 只取最后一段，别让它带路径
         val fileName = entry.file.substringAfterLast('/').ifBlank { "app.apk" }
         val target = File(File(context.cacheDir, "apkstore"), fileName)
-        val downloadUrl = if (entry.sha256.isNotBlank() && '?' !in entry.url) {
-            "${entry.url}?sha=${entry.sha256.take(8)}"
+        val downloadUrl = if ('?' !in rawUrl) {
+            "$rawUrl?sha=${sha.take(8)}"
         } else {
-            entry.url
+            rawUrl
         }
         val result = FileDownload.download(
             url = downloadUrl,
             target = target,
             expectSize = entry.size,
-            expectSha256 = entry.sha256,
+            expectSha256 = sha,
             onProgress = onProgress,
             onDetail = onDetail,
         )
@@ -276,18 +221,33 @@ object ApkStore {
      * [AppUpdate.installExternal] 只去掉这道**业务**判断，
      * 「文件是否是个能解析的 APK」仍然会查。
      */
-    fun install(context: Context, apk: File): AppUpdate.InstallResult =
-        AppUpdate.installExternal(context, apk)
+    fun install(context: Context, apk: File): AppUpdate.InstallResult {
+        val appCtx = context.applicationContext
+        val archivePkg = runCatching {
+            appCtx.packageManager.getPackageArchiveInfo(apk.absolutePath, 0)?.packageName
+        }.getOrNull()
+        val res = AppUpdate.installExternal(appCtx, apk, allowDowngrade = true)
+        if (res == AppUpdate.InstallResult.Silent &&
+            (archivePkg == OemMaintenance.XIAOKAGUI_PKG || archivePkg == "ecarx.xsf.mediacenter")
+        ) {
+            runCatching { Thread.sleep(600L) }
+            OemPluginInstaller.reloadProcessSafely(appCtx, archivePkg)
+        }
+        return res
+    }
 
-    /** 云端应用条目的真实车机安装与卸载能力状态。 */
+    /** 云端应用条目的真实车机安装、版本对比与卸载能力状态。 */
     data class CloudAppInstallState(
         val installed: Boolean,
+        val hasUpdate: Boolean = false,
         val canUninstall: Boolean,
         val isSystemUpdate: Boolean,
         val packageName: String?,
+        val installedVersionCode: Long = 0L,
     )
 
     private val KNOWN_RRO_PACKAGES = listOf(
+        "com.cardesk.oemdock.cockpit.overlay",
         "com.cardesk.oemdock.glass.overlay.e03",
         "com.cardesk.oemdock.glass.overlay",
     )
@@ -310,7 +270,6 @@ object ApkStore {
             hay.contains("mediacenter") -> "ecarx.xsf.mediacenter"
             hay.contains("amap") || hay.contains("高德") -> "com.autonavi.amapauto"
             hay.contains("qqmusiccar") || hay.contains("qq音乐") -> "com.tencent.qqmusiccar"
-            hay.contains("kugou") || hay.contains("酷狗") -> "com.kugou.android.auto"
             hay.contains("kuwo") || hay.contains("酷我") ->
                 if (isPackageInstalled(appCtx, "cn.kuwo.kwmusiccarclone")) "cn.kuwo.kwmusiccarclone" else "cn.kuwo.kwmusiccar"
             hay.contains("netease") || hay.contains("cloudmusic") || hay.contains("网易云") -> "com.netease.cloudmusic.iot"
@@ -320,42 +279,56 @@ object ApkStore {
         }
     }
 
-    /** 检测云端条目当前在车机上的真实安装与可卸载状态。 */
+    /** 检测云端条目当前在车机上的真实安装、是否有新版本可更新与可卸载状态。 */
     fun inspectInstalledState(context: Context, entry: ApkEntry): CloudAppInstallState {
         val appCtx = context.applicationContext
         val prefs = Prefs(appCtx)
         val pkg = resolvePackageName(appCtx, entry)
         if (pkg != null) {
-            val appInfo = runCatching { appCtx.packageManager.getApplicationInfo(pkg, 0) }.getOrNull()
+            val pkgInfo = runCatching { appCtx.packageManager.getPackageInfo(pkg, 0) }.getOrNull()
+            val appInfo = pkgInfo?.applicationInfo
             if (appInfo == null) {
                 if (prefs.isCloudInstalled(entry.sha256, entry.file)) {
                     prefs.clearCloudInstalled(entry.sha256, entry.file)
                 }
                 return CloudAppInstallState(installed = false, canUninstall = false, isSystemUpdate = false, packageName = pkg)
             }
+            @Suppress("DEPRECATION")
+            val installedVer = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                pkgInfo.longVersionCode
+            } else {
+                pkgInfo.versionCode.toLong()
+            }
             val isSys = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val isUpdatedSys = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-            return if (isSys) {
-                if (!isUpdatedSys && prefs.isCloudInstalled(entry.sha256, entry.file)) {
-                    prefs.clearCloudInstalled(entry.sha256, entry.file)
-                }
-                CloudAppInstallState(
-                    installed = isUpdatedSys,
-                    canUninstall = isUpdatedSys,
-                    isSystemUpdate = isUpdatedSys,
-                    packageName = pkg,
-                )
-            } else {
-                CloudAppInstallState(
-                    installed = true,
-                    canUninstall = true,
-                    isSystemUpdate = false,
-                    packageName = pkg,
-                )
+            val isInstalled = if (isSys) isUpdatedSys else true
+            if (isSys && !isUpdatedSys && prefs.isCloudInstalled(entry.sha256, entry.file)) {
+                prefs.clearCloudInstalled(entry.sha256, entry.file)
             }
+            val hasNewerVersion = isInstalled && when {
+                entry.versionCode > 0L && installedVer > 0L ->
+                    entry.versionCode > installedVer ||
+                        (entry.versionCode == installedVer &&
+                            entry.sha256.isNotBlank() &&
+                            prefs.hasCloudPackageRecord(pkg) &&
+                            !prefs.isCloudInstalled(entry.sha256, entry.file))
+                else ->
+                    entry.sha256.isNotBlank() &&
+                        prefs.hasCloudPackageRecord(pkg) &&
+                        !prefs.isCloudInstalled(entry.sha256, entry.file)
+            }
+            return CloudAppInstallState(
+                installed = isInstalled,
+                hasUpdate = hasNewerVersion,
+                canUninstall = isInstalled,
+                isSystemUpdate = isSys && isUpdatedSys,
+                packageName = pkg,
+                installedVersionCode = installedVer,
+            )
         }
         return CloudAppInstallState(
             installed = prefs.isCloudInstalled(entry.sha256, entry.file),
+            hasUpdate = false,
             canUninstall = false,
             isSystemUpdate = false,
             packageName = null,
@@ -381,6 +354,8 @@ object ApkStore {
                 val isRro = pkg in KNOWN_RRO_PACKAGES || pkg == OemTargetProfile.dockRroPkg
                 if (isRro) {
                     OemPluginInstaller.disableOverlay(pkg)
+                } else if (pkg == OemMaintenance.XIAOKAGUI_PKG) {
+                    OemMaintenance.prepareXiaokaAiForUninstall(appCtx)
                 }
                 val ok = SystemOps.uninstallPackage(appCtx, pkg)
                 if (!ok) {
@@ -393,7 +368,10 @@ object ApkStore {
                 } else if (pkg == "ecarx.xsf.mediacenter" || pkg == "com.ecarx.xiaokagui") {
                     OemPluginInstaller.reloadProcessSafely(appCtx, pkg)
                 }
-                Prefs(appCtx).clearCloudInstalled(entry.sha256, entry.file)
+                Prefs(appCtx).apply {
+                    clearCloudInstalled(entry.sha256, entry.file)
+                    clearCloudPackageRecords(pkg)
+                }
                 val actionLabel = if (state.isSystemUpdate) "已退回原厂版本" else "已卸载"
                 Logx.i(LogTags.APK_STORE, "云端应用卸载完成", "pkg" to pkg, "systemUpdate" to state.isSystemUpdate)
                 main.post { onFinished(true, "${entry.name.ifBlank { pkg }}：$actionLabel") }

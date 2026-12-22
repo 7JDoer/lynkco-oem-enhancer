@@ -49,7 +49,6 @@ object MediaSources {
     val LIST: List<Source> = listOf(
         Source("qq", "QQ音乐", 0xFF31C27C.toInt()),
         Source("netease", "网易云音乐", 0xFFE6393F.toInt()),
-        Source("kugou", "酷狗音乐", 0xFFFF6A3D.toInt()),
         Source("kuwo", "酷我音乐", 0xFFFFB020.toInt()),
         Source("soda", "汽水音乐", 0xFF00B8D9.toInt()),
         Source("jimu", "积木音乐", 0xFFEBC26C.toInt()),
@@ -81,7 +80,6 @@ object MediaSources {
     private val FIXED_CANDIDATES: Map<String, List<String>> = mapOf(
         "qq" to listOf("com.tencent.qqmusiccar"),
         "netease" to listOf("com.netease.cloudmusic.iot"),
-        "kugou" to listOf("com.kugou.android.auto"),
         "kuwo" to listOf("cn.kuwo.kwmusiccarclone", "cn.kuwo.kwmusiccar"),
         "soda" to listOf("com.luna.music.car"),
         "jimu" to listOf(JimuMediaSource.PACKAGE),
@@ -91,7 +89,6 @@ object MediaSources {
     val PRIMARY_PACKAGES: Map<String, String> = linkedMapOf(
         "qq" to "com.tencent.qqmusiccar",
         "netease" to "com.netease.cloudmusic.iot",
-        "kugou" to "com.kugou.android.auto",
         "kuwo" to "cn.kuwo.kwmusiccar",
         "soda" to "com.luna.music.car",
         "jimu" to JimuMediaSource.PACKAGE,
@@ -112,7 +109,6 @@ object MediaSources {
     val DEFAULT_MUSIC_PACKAGES: List<String> = listOf(
         "com.tencent.qqmusiccar",
         "com.tencent.wecarflow",
-        "com.kugou.android.auto",
         "cn.kuwo.kwmusiccar",
         "cn.kuwo.kwmusiccarclone",
         "com.netease.cloudmusic.iot",
@@ -166,7 +162,6 @@ object MediaSources {
     fun packageCandidates(label: String): List<String> = when {
         label.startsWith("QQ") -> FIXED_CANDIDATES.getValue("qq")
         label.startsWith("网易") -> FIXED_CANDIDATES.getValue("netease")
-        label.startsWith("酷狗") -> FIXED_CANDIDATES.getValue("kugou")
         label.startsWith("酷我") -> FIXED_CANDIDATES.getValue("kuwo")
         label.startsWith("汽水") -> FIXED_CANDIDATES.getValue("soda")
         label.startsWith("积木") -> FIXED_CANDIDATES.getValue("jimu")
@@ -219,13 +214,12 @@ object MediaSources {
     /**
      * 该来源取**真实 App 图标**时的候选包（按序取第一个已安装的）。
      *
-     * 只有「有对应 App」的来源才有：QQ / 网易云 / 酷狗 / 酷我 / 汽水 / 多媒体。
+     * 只有「有对应 App」的来源才有：QQ / 网易云 / 酷我 / 汽水 / 多媒体。
      * 蓝牙、USB、通用音乐没有对应 App —— 它们用自绘符号。
      */
     fun iconPackageCandidates(sourceId: String): List<String> = when (sourceId) {
         "qq" -> FIXED_CANDIDATES.getValue("qq")
         "netease" -> FIXED_CANDIDATES.getValue("netease")
-        "kugou" -> FIXED_CANDIDATES.getValue("kugou")
         "kuwo" -> FIXED_CANDIDATES.getValue("kuwo")
         "soda" -> FIXED_CANDIDATES.getValue("soda")
         "jimu" -> FIXED_CANDIDATES.getValue("jimu")
@@ -282,12 +276,12 @@ object MediaSources {
             when {
                 lower.contains("qqmusic") -> "QQ音乐"
                 lower.contains("netease") || lower.contains("cloudmusic") -> "网易云音乐"
-                lower.contains("kugou") -> "酷狗音乐"
                 lower.contains("kuwo") -> "酷我音乐"
                 lower.contains("luna") || lower.contains("qishui") || lower.contains("soda") -> "汽水音乐"
                 lower.contains("jimu") -> "积木音乐"
                 lower.contains("wecarflow") || lower.contains("ecarx.multimedia") -> "多媒体"
                 lower.contains("bluetooth") || lower.contains("btmusic") -> "蓝牙音乐"
+                lower.contains("diplay") || lower.contains("xcertplay") -> "CarPlay"
                 lower.contains("usb") || lower.contains("localmusic") -> "USB音乐"
                 else -> GENERIC_LABEL
             }
@@ -306,7 +300,6 @@ object MediaSources {
             when {
                 lower.contains("qqmusic") -> "qq"
                 lower.contains("netease") || lower.contains("cloudmusic") -> "netease"
-                lower.contains("kugou") -> "kugou"
                 lower.contains("kuwo") -> "kuwo"
                 lower.contains("luna") || lower.contains("qishui") || lower.contains("soda") -> "soda"
                 lower.contains("jimu") -> "jimu"

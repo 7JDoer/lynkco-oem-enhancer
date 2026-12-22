@@ -430,41 +430,26 @@ object CarSignalMath {
         return best
     }
 
-    /** `car_signal` 挡位信号（`29693`）映射：`1`=D、`2`=R、`3`=N、`0/4`=P。 */
+    /** `car_signal` 挡位信号（`29693`）映射：`1`=D、`2`=R、`0/3/4`=P（已精简去掉 N 挡显示）。 */
     fun gearFromSignal(raw: Int?): Char? = when (raw) {
         1 -> 'D'
         2 -> 'R'
-        3 -> 'N'
-        0, 4 -> 'P'
+        0, 3, 4 -> 'P'
         else -> null
     }
 
     /**
-     * E03/CMA 车机挡位融合判定（`GearIndcn` + `DrvrDesDir` + `EpbLampReq` + 车速/溜车状态）。
+     * E03 车机极简 `P / R / D` 挡位判定（`GearIndcn` + `DrvrDesDir`）。
      *
-     * ## 为什么必须做多信号融合（E03 `car_service` 固件底层限制）
-     * 经实车反编译 `ecarx.car.jar` / `ecarx.adaptapi.jar` 与 `dumpsys car_service` 核实：
-     * 1. E03 网关未向车机透传变速箱 P 挡锁止信号（`TrsmPosn3` / `TrsmParkLock1` / `SnsrPark2` 均不在 `car_service` 中）；
-     * 2. 标准 Android VHAL `0x11400400 (GEAR_SELECTION)` 常年处于 `status=2 (UNAVAILABLE)` 死值；
-     * 3. 车机可见的 `GearIndcn` (`0x743B`) 无 P 挡枚举（仅 `0=NoIndcn, 1..13=前进档, 14=Neut, 15=Rvs`），
-     *    `DrvrDesDir` (`0x73FD`) 也无 P 挡枚举（仅 `0=Undefd, 1=Fwd, 2=Rvs, 3=Neut`），
-     *    实车在 P 与 N 挡时往往同时报 `GearIndcn=0` 且 `DrvrDesDir=3`。
-     *
-     * ## 融合规则
-     * 1. 明确的前进/倒挡优先：`GearIndcn in 1..13` 或 `DrvrDesDir == 1` → `D`；`GearIndcn == 15` 或 `DrvrDesDir == 2` → `R`；
-     * 2. 明确空挡枚举：`GearIndcn == 14 (Neut)` → `N`；
-     * 3. 进入 P/N 重叠区（`GearIndcn == 0` 或 `DrvrDesDir == 3`）：
-     *    - 若车辆正在移动/滑行（`vehSpdLgtSafe > 10` 或 `vehMtnStSafe in 4..7`），物理上不可能是 P 挡 → `N`；
-     *    - 否则依据电子手刹灯 `EpbLampReq`（`EpbLampReqType1`：`0=On` 驻车制动拉起、`1=Off` 驻车制动释放）：
-     *      领克 03 挂 P 挡自动拉起电子手刹（`0=On` → `P`），挂 N 挡默认释放电子手刹（`1=Off` → `N`）。
-     *    - 若 `epbLampReq` 缺失或处于闪烁态，则 `GearIndcn == 0` 兜底 `P`，否则 `N`。
+     * E03 网关未向车机透传独立的变速箱 P 挡锁止信号（`P` 与 `N` 在车机侧同为 `GearIndcn=0`、`DrvrDesDir=3`），
+     * 桌面车况屏顺应硬件边界直接精简为 `P / R / D` 三挡显示，仅依赖 100% 硬件直出的前进/倒车寄存器，零启发式误判：
+     * - `GearIndcn in 1..13` 或 `DrvrDesDir == 1` → `D`
+     * - `GearIndcn == 15` 或 `DrvrDesDir == 2` → `R`
+     * - `GearIndcn == 0 / 14` 或 `DrvrDesDir == 3` → `P`
      */
     fun resolveE03Gear(
         gearIndcn: Int?,
         drvrDesDir: Int?,
-        epbLampReq: Int?,
-        vehSpdLgtSafe: Int?,
-        vehMtnStSafe: Int?,
     ): Char? {
         when (gearIndcn) {
             in 1..13 -> return 'D'
@@ -474,16 +459,8 @@ object CarSignalMath {
             1 -> return 'D'
             2 -> return 'R'
         }
-        if (gearIndcn == 14) return 'N'
-        if (gearIndcn == 0 || drvrDesDir == 3) {
-            val moving = (vehSpdLgtSafe != null && vehSpdLgtSafe > 10) ||
-                (vehMtnStSafe != null && vehMtnStSafe in 4..7)
-            if (moving) return 'N'
-            return when (epbLampReq) {
-                1 -> 'N'
-                0 -> 'P'
-                else -> if (gearIndcn == 0) 'P' else 'N'
-            }
+        if (gearIndcn == 0 || gearIndcn == 14 || drvrDesDir == 3) {
+            return 'P'
         }
         return null
     }
@@ -519,7 +496,7 @@ object CarSignalMath {
     /**
      * 将 E03/CMA 仪表盘广播的 `CarSignalManager.getFuCnsAvg()` 原始整数换算为 **L/100km**。
      *
-     * 口径依据（E03 691/512 `ecarx.car.jar` + 实车 `VehicleHal` 帧验证）：
+     * 口径依据（E03 512 `ecarx.car.jar` + 实车 `VehicleHal` 帧验证）：
      * - `FuCnsAvg` (`0x7356` / `29526`) 与 `DstToEmpty` / `FuLvlIndcdVal` 同属 DIM 仪表盘广播帧；
      * - 返回值为无符号定点数（CMA 仪表表显保留 1 位小数，通常分辨率 0.1，例如 `89 -> 8.9 L/100km`；
      *   部分固件分辨率 0.01，例如 `890 -> 8.90 L/100km`）；
@@ -557,6 +534,275 @@ object CarSignalMath {
         if (raw.isNaN() || raw == Float.MIN_VALUE) return null
         val t = Math.round(raw)
         return if (t in -40..80) t else null
+    }
+
+    /**
+     * 将 E03/CMA `CarSignalManager.getAmbTIndcd()`（`0x7351`）原始整型解码为摄氏度（`Float`）。
+     *
+     * - 质量因子 `AmbTIndcdQf`（`0x7352`，`GenQf1`）：`0=Undef, 1=TmpUndef, 2=NotWithinSpcn, 3=AccurData`；
+     *   当 `qf in 0..1` 且原始值为 `0` 或常见无符号满量程哨兵值（`255/511/1023/2047/4095/65535`）时判为未就绪；
+     * - 物理量编码分段识别（互不重叠）：
+     *   1. `800..1800`：Volvo SPA/CMA AUTOSAR 11/12-bit 定点（`factor = 0.1, offset = -100.0`，如 `1070 -> 7.0°C`）；
+     *   2. `240..799`：10-bit 定点（`factor = 0.1, offset = -40.0`，如 `470 -> 7.0°C`）；
+     *   3. `66..210`：8-bit 半度定点（`factor = 0.5, offset = -40.0`，如 `94 -> 7.0°C`）；
+     *   4. `-45..65`：已换算有符号整度（当 `raw == 0` 且 `qf` 非有效态 `2/3` 时按未就绪过滤）；
+     * - 单位枚举 `AmbTIndcdUnit`（`0x7353`）：`0=Celsius`、`1=Fahrenheit`（自动转摄氏度）。
+     */
+    fun normalizeAmbTIndcd(raw: Int, qf: Int?, unit: Int?): Float? {
+        if (raw == Int.MIN_VALUE || raw == Int.MAX_VALUE) return null
+        if (raw == 255 || raw == 511 || raw == 1023 || raw == 2047 || raw == 4095 || raw == 65535) {
+            return null
+        }
+        val qfValid = qf == 2 || qf == 3
+        if (qf != null && qf in 0..1 && !qfValid) {
+            return null
+        }
+        val decoded = when {
+            raw in 800..1800 -> raw * 0.1f - 100.0f
+            raw in 240..799 -> raw * 0.1f - 40.0f
+            raw in 66..210 -> raw * 0.5f - 40.0f
+            raw in -45..65 -> {
+                if (raw == 0 && !qfValid) return null
+                raw.toFloat()
+            }
+            else -> return null
+        }
+        val celsius = if (unit == 1) {
+            (decoded - 32.0f) * 5.0f / 9.0f
+        } else {
+            decoded
+        }
+        return if (!celsius.isNaN() && !celsius.isInfinite() && celsius in -45.0f..70.0f) {
+            Math.round(celsius * 10.0f) / 10.0f
+        } else {
+            null
+        }
+    }
+
+    /** E03 仪表盘 `行程2` 全程油耗还原结果（用于与 DIM 仪表表显 `ø L/100km` 对齐及诊断输出）。 */
+    data class ClusterFuelReconstruction(
+        val avgL100: Double,
+        val totalLiters: Double,
+        val effectiveKm: Double,
+        val bucketedKm: Double,
+        val bucketedLiters: Double,
+        val tailKm: Double,
+        val tailLiters: Double,
+        val idleHours: Double,
+        val idleLiters: Double,
+        val mode: String,
+    )
+
+    /** 城市/混合路况行驶态参考均速（km/h）：高于该均速视为畅通巡航（零怠速补偿），低于该均速按驻车时长补算红绿灯怠速燃油。 */
+    private const val CLUSTER_FUEL_ROLLING_REF_KMH = 36.5
+
+    /** 领克 03（CMA 2.0TD/1.5TD）热车驻车怠速瞬时油耗（L/h，与实车仪表 P 挡表显 `0.6 l/h` 一致）。 */
+    private const val CLUSTER_FUEL_IDLE_L_PER_HOUR = 0.60
+
+    /**
+     * 融合 `PA_TS_fuelStats100`（5km×20 桶）+ `PA_TS_fuelStats10`（0.5km×20 桶）+ 未满 0.5km 尾段 + 红绿灯驻车怠速燃油，
+     * 还原与 E03 仪表盘 `行程2` 一致的全行程表显平均油耗（L/100km）。
+     *
+     * ## 根因说明（实车 27.8km 全程日志核验）
+     * 1. `PA_TS_TripAverageConsumption` 仅等于 `PA_TS_fuelStats10` 20 个 0.5km 桶的算术均值（即**最近 10km 滚动窗口**），
+     *    超过 10km 后会丢弃前段城市拥堵油耗（如实车 27.8km 时仅算 17.5~27.5km 高架段得 `7.55`，而仪表全程为 `8.4`）；
+     * 2. `AvgEnergyInfoManager` 把未填满的 `0.0` 空桶一并除以 `20.0f`（且漏加 `data2`），导致 `<100km` 时算出 `1.61 L/100km`；
+     * 3. `PA_TS_fuelStats*` 的 `formatValue` 记录了当前行程已完成的桶序号（`N10 = floor(tripKm / 0.5)`，`N100 = floor(tripKm / 5.0)`），
+     *    且距离直方图仅累加行驶态里程脉冲燃油，不含红绿灯/车库驻车（`speed = 0`，仪表瞬时 `0.6 l/h`）烧掉的怠速燃油。
+     */
+    fun reconstructE03ClusterTripFuel(
+        tripKm: Double?,
+        tripDurationSec: Int?,
+        stats10Buckets: FloatArray?,
+        stats10Count: Int?,
+        stats100Buckets: FloatArray?,
+        stats100Count: Int?,
+        fallbackTripAvgL100: Double?,
+    ): ClusterFuelReconstruction? {
+        val cleanTripKm = tripKm?.takeIf { !it.isNaN() && !it.isInfinite() && it > 0.05 }
+        val s10 = stats10Buckets?.takeIf { it.size >= 20 }
+        val s100 = stats100Buckets?.takeIf { it.size >= 20 }
+        val n10Raw = stats10Count?.takeIf { it in 0..20_000 }
+        val n100Raw = stats100Count?.takeIf { it in 0..2_000 }
+
+        var bucketedKm = 0.0
+        var bucketedLiters = 0.0
+        var tailRateL100 = 0.0
+        var mode = ""
+
+        fun isValidBucket(v: Float): Boolean = !v.isNaN() && !v.isInfinite() && v > 0.05f && v < 60.0f
+
+        fun latestTailRateFrom10(limitIndexExclusive: Int): Double {
+            if (s10 == null) return 0.0
+            var sum = 0.0
+            var cnt = 0
+            for (i in (limitIndexExclusive - 1).coerceAtMost(19) downTo 0) {
+                val v = s10[i]
+                if (isValidBucket(v)) {
+                    sum += v.toDouble()
+                    cnt++
+                    if (cnt >= 3) break
+                }
+            }
+            return if (cnt > 0) sum / cnt else 0.0
+        }
+
+        val inferredN100 = when {
+            n100Raw != null && n100Raw > 0 -> n100Raw
+            cleanTripKm != null && cleanTripKm >= 5.0 -> (cleanTripKm / 5.0).toInt()
+            else -> 0
+        }
+        val inferredN10 = when {
+            n10Raw != null && n10Raw > 0 -> n10Raw
+            cleanTripKm != null && cleanTripKm >= 0.5 -> (cleanTripKm / 0.5).toInt()
+            else -> 0
+        }
+
+        // 分支 A：行程 > 10km（优先使用 fuelStats100 前段 5km 桶 + fuelStats10 尾部余数 0.5km 桶无重叠拼接）
+        if (s100 != null && (inferredN10 > 20 || (inferredN100 >= 2 && (cleanTripKm == null || cleanTripKm > 10.0)))) {
+            val active100 = inferredN100.coerceIn(1, 20)
+            var cnt100 = 0
+            var sum100 = 0.0
+            for (i in 0 until active100) {
+                val v = s100[i]
+                if (isValidBucket(v)) {
+                    sum100 += v.toDouble()
+                    cnt100++
+                }
+            }
+            if (cnt100 > 0) {
+                bucketedKm += cnt100 * 5.0
+                bucketedLiters += sum100 * 5.0 / 100.0
+                mode = if (inferredN100 <= 20) "full100(${cnt100}x5km)" else "win100(20x5km)"
+
+                val rem10 = when {
+                    n10Raw != null && n100Raw != null && n10Raw >= n100Raw * 10 ->
+                        (n10Raw - n100Raw * 10).coerceIn(0, 19)
+                    cleanTripKm != null ->
+                        (((cleanTripKm - inferredN100 * 5.0).coerceAtLeast(0.0)) / 0.5).toInt().coerceIn(0, 19)
+                    else -> 0
+                }
+                if (s10 != null && rem10 > 0) {
+                    // N10 > 20 时 fuelStats10 为左移滑动队列，最新 rem10 个 0.5km 桶固定位于队尾 [20 - rem10 .. 19]
+                    val startIdx = if (inferredN10 >= 20) (20 - rem10).coerceIn(0, 19) else (inferredN10 - rem10).coerceAtLeast(0)
+                    val endExclusive = if (inferredN10 >= 20) 20 else inferredN10.coerceAtMost(20)
+                    var cntRem = 0
+                    var sumRem = 0.0
+                    for (i in startIdx until endExclusive) {
+                        val v = s10[i]
+                        if (isValidBucket(v)) {
+                            sumRem += v.toDouble()
+                            cntRem++
+                        }
+                    }
+                    if (cntRem > 0) {
+                        bucketedKm += cntRem * 0.5
+                        bucketedLiters += sumRem * 0.5 / 100.0
+                        mode += "+rem10(${cntRem}x0.5km)"
+                    }
+                }
+                tailRateL100 = latestTailRateFrom10(20)
+                    .takeIf { it > 0.0 }
+                    ?: (bucketedLiters / bucketedKm * 100.0)
+            }
+        }
+
+        // 分支 B：行程 <= 10km（或 fuelStats100 尚未生成首桶），直接积分 fuelStats10 的有效 0.5km 桶
+        if (bucketedKm <= 0.0 && s10 != null && inferredN10 > 0) {
+            val active10 = inferredN10.coerceIn(1, 20)
+            var cnt10 = 0
+            var sum10 = 0.0
+            for (i in 0 until active10) {
+                val v = s10[i]
+                if (isValidBucket(v)) {
+                    sum10 += v.toDouble()
+                    cnt10++
+                }
+            }
+            if (cnt10 > 0) {
+                bucketedKm = cnt10 * 0.5
+                bucketedLiters = sum10 * 0.5 / 100.0
+                tailRateL100 = latestTailRateFrom10(active10)
+                    .takeIf { it > 0.0 }
+                    ?: (bucketedLiters / bucketedKm * 100.0)
+                mode = if (inferredN10 <= 20) "short10(${cnt10}x0.5km)" else "win10(20x0.5km)"
+            }
+        }
+
+        // 分支 C：刚清零行程 < 0.5km 尚未产出任何桶时，退回 PA_TS_TripAverageConsumption
+        if (bucketedKm <= 0.0) {
+            val fb = fallbackTripAvgL100?.takeIf { !it.isNaN() && !it.isInfinite() && it in 1.0..40.0 }
+                ?: return null
+            val km = cleanTripKm ?: 0.5
+            val liters = km * fb / 100.0
+            return ClusterFuelReconstruction(
+                avgL100 = fb,
+                totalLiters = liters,
+                effectiveKm = km,
+                bucketedKm = 0.0,
+                bucketedLiters = 0.0,
+                tailKm = km,
+                tailLiters = liters,
+                idleHours = 0.0,
+                idleLiters = 0.0,
+                mode = "fallback_trip_avg",
+            )
+        }
+
+        // 计算未满 0.5km 的当前尾段（例如 27.5 -> 27.8km 的 0.30km）
+        val isSlidingOver100 = inferredN100 > 20
+        val rawTailKm = when {
+            cleanTripKm == null -> 0.0
+            !isSlidingOver100 -> (cleanTripKm - bucketedKm).coerceIn(0.0, 0.75)
+            else -> {
+                val coveredTotalKm = inferredN100 * 5.0 + (bucketedKm - 100.0).coerceAtLeast(0.0)
+                (cleanTripKm - coveredTotalKm).coerceIn(0.0, 0.75)
+            }
+        }
+        val effectiveKm = if (!isSlidingOver100 && cleanTripKm != null) {
+            maxOf(cleanTripKm, bucketedKm)
+        } else {
+            bucketedKm + rawTailKm
+        }
+        val tailLiters = rawTailKm * tailRateL100 / 100.0
+
+        // 驻车怠速燃油补偿（仅当行程均速低于畅通参考速度 36.5 km/h 时生效；高速巡航 idleHours = 0 零偏移）
+        var idleHours = 0.0
+        var idleLiters = 0.0
+        if (tripDurationSec != null && tripDurationSec > 60 && effectiveKm >= 0.5) {
+            val fullTripHours = tripDurationSec / 3600.0
+            val windowHours = if (cleanTripKm != null && cleanTripKm > effectiveKm + 0.5) {
+                fullTripHours * (effectiveKm / cleanTripKm)
+            } else {
+                fullTripHours
+            }
+            val rollingHours = effectiveKm / CLUSTER_FUEL_ROLLING_REF_KMH
+            idleHours = (windowHours - rollingHours).coerceAtLeast(0.0).coerceAtMost(windowHours * 0.70)
+            idleLiters = idleHours * CLUSTER_FUEL_IDLE_L_PER_HOUR
+        }
+
+        val totalWindowLiters = bucketedLiters + tailLiters + idleLiters
+        val avgL100 = (totalWindowLiters / effectiveKm) * 100.0
+        if (avgL100.isNaN() || avgL100.isInfinite() || avgL100 !in 1.0..40.0) {
+            return null
+        }
+        val fullTripLiters = if (cleanTripKm != null && cleanTripKm > effectiveKm) {
+            cleanTripKm * avgL100 / 100.0
+        } else {
+            totalWindowLiters
+        }
+        return ClusterFuelReconstruction(
+            avgL100 = avgL100,
+            totalLiters = fullTripLiters,
+            effectiveKm = effectiveKm,
+            bucketedKm = bucketedKm,
+            bucketedLiters = bucketedLiters,
+            tailKm = rawTailKm,
+            tailLiters = tailLiters,
+            idleHours = idleHours,
+            idleLiters = idleLiters,
+            mode = mode,
+        )
     }
 
     /**

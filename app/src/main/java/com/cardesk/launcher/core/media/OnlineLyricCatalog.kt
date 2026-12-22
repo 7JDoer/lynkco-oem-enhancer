@@ -260,10 +260,7 @@ object OnlineLyricCatalog {
                     val lrc = try {
                         item.provider.fetchLyric(c)
                     } catch (t: Throwable) {
-                        Logx.w(
-                            LogTags.MEDIA, "歌词渠道异常", t,
-                            "provider" to item.provider.name, "title" to title,
-                        )
+                        logLyricProviderError("歌词渠道取词失败", item.provider.name, title, t)
                         null
                     }
                     if (lrc == null || lrc.isEmpty) {
@@ -329,7 +326,7 @@ object OnlineLyricCatalog {
                     val ranked = provider.pick(title, artist, durationMs)
                     for (s in ranked) picked.add(Picked(provider, s))
                 } catch (t: Throwable) {
-                    Logx.w(LogTags.MEDIA, "歌词渠道异常", t, "provider" to provider.name, "title" to title)
+                    logLyricProviderError("歌词渠道搜索失败", provider.name, title, t)
                 } finally {
                     if (remaining.decrementAndGet() == 0) main.post { proceed() }
                 }
@@ -358,10 +355,28 @@ object OnlineLyricCatalog {
                         )
                         main.post { deliver(hit) }
                     } catch (t: Throwable) {
-                        Logx.w(LogTags.MEDIA, "网易直连取词异常", t, "songId" to songId)
+                        logLyricProviderError("网易直连取词失败", "netease-id", title, t)
                     }
                 }
             }
+        }
+    }
+
+    /** 网络超时/断网降噪为单行日志，避免地下车库或弱网切歌时打出 25 行堆栈刷屏。 */
+    private fun logLyricProviderError(msg: String, provider: String, title: String, t: Throwable) {
+        val isTransientNet = t is java.net.SocketTimeoutException ||
+            t is java.net.UnknownHostException ||
+            t is java.net.ConnectException ||
+            t is javax.net.ssl.SSLException ||
+            t is java.io.EOFException
+        if (isTransientNet) {
+            Logx.w(
+                LogTags.MEDIA, msg,
+                "provider" to provider, "title" to title,
+                "reason" to "${t.javaClass.simpleName}: ${t.message ?: "timeout"}",
+            )
+        } else {
+            Logx.w(LogTags.MEDIA, msg, t, "provider" to provider, "title" to title)
         }
     }
 
@@ -418,7 +433,6 @@ object OnlineLyricCatalog {
     private fun providerOrder(sourcePkg: String?): List<Provider> {
         val lower = sourcePkg?.lowercase().orEmpty()
         return when {
-            lower == "com.kugou.android.auto" -> listOf(KugouProvider, NeteaseProvider, QqProvider)
             lower == "com.tencent.qqmusiccar" ||
                 lower.contains("wecarflow") ||
                 lower.contains("aiquting") ||

@@ -353,8 +353,7 @@ object CarBodySignals {
      * 读取标准 AOSP VHAL 挡位（优先 `GEAR_SELECTION` `0x11400400`，兜底 `CURRENT_GEAR` `0x11400401`），
      * 并订阅 `GEAR_SELECTION` 事件回调实现换挡秒级刷新。
      *
-     * 实车验证（E03 691 固件）：P 挡时 `0x11400400=4`、`0x11400401=4`（标准 `VehicleGear` 位掩码：
-     * `4=P`、`2=R`、`1=N`、`8=D`、`0x10..0x2000=1..9挡`），彻底规避 `DrvrDesDir=3` 把 P 挡误报为 N 挡的问题。
+     * 注：E03 (512) 实车上标准 VHAL `0x11400400` 常年处于 `status=2 (UNAVAILABLE)`，仅作通用车型最后兜底。
      */
     fun readGearChar(): Char? {
         ensureGearCallbackSubscribed()

@@ -40,18 +40,7 @@
     <!-- 天气子系统（WeatherDesk）：需要定位权限才能取到设备位置做天气查询-->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <!--
-      氛围灯（第七十轮）：频谱采集要挂在**正在播放的音频会话**上。
-
-      - RECORD_AUDIO：Visualizer 抓**别的 App** 的输出必须要它；
-      - MODIFY_AUDIO_SETTINGS：注册 AudioManager 的播放配置监听器必须要它
-        （那是唯一能拿到「别人正在放的那个会话 id」的公开入口）。
-
-      两个都是运行时 / 特权权限：
-      - system 变体（装在 /system/priv-app + 平台签名）走 privapp 白名单；
-      - 普通安装包需要用户手动授权，拿不到时频谱状态会显示「不可用」。
-    -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- MODIFY_AUDIO_SETTINGS：注册 AudioManager 播放配置监听器使用（已移除 RECORD_AUDIO 录音权限） -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- LAN 传输：传输期保活（WakeLock + WifiLock）需要这三个权限-->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -97,7 +86,7 @@
         android:theme="@style/AppTheme" android:usesCleartextTraffic="true">
 
         <activity
-            android:name=".MainActivity"
+            android:name=".oem.OemSettingsActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|density"
             android:exported="true"
             android:launchMode="singleTask"
@@ -107,10 +96,12 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
-                <category android:name="android.intent.category.HOME" />
-                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".oem.OemKeepAliveService"
+            android:exported="false" />
 
         <service
             android:name=".core.media.MediaNotificationListener"
@@ -122,20 +113,7 @@
             </intent-filter>
         </service>
 
-        <!-- 全局 Dock 宿主（第八十七轮）：前台服务 + 常驻窗口。
-             exported=false：只由本应用（桌面 / 开机广播 / 设置页）拉起，
-             不接受外部应用绑定或 startService。 -->
-        <service
-            android:name=".core.dock.GlobalDockService"
-            android:exported="false"
-            android:label="@string/app_name" />
-
-        <!-- 仪表歌词投射（第一百三十三轮）：把歌词窗口加到**副屏**自己的
-             WindowManager 上。
-             exported=false：只由本应用（设置页 / 开机广播 / 桌面启动）拉起。
-             不用 foregroundServiceType：Android 9 上普通后台 Service 足够，
-             加前台类型反而要在清单里声明 targetSdk 对应的权限，
-             在这台 API 28 的车机上反而更容易起不来。 -->
+        <!-- 仪表歌词投射（仅开启副屏歌词开关时按需启动） -->
         <service
             android:name=".cluster.ClusterLyricsService"
             android:exported="false"

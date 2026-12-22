@@ -103,10 +103,19 @@ object EcarxSignals {
     const val SIG_DOOR_PASS_RE = 29210
     const val SIG_HOOD = 29222
     const val SIG_TRUNK = 29268
+    const val SIG_AMB_T_INDCD = 29521
+    const val SIG_AMB_T_INDCD_QF = 29522
+    const val SIG_AMB_T_INDCD_UNIT = 29523
     const val SIG_DST_TO_EMPTY = 29524
     const val SIG_FU_CNS_AVG = 29526
     const val SIG_FU_CNS_AVG_UNIT = 29527
+    const val SIG_ENG_FU_CNS = 29697
+    const val SIG_ENG_FU_CNS_FILD = 29698
     const val SIG_SCR_DST_TO_EMPTY = 29720
+
+    private const val VHAL_PROP_AMB_T_INDCD = 0x21407351
+    private const val VHAL_PROP_AMB_T_INDCD_QF = 0x21407352
+    private const val VHAL_PROP_AMB_T_INDCD_UNIT = 0x21407353
 
     private val BODY_SIGNAL_IDS = setOf(
         SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
@@ -126,19 +135,15 @@ object EcarxSignals {
     private var lastVoiceSignalDown = false
 
     /**
-     * 挡位与电子手刹信号 ID（E03 `car_signal` 通道）：
-     * - `29693` (`0x73FD`)：`DrvrDesDir`（`1=Fwd, 2=Rvs, 3=Neut`）
+     * 挡位信号 ID（E03 `car_signal` 通道，精简为 `P / R / D` 三挡显示）：
+     * - `29693` (`0x73FD`)：`DrvrDesDir`（`1=Fwd, 2=Rvs, 3=Neut/Park`）
      * - `29755` (`0x743B`)：`GearIndcn`（`0=NoIndcn, 1..13=D, 14=Neut, 15=Rvs`）
-     * - `29757` (`0x743D`)：`GearTarIndcn`（目标挡位指示，供诊断核验）
-     * - `29746` (`0x7432`)：`EpbLampReq`（`EpbLampReqType1`：`0=On` 电子手刹拉起、`1=Off` 释放，用于区分 P/N）
      */
     const val SIG_GEAR = 29693
     const val SIG_GEAR_INDCN = 29755
-    const val SIG_GEAR_TAR_INDCN = 29757
-    const val SIG_EPB_LAMP_REQ = 29746
 
     private val GEAR_SIGNAL_IDS = setOf(
-        SIG_GEAR, SIG_GEAR_INDCN, SIG_GEAR_TAR_INDCN, SIG_EPB_LAMP_REQ,
+        SIG_GEAR, SIG_GEAR_INDCN,
     )
 
     /** 同一次信号回调里最多每 [GEAR_CALLBACK_PROBE_INTERVAL_MS] 读一次挡位，避免被高频信号拖慢。 */
@@ -488,10 +493,10 @@ object EcarxSignals {
                 ?: filterCls.getMethod("add", Integer.TYPE)
             for (id in intArrayOf(
                 SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
-                SIG_HOOD, SIG_TRUNK, SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY,
+                SIG_HOOD, SIG_TRUNK, SIG_AMB_T_INDCD, SIG_AMB_T_INDCD_QF,
+                SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY,
                 SIG_FU_CNS_AVG, SIG_FU_CNS_AVG_UNIT,
-                SIG_BATTERY_VOLTAGE, SIG_GEAR, SIG_GEAR_INDCN, SIG_GEAR_TAR_INDCN,
-                SIG_EPB_LAMP_REQ, SIG_VOICE,
+                SIG_BATTERY_VOLTAGE, SIG_GEAR, SIG_GEAR_INDCN, SIG_VOICE,
             )) {
                 add.invoke(filter, id)
             }
@@ -558,10 +563,6 @@ object EcarxSignals {
             "to" to gear,
             "indcn" to (invokeNoArgInt(sm, "getGearIndcn") ?: -1),
             "dir" to (invokeNoArgInt(sm, "getDrvrDesDir") ?: -1),
-            "tar" to (invokeNoArgInt(sm, "getGearTarIndcn") ?: -1),
-            "epb" to (invokeNoArgInt(sm, "getEpbLampReq") ?: -1),
-            "mtn" to (invokeNoArgInt(sm, "getVehMtnStSafe") ?: -1),
-            "spd" to (invokeNoArgInt(sm, "getVehSpdLgtSafe") ?: -1),
         )
         onGearChanged?.invoke(gear)
     }
@@ -577,7 +578,7 @@ object EcarxSignals {
     }
 
     /**
-     * 读当前挡位（E03 融合 `GearIndcn` + `DrvrDesDir` + `EpbLampReq` + 车速/溜车状态，见 [CarSignalMath.resolveE03Gear]）。
+     * 读当前挡位（E03 极简 `P / R / D` 三挡判定，见 [CarSignalMath.resolveE03Gear]）。
      */
     fun gear(): Char? {
         val sm = signalManager ?: return null
@@ -587,42 +588,21 @@ object EcarxSignals {
     private fun readGearFromManager(sm: Any): Char? {
         val indcn = invokeNoArgInt(sm, "getGearIndcn")
         val dir = invokeNoArgInt(sm, "getDrvrDesDir")
-        val epb = invokeNoArgInt(sm, "getEpbLampReq")
-        val spdRaw = invokeNoArgInt(sm, "getVehSpdLgtSafe")
-        val mtn = invokeNoArgInt(sm, "getVehMtnStSafe")
         CarSignalMath.resolveE03Gear(
             gearIndcn = indcn,
             drvrDesDir = dir,
-            epbLampReq = epb,
-            vehSpdLgtSafe = spdRaw,
-            vehMtnStSafe = mtn,
         )?.let { return it }
         val raw = readInt(sm, SIG_GEAR) ?: return null
         return CarSignalMath.gearFromSignal(raw)
     }
 
-    /** 诊断快照用：实时输出 E03 挡位/EPB/滑行相关原始寄存器值，方便车上切换 P/N/D/R 时逐项核验。 */
+    /** 诊断快照用：实时输出 E03 挡位原始寄存器值与 `P / R / D` 判定结果。 */
     fun gearDebugSnapshot(): String {
         val sm = signalManager ?: return "car_signal 未就绪"
         val indcn = invokeNoArgInt(sm, "getGearIndcn")
         val dir = invokeNoArgInt(sm, "getDrvrDesDir")
-        val tar = invokeNoArgInt(sm, "getGearTarIndcn")
-        val epb = invokeNoArgInt(sm, "getEpbLampReq")
-        val epbCntr = invokeNoArgInt(sm, "getEpbLampReqCntr")
-        val mtn = invokeNoArgInt(sm, "getVehMtnStSafe")
-        val spd = invokeNoArgInt(sm, "getVehSpdLgtSafe")
-        val usg = invokeNoArgInt(sm, "getUsgModSts")
-        val epbLabel = when (epb) {
-            0 -> "0(On拉起)"
-            1 -> "1(Off释放)"
-            2 -> "2(Flash2)"
-            3 -> "3(Flash3)"
-            null -> "无"
-            else -> epb.toString()
-        }
-        val resolved = CarSignalMath.resolveE03Gear(indcn, dir, epb, spd, mtn)?.toString() ?: "未知"
-        return "挡位原始：GearIndcn=${indcn ?: "无"} · DrvrDesDir=${dir ?: "无"} · GearTar=${tar ?: "无"} · " +
-            "EpbLamp=$epbLabel(cntr=${epbCntr ?: "?"}) · VehMtn=${mtn ?: "无"} · SpdRaw=${spd ?: "无"} · UsgMod=${usg ?: "无"} → 判定=$resolved"
+        val resolved = CarSignalMath.resolveE03Gear(indcn, dir)?.toString() ?: "未知"
+        return "挡位原始：GearIndcn=${indcn ?: "无"} · DrvrDesDir=${dir ?: "无"} → 判定=$resolved（P / R / D 三挡显示）"
     }
 
     fun disconnect() {
@@ -705,15 +685,90 @@ object EcarxSignals {
     }
 
     @Volatile
+    private var lastLoggedAmbTRaw: Int? = null
+    @Volatile
+    private var lastAmbTLogAt: Long = 0L
+
+    /**
+     * 读取 E03 车外环境温度（`CarSignalManager.getAmbTIndcd()` `0x7351`，辅以 VHAL `0x21407351` 直读兜底，单位 `°C`）。
+     */
+    fun ambientTempC(): Float? {
+        val sm = signalManager
+        val raw: Int
+        val qf: Int?
+        val unit: Int?
+        val ch: String
+        val smRaw = sm?.let { invokeNoArgInt(it, "getAmbTIndcd") ?: readInt(it, SIG_AMB_T_INDCD) }
+        if (smRaw != null) {
+            raw = smRaw
+            qf = invokeNoArgInt(sm, "getAmbTIndcdQf") ?: readInt(sm, SIG_AMB_T_INDCD_QF)
+            unit = invokeNoArgInt(sm, "getAmbTIndcdUnit") ?: readInt(sm, SIG_AMB_T_INDCD_UNIT)
+            ch = "car_signal"
+        } else if (CarProperties.isAvailable()) {
+            raw = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD, 0) ?: return null
+            qf = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD_QF, 0)
+            unit = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD_UNIT, 0)
+            ch = "vhal_0x21407351"
+        } else {
+            return null
+        }
+        val tempC = CarSignalMath.normalizeAmbTIndcd(raw, qf, unit)
+        val now = System.currentTimeMillis()
+        if (lastLoggedAmbTRaw != raw && (lastLoggedAmbTRaw == null || now - lastAmbTLogAt >= 15_000L)) {
+            lastLoggedAmbTRaw = raw
+            lastAmbTLogAt = now
+            Logx.i(
+                LogTags.SIGNAL,
+                "车外环温信号(AmbTIndcd)",
+                "ch" to ch,
+                "ambTRaw" to raw,
+                "qf" to (qf ?: -1),
+                "unit" to (unit ?: -1),
+                "tempC" to (tempC?.let { String.format(java.util.Locale.US, "%.1f", it) } ?: "无效"),
+            )
+        }
+        return tempC
+    }
+
+    /** 诊断快照用：输出 `AmbTIndcd`（`0x7351`）原始值、`Qf`、`Unit` 与换算摄氏度。 */
+    fun ambientTempDebugSnapshot(): String {
+        val sm = signalManager
+        val smRaw = sm?.let { invokeNoArgInt(it, "getAmbTIndcd") ?: readInt(it, SIG_AMB_T_INDCD) }
+        val smQf = sm?.let { invokeNoArgInt(it, "getAmbTIndcdQf") ?: readInt(it, SIG_AMB_T_INDCD_QF) }
+        val smUnit = sm?.let { invokeNoArgInt(it, "getAmbTIndcdUnit") ?: readInt(it, SIG_AMB_T_INDCD_UNIT) }
+        val vhalRaw = if (CarProperties.isAvailable()) CarProperties.readInt(VHAL_PROP_AMB_T_INDCD, 0) else null
+        val vhalQf = if (CarProperties.isAvailable()) CarProperties.readInt(VHAL_PROP_AMB_T_INDCD_QF, 0) else null
+        val raw = smRaw ?: vhalRaw
+        val qf = smQf ?: vhalQf
+        val unit = smUnit ?: if (CarProperties.isAvailable()) CarProperties.readInt(VHAL_PROP_AMB_T_INDCD_UNIT, 0) else null
+        val decoded = raw?.let { CarSignalMath.normalizeAmbTIndcd(it, qf, unit) }
+        return buildString {
+            append("AmbTIndcd=")
+            append(smRaw?.toString() ?: "无")
+            append(" (qf=").append(smQf?.toString() ?: "?")
+            append(", unit=").append(smUnit?.toString() ?: "?")
+            append(") | VHAL_0x21407351=").append(vhalRaw?.toString() ?: "无")
+            append("(qf=").append(vhalQf?.toString() ?: "?").append(")")
+            append(" → 换算=")
+            append(decoded?.let { String.format(java.util.Locale.US, "%.1f°C", it) } ?: "无效")
+        }
+    }
+
+    @Volatile
     private var lastLoggedFuCnsAvgRaw: Int? = null
     @Volatile
     private var lastFuCnsLogAt: Long = 0L
+    @Volatile
+    private var cachedClusterFuel: CarSignalMath.ClusterFuelReconstruction? = null
+    @Volatile
+    private var cachedClusterFuelAt: Long = 0L
+    private const val CLUSTER_FUEL_CACHE_MS = 2_000L
 
     /**
      * 读取 E03 仪表盘（DIM）广播的表显平均油耗（`CarSignalManager.getFuCnsAvg()`，单位换算为 L/100km）。
      *
-     * 与 `PA_TS_TripAverageConsumption`（本次单程油耗）不同，`FuCnsAvg` 与 `DstToEmpty`/`FuLvlIndcdVal`
-     * 同帧来自仪表盘 DIM，直接反映仪表盘上的平均油耗表显值。
+     * 与 `PA_TS_TripAverageConsumption`（最近 10km 滚动均值）不同，`FuCnsAvg` 与 `DstToEmpty`/`FuLvlIndcdVal`
+     * 同帧来自仪表盘 DIM，直接反映仪表盘上的平均油耗表显值（部分 E03 固件未映射时恒为 0）。
      */
     fun avgFuelConsumptionL100(): Double? {
         val sm = signalManager ?: return null
@@ -725,6 +780,8 @@ object EcarxSignals {
             lastLoggedFuCnsAvgRaw = raw
             lastFuCnsLogAt = now
             val indcdRaw = invokeNoArgInt(sm, "getFuCnsIndcdVal")
+            val engFuCns = invokeNoArgInt(sm, "getEngFuCns")
+            val engFuCnsFild = invokeNoArgInt(sm, "getEngFuCnsFild")
             Logx.i(
                 LogTags.SIGNAL,
                 "仪表盘平均油耗信号",
@@ -732,14 +789,85 @@ object EcarxSignals {
                 "unit" to (unit ?: -1),
                 "l100" to (l100?.let { String.format(java.util.Locale.US, "%.2f", it) } ?: "无效"),
                 "fuCnsIndcdRaw" to (indcdRaw ?: -1),
+                "engFuCnsRaw" to (engFuCns ?: -1),
+                "engFuCnsFildRaw" to (engFuCnsFild ?: -1),
             )
         }
         return l100
     }
 
     /**
-     * 读取 `ECarXCarPhevManager.getPA_TS_TripAverageConsumption()`（本次行程 2 平均油耗，单位 L/100km）。
-     * 作为 DIM `FuCnsAvg` 不可用时的精准次级兜底（省去手动解 protobuf 字节）。
+     * 融合 `PA_TS_fuelStats100`（5km×20 桶）+ `PA_TS_fuelStats10`（0.5km×20 桶）+ 尾段 + 红绿灯驻车怠速补偿，
+     * 还原与 E03 仪表盘 `行程2` 表显一致的全行程油耗。
+     */
+    fun phevClusterAlignedFuel(forceRefresh: Boolean = false): CarSignalMath.ClusterFuelReconstruction? {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && now - cachedClusterFuelAt < CLUSTER_FUEL_CACHE_MS) {
+            return cachedClusterFuel
+        }
+        val pm = phevManager ?: return null
+        val tripKm = readPaFloatData(pm, "getPA_TS_OdometerTripMeter2")?.toDouble()
+        val tripDurSec = readPaIntData(pm, "getPA_TS_EDT_time2")
+        val stats10 = readPaStatsArray(pm, "getPA_TS_fuelStats10")
+        val stats100 = readPaStatsArray(pm, "getPA_TS_fuelStats100")
+        val tripAvg10 = phevTripAvgFuelL100()
+        val recon = CarSignalMath.reconstructE03ClusterTripFuel(
+            tripKm = tripKm,
+            tripDurationSec = tripDurSec,
+            stats10Buckets = stats10?.first,
+            stats10Count = stats10?.second,
+            stats100Buckets = stats100?.first,
+            stats100Count = stats100?.second,
+            fallbackTripAvgL100 = tripAvg10,
+        )
+        cachedClusterFuel = recon
+        cachedClusterFuelAt = now
+        return recon
+    }
+
+    private fun readPaFloatData(pm: Any, getterName: String): Float? {
+        val paObj = runCatching { pm.javaClass.getMethod(getterName).invoke(pm) }.getOrNull() ?: return null
+        val avail = readPaIntFieldOrGetter(paObj, "getAvailability", "availability")
+        if (avail != null && avail != 1) return null
+        return runCatching {
+            val m = paObj.javaClass.methods.firstOrNull { it.name == "getData" && it.parameterCount == 0 }
+            (m?.invoke(paObj) as? Number)?.toFloat()
+        }.getOrNull()
+    }
+
+    private fun readPaIntData(pm: Any, getterName: String): Int? {
+        val paObj = runCatching { pm.javaClass.getMethod(getterName).invoke(pm) }.getOrNull() ?: return null
+        val avail = readPaIntFieldOrGetter(paObj, "getAvailability", "availability")
+        if (avail != null && avail != 1) return null
+        return readPaIntFieldOrGetter(paObj, "getData", "data")
+    }
+
+    /** 读取 `PA_TS_fuelStats10` / `PA_TS_fuelStats100` 的 20 个浮点桶与 `formatValue`（已完成桶计数）。 */
+    private fun readPaStatsArray(pm: Any, getterName: String): Pair<FloatArray, Int?>? {
+        val paObj = runCatching { pm.javaClass.getMethod(getterName).invoke(pm) }.getOrNull() ?: return null
+        val avail = readPaIntFieldOrGetter(paObj, "getAvailability", "availability")
+        if (avail != null && avail != 1) return null
+        val cls = paObj.javaClass
+        val buckets = FloatArray(20)
+        var anyMethod = false
+        for (i in 0 until 20) {
+            val mName = "getpatsstatsdata$i"
+            val v = runCatching {
+                val m = cls.methods.firstOrNull { it.name == mName && it.parameterCount == 0 }
+                if (m != null) anyMethod = true
+                (m?.invoke(paObj) as? Number)?.toFloat()
+            }.getOrNull()
+            buckets[i] = v ?: 0f
+        }
+        if (!anyMethod) return null
+        val count = readPaIntFieldOrGetter(paObj, "getFormat", "formatValue")
+            ?: readPaIntFieldOrGetter(paObj, "getFormatValue", "format")
+        return buckets to count
+    }
+
+    /**
+     * 读取 `ECarXCarPhevManager.getPA_TS_TripAverageConsumption()`（最近 10km 滚动平均油耗，单位 L/100km）。
+     * 作为全行程桶融合不可用时的次级兜底。
      */
     fun phevTripAvgFuelL100(): Double? {
         val pm = phevManager ?: return null
@@ -754,25 +882,40 @@ object EcarxSignals {
         return if (!data.isNaN() && !data.isInfinite() && data in 1.0..40.0) data else null
     }
 
-    /** 诊断快照用：输出 `FuCnsAvg` 原始值、单位枚举、换算值与 `PA_TS_TripAverageConsumption`。 */
+    /** 诊断快照用：输出 `FuCnsAvg`、`EngFuCns`、全行程融合表显油耗与 `PA_TS_TripAverageConsumption`（近 10km）。 */
     fun avgFuelDebugSnapshot(): String {
         val sm = signalManager
         val raw = sm?.let { invokeNoArgInt(it, "getFuCnsAvg") ?: readInt(it, SIG_FU_CNS_AVG) }
         val unit = sm?.let { invokeNoArgInt(it, "getFuCnsAvgUnit") ?: readInt(it, SIG_FU_CNS_AVG_UNIT) }
         val indcd = sm?.let { invokeNoArgInt(it, "getFuCnsIndcdVal") }
+        val engFu = sm?.let { invokeNoArgInt(it, "getEngFuCns") ?: readInt(it, SIG_ENG_FU_CNS) }
+        val engFuFild = sm?.let { invokeNoArgInt(it, "getEngFuCnsFild") ?: readInt(it, SIG_ENG_FU_CNS_FILD) }
         val scaled = raw?.let { CarSignalMath.normalizeClusterAvgFuel(it, unit) }
+        val recon = phevClusterAlignedFuel(forceRefresh = true)
         val trip2 = phevTripAvgFuelL100()
         return buildString {
-            append("FuCnsAvg=")
-            append(raw?.toString() ?: "无")
-            append(" (unit=")
-            append(unit?.toString() ?: "?")
-            append(", 换算=")
-            append(scaled?.let { String.format(java.util.Locale.US, "%.1f L/100km", it) } ?: "无效")
-            append(") | FuCnsIndcd=")
-            append(indcd?.toString() ?: "无")
-            append(" | PA_TS_TripAvg=")
-            append(trip2?.let { String.format(java.util.Locale.US, "%.1f L/100km", it) } ?: "无")
+            append("FuCnsAvg=").append(raw?.toString() ?: "无")
+            append(" (unit=").append(unit?.toString() ?: "?")
+            append(", 换算=").append(scaled?.let { String.format(java.util.Locale.US, "%.1f", it) } ?: "无效")
+            append(") | FuCnsIndcd=").append(indcd?.toString() ?: "无")
+            append(" | EngFuCns=").append(engFu?.toString() ?: "无")
+            append("/fild=").append(engFuFild?.toString() ?: "无")
+            append(" | 行程2全程融合=")
+            if (recon != null) {
+                append(String.format(
+                    java.util.Locale.US,
+                    "%.1f L/100km (mode=%s, bucket=%.1fkm/%.2fL, tail=%.2fkm/%.2fL, idle=%.2fh/%.2fL, total=%.2fL)",
+                    recon.avgL100, recon.mode,
+                    recon.bucketedKm, recon.bucketedLiters,
+                    recon.tailKm, recon.tailLiters,
+                    recon.idleHours, recon.idleLiters,
+                    recon.totalLiters,
+                ))
+            } else {
+                append("无")
+            }
+            append(" | PA_TS_TripAvg(近10km)=")
+            append(trip2?.let { String.format(java.util.Locale.US, "%.2f L/100km", it) } ?: "无")
         }
     }
 

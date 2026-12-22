@@ -298,92 +298,89 @@ class BackgroundView(context: Context) : View(context) {
     var onBackdropChanged: (() -> Unit)? = null
 
     /**
-     * 重算壁纸亮度。
-     *
-     * ## 什么时候调
-     *
-     * **只在壁纸 / 日夜变化时调**，不是每帧 ——
-     * 采样要读位图像素（一次几万次 `getPixels`），每帧读会拖慢桌面。
-     *
-     * ## 两种壁纸各走各的采样源
-     *
-     * | 壁纸 | 采样源 |
-     * |---|---|
-     * | 静态预设 | 现画一张 **192×108 代理图**（几何等比 ⇒ 构图一致） |
-     * | 自定义照片 | 直接采**照片本身**（夜间算上压暗系数） |
-     *
-     * 视频壁纸这一层什么都不画（画面在独立的 SurfaceView 上），
-     * 由 `LauncherView` 采样视频帧后单独塞进来。
+     * 跳过壁纸亮度像素采样（OEM 模式无调用方读取 [backdropTop]/[backdropCenter] 时置 true，
+     * 避免冷启动在主线程全图扫描像素）。
      */
+    var skipBackdropSampling: Boolean = false
+
+    /**
+     * 跳过 480×270 液态玻璃模糊底图生成（OEM 去毛玻璃 / 无 Dock RRO 时置 true，
+     * 避免冷启动额外分配位图、初始化 RenderScript 或占用后台 CPU）。
+     */
+    var skipGlassBlur: Boolean = false
+
     fun refreshBackdrop() {
+        if (skipBackdropSampling && skipGlassBlur) return
         if (videoPassthrough) {
-            // 视频壁纸：这一层让路了，亮度由上层（视频帧采样）负责。
-            publishBackdrop(null, null)
-            // 玻璃材质没有静态背景可取 ⇒ 退化成纯半透明（视频帧没法预模糊）。
-            com.cardesk.launcher.core.Glass.clear()
+            if (!skipBackdropSampling) publishBackdrop(null, null)
+            if (!skipGlassBlur) com.cardesk.launcher.core.Glass.clear()
             return
         }
         val w = width.toInt()
         val h = height.toInt()
         if (w <= 0 || h <= 0) {
-            publishBackdrop(null, null)
+            if (!skipBackdropSampling) publishBackdrop(null, null)
             return
         }
-        val night = palette.night
-        when {
-            custom -> {
-                val bmp = customBitmap
-                if (bmp == null || bmp.isRecycled) {
-                    publishBackdrop(null, null)
-                    return
-                }
-                // 自定义壁纸：按「等比填满 + 居中裁切」的实际映射换算源图区域。
-                val topRect = com.cardesk.launcher.core.WallpaperSampler.sourceRectFor(
-                    bmp.width, bmp.height, w.toFloat(), h.toFloat(),
-                    com.cardesk.launcher.core.WallpaperSampler.TOP_REGION,
-                )
-                val centerRect = com.cardesk.launcher.core.WallpaperSampler.sourceRectFor(
-                    bmp.width, bmp.height, w.toFloat(), h.toFloat(),
-                    com.cardesk.launcher.core.WallpaperSampler.CENTER_REGION,
-                )
-                val top = com.cardesk.launcher.core.WallpaperSampler.averageColorInRect(
-                    bmp, topRect, night, 0.10f,
-                )
-                val center = com.cardesk.launcher.core.WallpaperSampler.averageColorInRect(
-                    bmp, centerRect, night, 0.48f,
-                )
-                publishBackdrop(top, center)
-            }
-
-            else -> {
-                val proxy = proxyBitmap()
-                if (proxy == null) {
-                    publishBackdrop(null, null)
-                    return
-                }
-                try {
-                    val canvas = android.graphics.Canvas(proxy)
-                    if (defaultDayNight) {
-                        drawDefaultDayNight(canvas, palette, proxy.width.toFloat(), proxy.height.toFloat(), washPaint, glowPaint, opaqueBase = true)
-                    } else {
-                        WallpaperRenderer.drawDirect(
-                            canvas, Wallpapers.spec(wallpaper), proxy.width.toFloat(), proxy.height.toFloat(), night,
-                        )
+        if (!skipBackdropSampling) {
+            val night = palette.night
+            when {
+                custom -> {
+                    val bmp = customBitmap
+                    if (bmp == null || bmp.isRecycled) {
+                        publishBackdrop(null, null)
+                        return
                     }
-                    publishBackdrop(
-                        com.cardesk.launcher.core.WallpaperSampler.averageColor(
-                            proxy, com.cardesk.launcher.core.WallpaperSampler.TOP_REGION, false,
-                        ),
-                        com.cardesk.launcher.core.WallpaperSampler.averageColor(
-                            proxy, com.cardesk.launcher.core.WallpaperSampler.CENTER_REGION, false,
-                        ),
+                    // 自定义壁纸：按「等比填满 + 居中裁切」的实际映射换算源图区域。
+                    val topRect = com.cardesk.launcher.core.WallpaperSampler.sourceRectFor(
+                        bmp.width, bmp.height, w.toFloat(), h.toFloat(),
+                        com.cardesk.launcher.core.WallpaperSampler.TOP_REGION,
                     )
-                } finally {
-                    proxy.recycle()
+                    val centerRect = com.cardesk.launcher.core.WallpaperSampler.sourceRectFor(
+                        bmp.width, bmp.height, w.toFloat(), h.toFloat(),
+                        com.cardesk.launcher.core.WallpaperSampler.CENTER_REGION,
+                    )
+                    val top = com.cardesk.launcher.core.WallpaperSampler.averageColorInRect(
+                        bmp, topRect, night, 0.10f,
+                    )
+                    val center = com.cardesk.launcher.core.WallpaperSampler.averageColorInRect(
+                        bmp, centerRect, night, 0.48f,
+                    )
+                    publishBackdrop(top, center)
+                }
+
+                else -> {
+                    val proxy = proxyBitmap()
+                    if (proxy == null) {
+                        publishBackdrop(null, null)
+                        return
+                    }
+                    try {
+                        val canvas = android.graphics.Canvas(proxy)
+                        if (defaultDayNight) {
+                            drawDefaultDayNight(canvas, palette, proxy.width.toFloat(), proxy.height.toFloat(), washPaint, glowPaint, opaqueBase = true)
+                        } else {
+                            WallpaperRenderer.drawDirect(
+                                canvas, Wallpapers.spec(wallpaper), proxy.width.toFloat(), proxy.height.toFloat(), night,
+                            )
+                        }
+                        publishBackdrop(
+                            com.cardesk.launcher.core.WallpaperSampler.averageColor(
+                                proxy, com.cardesk.launcher.core.WallpaperSampler.TOP_REGION, false,
+                            ),
+                            com.cardesk.launcher.core.WallpaperSampler.averageColor(
+                                proxy, com.cardesk.launcher.core.WallpaperSampler.CENTER_REGION, false,
+                            ),
+                        )
+                    } finally {
+                        proxy.recycle()
+                    }
                 }
             }
         }
-        refreshGlass()
+        if (!skipGlassBlur) {
+            refreshGlass()
+        }
     }
 
     /**
@@ -460,7 +457,6 @@ class BackgroundView(context: Context) : View(context) {
         val night = palette.night
         val key = "$night:$defaultDayNight:$wallpaper:$custom:$customUsesNightAsset:${customBitmap?.let { System.identityHashCode(it) } ?: 0}:${palette.bgTop}:${palette.bgBottom}:${palette.accent}"
         if (glass.backdrop != null && key == lastGlassKey) return
-        val glassStartMs = android.os.SystemClock.uptimeMillis()
         val bw = (com.cardesk.launcher.core.Design.W * com.cardesk.launcher.core.Glass.SCALE).toInt()
         val bh = (com.cardesk.launcher.core.Design.H * com.cardesk.launcher.core.Glass.SCALE).toInt()
         if (bw <= 0 || bh <= 0) return
@@ -485,40 +481,15 @@ class BackgroundView(context: Context) : View(context) {
             return
         }
 
-        // 首帧：同步盒式（保证第一帧就是模糊玻璃，见上面 kDoc 的表）。
-        if (glass.backdrop == null) {
-            val blurStartMs = android.os.SystemClock.uptimeMillis()
-            val blurred = glass.boxBlur(raw, radius)
-            val blurMs = android.os.SystemClock.uptimeMillis() - blurStartMs
-            if (blurred !== raw) raw.recycle()
-            glass.publish(blurred)
-            lastGlassKey = key
-            com.cardesk.launcher.core.log.Logx.i(
-                com.cardesk.launcher.core.log.LogTags.SCENE,
-                "玻璃底图耗时",
-                "via" to "box-sync",
-                "blur" to blurMs,
-                "total" to (android.os.SystemClock.uptimeMillis() - glassStartMs),
-                "size" to "${bw}x$bh",
-                "radius" to radius,
-            )
-            return
-        }
-
-        // 之后：后台线程（raw 的所有权交给 Glass.blurAsync）。
+        // 统一异步在后台线程模糊（绝不在主线程同步跑 1.4s 盒式模糊卡死冷启动首帧）。
         val queued = glass.blurAsync(context, raw, radius) {
             lastGlassKey = key
             onGlassChanged?.invoke()
         }
         if (!queued) {
-            // 线程没起来（极少见）：就地同步兜底，别让玻璃底图一直停在上一次。
-            val blurred = glass.boxBlur(raw, radius)
-            if (blurred !== raw) raw.recycle()
-            glass.publish(blurred)
-            lastGlassKey = key
-            onGlassChanged?.invoke()
+            raw.recycle()
             com.cardesk.launcher.core.log.Logx.w(
-                com.cardesk.launcher.core.log.LogTags.SCENE, "玻璃模糊线程未启动，同步兜底",
+                com.cardesk.launcher.core.log.LogTags.SCENE, "玻璃模糊线程未启动，跳过同步阻塞模糊",
             )
         }
     }

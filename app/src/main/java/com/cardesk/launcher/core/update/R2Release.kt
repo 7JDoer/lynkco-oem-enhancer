@@ -31,7 +31,7 @@ data class R2Apk(
  * 所以清单格式必须由我们自己定，并约定放到固定路径上：
  *
  * ```
- * https://file.chuxi.bid/cardesk/latest.json
+ * https://ota.jdoer.com/oem-enhancer/e03/latest.json
  * ```
  *
  * 约定内容（`tools/make_manifest.py` 生成）：
@@ -59,7 +59,7 @@ data class R2Apk(
  * 写的是**R2 对象 key**（`cardesk/CarDesk-...apk`），
  * 也就是往 bucket 里上传时用的那个 key —— 「填什么就传什么」，
  * 不用在清单里再写一遍域名，改域名也不用改清单。
- * 也接受写完整地址（`https://file.chuxi.bid/cardesk/...`），原样使用。
+ * 也接受写完整 HTTPS 地址（`https://ota.jdoer.com/oem-enhancer/e03/...`），原样使用。
  *
  * ## 为什么不沿用 GitHub 的字段名
  *
@@ -98,7 +98,7 @@ data class R2Release(
          * 解析清单。
          *
          * @param json 清单原文。
-         * @param rootUrl 域名根地址（`https://file.chuxi.bid/`），
+         * @param rootUrl 域名根地址（`https://ota.jdoer.com/`），
          *   用来把 `apk.url` 里的 R2 对象 key（`cardesk/x.apk`）拼成完整下载地址。
          * @return 解析结果；**结构不对返回 null**（调用方按「查不到更新」处理）。
          */

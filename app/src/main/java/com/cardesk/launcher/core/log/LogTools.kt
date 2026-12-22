@@ -19,7 +19,7 @@ object LogTools {
     private val main = Handler(Looper.getMainLooper())
     private val uploading = AtomicBoolean(false)
 
-    /** 手动打包并上传诊断包（含最近系统 logcat）到自建云服务器。 */
+    /** 手动打包并上传诊断包（含最近系统 logcat）到云服务器。 */
     fun upload(context: Context, onDone: (Boolean, String) -> Unit) {
         if (!uploading.compareAndSet(false, true)) {
             main.post { onDone(false, "正在上传诊断包，请稍候…") }

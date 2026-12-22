@@ -18,16 +18,12 @@ import java.net.URL
 /**
  * 「检测 R2 上的最新版本清单 → 有新版就下载并安装」（换源）。
  *
- * ## 更新源：Cloudflare R2
+ * ## 更新源：HTTPS（ota.jdoer.com）
  *
- * 原来是让用户手填一个 APK 地址（`prefs.updateUrl`）—— 填错就更新不了，
- * 而且地址一变就得重填；接着改成检测**本项目自己的 GitHub Release**。
- *
- * 成 **Cloudflare R2 自定义域**：车机在国内访问 `api.github.com`
- * 又慢又不稳，而 R2 自定义域走的是 Cloudflare 自己的 CDN，稳得多。
+ * 统一从 HTTPS 服务拉取版本清单与签名包（强制 HTTPS + 64 位 SHA-256 完整性校验）：
  *
  * ```
- * GET https://file.chuxi.bid/cardesk/latest.json
+ * GET https://ota.jdoer.com/oem-enhancer/e03/latest.json
  * ```
  *
  * R2 只是对象存储、没有「release」这种东西，所以清单格式是我们自己定的
@@ -46,8 +42,8 @@ import java.net.URL
  */
 object AppUpdate {
 
-    /** 更新源域名（由 `targets/<target>.env` 的 `OEM_UPDATE_HOST` 注入，默认 `file.chuxi.bid`）。 */
-    val R2_HOST: String = BuildConfig.OEM_UPDATE_HOST.trim().ifEmpty { "file.chuxi.bid" }
+    /** 更新源域名（由 `targets/<target>.env` 的 `OEM_UPDATE_HOST` 注入，默认 `ota.jdoer.com`）。 */
+    val R2_HOST: String = BuildConfig.OEM_UPDATE_HOST.trim().ifEmpty { "ota.jdoer.com" }
 
     /** 更新清单的路径（R2 对象 key，按车型 target 隔离，默认 `oem-enhancer/latest.json`）。 */
     val MANIFEST_PATH: String = "${BuildConfig.OEM_UPDATE_PREFIX.trim('/').ifEmpty { "oem-enhancer" }}/latest.json"
@@ -355,20 +351,22 @@ object AppUpdate {
             Logx.w(LogTags.SETTING, "更新下载失败：清单里没有安装包", "version" to release.version)
             return null
         }
-        if (!apk.url.startsWith("https://")) {
-            Logx.w(LogTags.SETTING, "更新下载失败：仅允许 HTTPS 地址", "url" to apk.url)
+        val rawUrl = apk.url.trim()
+        if (!rawUrl.startsWith("https://")) {
+            Logx.w(LogTags.SETTING, "更新下载失败：仅允许 HTTPS 地址", "url" to rawUrl)
             return null
         }
-        if (apk.sha256.length != 64) {
-            Logx.w(LogTags.SETTING, "更新下载失败：清单缺少有效的 SHA-256 摘要", "version" to release.version)
+        val sha = apk.sha256.trim().lowercase(java.util.Locale.ROOT)
+        if (!com.cardesk.launcher.core.apkstore.ApkStore.isValidSha256Hex(sha)) {
+            Logx.w(LogTags.SETTING, "更新下载失败：清单缺少有效的 64 位十六进制 SHA-256 摘要", "version" to release.version)
             return null
         }
         val file = File(context.cacheDir, "cardesk-update-${release.version}.apk")
         val result = FileDownload.download(
-            url = apk.url,
+            url = rawUrl,
             target = file,
             expectSize = apk.size,
-            expectSha256 = apk.sha256,
+            expectSha256 = sha,
             onProgress = onProgress,
         )
         return when (result) {

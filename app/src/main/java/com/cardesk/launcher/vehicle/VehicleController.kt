@@ -886,6 +886,7 @@ object VehicleController {
         // **单位也标对了**。
         // `getAvgFuelConsumption()` 是 L/100km；`getTripFuelConsumption()` 是 **L**（总升数）。
         // 之前这行把行程油耗也打成「L/100km」，属于单位标错。
+        lines += "车外环温信号：${EcarxSignals.ambientTempDebugSnapshot()}"
         lines += "仪表盘平均油耗信号：${EcarxSignals.avgFuelDebugSnapshot()}"
         lines += "平均油耗（ITripData 回调）：${trip.avgFuelConsumption?.let { String.format(java.util.Locale.US, "%.2f L/100km", it) } ?: "读不到"}"
         lines += "本行程油耗：${trip.tripFuelConsumption?.let { String.format(java.util.Locale.US, "%.2f L", it) } ?: "读不到"}"

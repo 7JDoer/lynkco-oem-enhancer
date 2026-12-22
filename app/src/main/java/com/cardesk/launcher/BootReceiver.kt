@@ -8,29 +8,9 @@ import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 
 /**
- * 开机后把桌面拉起来。作为 HOME 应用的兜底：部分车机不主动 re-launch HOME。
- *
- * 顺带承担了「自动 ADB」的自启执行：
- * 设置页那两个开关以前只**记录状态**（勾上就写一下 `adb_enabled`），
- * 注释里说「重启后由 BootReceiver 再尝试」，但 BootReceiver 根本没做。
- * 现在真正接上了，执行端在 [com.cardesk.launcher.core.AdbAutoStart]：
- *
- * - `adbAuto` → 开调试开关 **并把 USB 功能位切到 ADB**（与手动「开启 USB 调试」同链路）；
- * - `adbWirelessAuto` → 再把无线端口切到 5555 并确认它真的接受连接。
- *
- * 两个开关都关时，开机不做任何系统设置写入。
- * 一次开机只成功执行一次；桌面冷启动（`LauncherView`）也调同一个入口，
- * 因为部分车机冷启动不发 `BOOT_COMPLETED`。
- *
- * 拉桌面这件事本身**由设置页的「桌面开机启动」管**了
- * （以前是无条件拉，设置项只写盘没人读 —— 功能一直存在，只是没有开关管它）。
- *
- * ## 注意：全局 Dock 不受这个开关影响
- *
- * [com.cardesk.launcher.core.dock.GlobalDockService] 是**独立的前台服务**，
- * 开机必须常驻（否则用户直接开导航时底栏缺位）。
- * 它有自己的开关（`globalDockEnabled`），跟「桌面开机启动」是两件事，
- * 所以这里照样无条件拉。
+ * 开机广播接收器（纯领克 E03 原厂桌面增强运行态）：
+ * - 原厂 HOME 桌面与原厂底部 Dock 由 `ecarx.launcher3` 自身负责拉起，本接收器不再拉起旧独立版桌面或全局 Dock；
+ * - 仅按用户配置在开机后静默恢复：自动 ADB（有线/无线）、副屏歌词服务（若开启）与自动车载热点。
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -40,60 +20,12 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
         Logx.init(context.applicationContext)
-        // bootMs = 开机以来毫秒。诊断包里跟「启动分段」的 bootMs 一对照，
-        // 就能分清「系统开机到广播用掉多久」和「广播到桌面首帧用掉多久」。
         Logx.i(
             LogTags.APP,
             "收到开机广播",
             "action" to intent.action,
             "bootMs" to android.os.SystemClock.elapsedRealtime(),
         )
-        val prefs = Prefs(context.applicationContext)
-        // 融合运行态（成品 OEM 包，包名 `ecarx.launcher3`）里没有 `MainActivity`，
-        // 也没有 `GlobalDockService` —— 清单由构建脚本注入，这两个组件都不在里面。
-        // 照常去拉只会每次开机刷一条 `ActivityNotFoundException` / 服务找不到。
-        val fused = FusedHost.isFusedRuntime(context)
-        // 「桌面开机启动」这个开关终于接上了实现。
-        //
-        // 之前这里**无条件**拉桌面（兜底那些不主动 re-launch HOME 的车机），
-        // 而设置页那个开关只写盘没人读 —— 功能一直存在，只是没有开关管它。
-        // 现在由用户决定：关掉就**不显式**拉桌面
-        // （车机自己会拉 HOME 的话，用户看到的还是桌面，不受影响）。
-        //
-        // 默认值是「开」，所以老用户升级后的开机行为跟今天一模一样。
-        if (fused) {
-            Logx.i(LogTags.APP, "融合运行态：开机不显式拉桌面（HOME 由原厂 launcher 自己起）")
-        } else if (prefs.bootAutostart) {
-            val launch = Intent(context, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            try {
-                context.startActivity(launch)
-                Logx.i(
-                    LogTags.APP,
-                    "开机广播已拉起桌面",
-                    "bootMs" to android.os.SystemClock.elapsedRealtime(),
-                )
-            } catch (e: Throwable) {
-                // Android 10+ 后台启动 Activity 受限，作为 HOME 应用通常已被系统拉起，失败可忽略
-                Logx.w(LogTags.APP, "开机广播拉起桌面失败（Android 10+ 后台启动受限）", e)
-            }
-        } else {
-            Logx.i(
-                LogTags.APP,
-                "开机不拉起桌面（用户关掉了「桌面开机启动」）",
-                "bootMs" to android.os.SystemClock.elapsedRealtime(),
-            )
-        }
-        // 全局 Dock：开机就要常驻。
-        // 不能只靠「桌面启动时顺手拉」—— 车机冷启动后用户可能直接开导航，
-        // 桌面进程（以及它里面的服务）要等用户回 HOME 才会起来，那时 Dock 早就缺位了；
-        // 这里直接 startForegroundService，独立于桌面 Activity。
-        // 融合运行态没有这个组件（底栏由原厂 Dock 负责），直接跳过。
-        if (!fused) {
-            runCatching { com.cardesk.launcher.core.dock.GlobalDockService.ensureStarted(context) }
-                .onFailure { Logx.w(LogTags.DOCK, "开机启动全局 Dock 失败", it) }
-        }
         applyAdbAutoStart(context)
         applyClusterLyricsStart(context)
         // 开机自动热点：与桌面启动共用 10 分钟冷却，避免重复开关。

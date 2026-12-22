@@ -69,7 +69,6 @@ import com.cardesk.launcher.core.media.MusicController
 import com.cardesk.launcher.core.media.TrackInfo
 import com.cardesk.launcher.oem.widgets.OemAmapPipCard
 import com.cardesk.launcher.oem.widgets.OemCabinControlWidgetCard
-import com.cardesk.launcher.oem.widgets.OemCarLinkFusionCard
 import com.cardesk.launcher.oem.widgets.OemClockWeatherCard
 import com.cardesk.launcher.oem.widgets.OemEqBarsView
 import com.cardesk.launcher.oem.widgets.OemGlassPalette
@@ -90,14 +89,9 @@ import com.cardesk.launcher.oem.widgets.oemDpInt
 import com.cardesk.launcher.oem.widgets.oemIsNight
 import com.cardesk.launcher.oem.widgets.oemPillBg
 import com.cardesk.launcher.oem.widgets.oemSurfaceBg
-import com.cardesk.launcher.core.update.AppUpdate
-import com.cardesk.launcher.core.update.R2Release
-import com.cardesk.launcher.core.update.UpdateStartupCheck
 import com.cardesk.launcher.ui.OemKeyRegistry
 import com.cardesk.launcher.ui.dialogs.DialogSheet
 import com.cardesk.launcher.ui.dialogs.DoorAlertDialog
-import com.cardesk.launcher.ui.dialogs.UpdateAvailableDialog
-import com.cardesk.launcher.ui.dialogs.UpdateDialog
 import com.cardesk.launcher.ui.embed.HostTaskMigration
 import com.cardesk.launcher.ui.pages.VehiclePage
 import com.cardesk.launcher.ui.pip.PipDividerView
@@ -145,8 +139,6 @@ object OemCardEnhancer {
     private var activeScenePageRef: WeakReference<OemScenePageHost>? = null
     private var activeVehiclePageRef: WeakReference<VehiclePage>? = null
     private var activeDoorAlertRef: WeakReference<DoorAlertDialog>? = null
-    private var activeUpdateDialogRef: WeakReference<View>? = null
-    private var pendingUpdateCheck: Runnable? = null
     private var doorAlertDismissed: Boolean = false
     private var lastDoorSignature: String? = null
     private var activePipPkg: String? = null
@@ -159,45 +151,16 @@ object OemCardEnhancer {
     private var pendingLocationSync: Runnable? = null
     private var pendingEditExitSync: Runnable? = null
     private var pendingWindowBgClear: Runnable? = null
-    @Volatile
-    private var dockRroEnabled: Boolean = false
-    @Volatile
-    private var dockRroInstalled: Boolean = false
-    @Volatile
-    private var dockRroDesiredActive: Boolean = true
+    private var statusBarResetDone: Boolean = false
+    private var recreateSavedPageIndex: Int = -1
+    private var recreateSavedAtMs: Long = 0L
     private var workspaceInEditMode: Boolean = false
 
-    fun isDockGlassOverlayEnabled(): Boolean = dockRroEnabled
-
-    /** 一键插件安装完成后立即同步 Dock RRO 状态并刷新桌面毛玻璃与底栏透明态。 */
+    /** 刷新壁纸与 Dock 顶部 1px 收边线状态。 */
     @JvmStatic
-    fun refreshDockOverlayState(appCtx: Context) {
-        val pkg = OemTargetProfile.dockRroPkg
-        val targetVer = OemTargetProfile.dockRroVersion
-        if (pkg.isBlank()) return
-        val ver = runCatching {
-            @Suppress("DEPRECATION")
-            appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
-        }.getOrDefault(0)
-        val enabled = runCatching {
-            val sm = Class.forName("android.os.ServiceManager")
-            val binder = sm.getMethod("getService", String::class.java).invoke(null, "overlay") ?: return@runCatching false
-            val stub = Class.forName("android.content.om.IOverlayManager\$Stub")
-            val om = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching false
-            val infoObj = om.javaClass.getMethod("getOverlayInfo", String::class.java, Int::class.javaPrimitiveType)
-                .invoke(om, pkg, 0) ?: return@runCatching false
-            (runCatching { infoObj.javaClass.getMethod("isEnabled").invoke(infoObj) as? Boolean }.getOrNull())
-                ?: infoObj.toString().contains("STATE_ENABLED")
-        }.getOrDefault(false)
-        dockRroInstalled = ver >= targetVer
-        dockRroEnabled = ver >= targetVer && enabled
+    fun refreshDockOverlayState(@Suppress("UNUSED_PARAMETER") appCtx: Context) {
         mainHandler.post {
             activeWallpaperRef?.get()?.refresh()
-            if (dockRroEnabled) {
-                appDockBackdrop.ensureBelowNavBar()
-            } else {
-                appDockBackdrop.hide()
-            }
         }
     }
     private const val VEHICLE_PAGE_SCREEN_ID = 9000L
@@ -216,18 +179,12 @@ object OemCardEnhancer {
     /** 场景页补挂重试次数上限（超过后放行画中画自拉起，避免画中画永远停在占位态）。 */
     private const val MAX_PIP_SCENE_RETRY = 6
 
-    /** 场景页挂载失败后的重试次数上限与间隔。 */
-    private const val MAX_SCENE_MOUNT_ATTEMPT = 16
-    private const val SCENE_MOUNT_RETRY_DELAY_MS = 300L
+    /** 场景页挂载失败后的重试次数上限与间隔（快速重试以在首帧落定前挂载完毕，减少跳转闪烁）。 */
+    private const val MAX_SCENE_MOUNT_ATTEMPT = 25
+    private const val SCENE_MOUNT_RETRY_DELAY_MS = 80L
 
-    /** 原厂 Dock 行可见性轮询间隔（毫秒）。 */
-    private const val DOCK_ROW_POLL_MS = 600L
     private const val VEHICLE_SIGNAL_UI_POLL_MS = 2000L
     private const val WALLPAPER_CAROUSEL_POLL_MS = 5000L
-    private var cachedAppPaneId: Int = -1
-    private var cachedHotseatId: Int = -1
-    private var cachedAppPaneRef: WeakReference<View>? = null
-    private var cachedHotseatRef: WeakReference<View>? = null
 
     private var navSplitScreenId: Long = NAV_SPLIT_SCREEN_ID_UNSET
     private var navPipCellX: Int = -1
@@ -238,6 +195,7 @@ object OemCardEnhancer {
     private const val PREF_AMAP_PIP_SPAN_X = "oem_amap_pip_span_x"
     private const val PREF_VEHICLE_SCREEN_SEEDED = "oem_vehicle_screen_seeded_v1"
     private const val PREF_VEHICLE_SCREEN_ID = "oem_vehicle_screen_id"
+    internal const val LAUNCHER_DB_BACKUP_NAME = "launcher.db.oem.bak"
     private const val OEM_APPWIDGET_HOST_ID = 1024
 
     private val vehicleInfoListeners = CopyOnWriteArraySet<(VehicleInfo) -> Unit>()
@@ -287,7 +245,6 @@ object OemCardEnhancer {
     private var scrollHookedWorkspaceHash: Int = -1
     private const val TAG_VEHICLE_PAGE_OVERLAY = "cardesk_oem_vehicle_detail_page"
     private const val TAG_DOOR_ALERT_OVERLAY = "cardesk_oem_door_alert_dialog"
-    private const val TAG_UPDATE_DIALOG_OVERLAY = "cardesk_oem_update_dialog"
 
     /**
      * 上一次桌面 `onPause` 的时刻（毫秒，单调时钟）。
@@ -405,32 +362,60 @@ object OemCardEnhancer {
     }
 
     /**
-     * 供原车 `LauncherModel.updateWorkspaceScreenOrder()` 开头调用：
-     * 把我们注入的虚拟屏（壁纸卡片页 / 独立分栏页）从待写库的屏序里摘掉。
+     * 供原车 `LauncherModel.updateWorkspaceScreenOrder()`（E03 混淆为 `o00000O`）开头调用：
+     * 返回摘除虚拟屏（`9000 / 9001 / 9002`）后的**新列表副本**，严禁原地修改传入列表。
      *
-     * 原车会把 `Workspace.mScreenOrder` 原样写进 `workspaceScreens` 表。一旦把我们注入的
-     * 运行时虚拟屏写进去，原车在重建桌面（日夜切换等）时就会把这张「空屏」恢复出来，
-     * 而我们注入的场景页宿主并不会随之恢复 —— 于是首页变成一片空白、画中画也永远不拉起。
-     * 虚拟屏只是运行时产物，不应该进原车数据库。
+     * 关键约束：原车 `Workspace` 调用 `updateWorkspaceScreenOrder(ctx, mScreenOrder, ...)` 时，
+     * 直接传入了存活的 `Workspace.mScreenOrder`（E03 为 `o000000`）引用！若原地 `iterator.remove()`，
+     * 会导致 `Workspace` 实际挂载的子 `CellLayout` 数量与 `mScreenOrder` 错位偏移 1 位，
+     * 进而在编辑模式拖拽松手触发 `Workspace.addWidgetPlus`（`o0000OOo`）时在同一空格重复添加缓存的
+     * `AddWidgetView`，引发 `IllegalStateException: The specified child already has a parent` 崩溃。
      */
     @JvmStatic
-    fun filterVirtualScreenIds(screens: java.util.ArrayList<*>?) {
-        val list = screens ?: return
-        runCatching {
-            val iterator = list.iterator()
-            var removed = 0
-            while (iterator.hasNext()) {
-                val id = (iterator.next() as? Number)?.toLong()
+    fun filterVirtualScreenIdsCopy(screens: java.util.ArrayList<*>?): java.util.ArrayList<*>? {
+        val list = screens ?: return null
+        return runCatching {
+            var hasVirtual = false
+            for (item in list) {
+                val id = (item as? Number)?.toLong()
                 if (id == VEHICLE_PAGE_SCREEN_ID || id == SCENE_PAGE_SCREEN_ID || id == SPLIT_HOME_SCREEN_ID) {
-                    iterator.remove()
+                    hasVirtual = true
+                    break
+                }
+            }
+            if (!hasVirtual) return@runCatching list
+            val filtered = java.util.ArrayList<Any?>(list.size)
+            var removed = 0
+            for (item in list) {
+                val id = (item as? Number)?.toLong()
+                if (id == VEHICLE_PAGE_SCREEN_ID || id == SCENE_PAGE_SCREEN_ID || id == SPLIT_HOME_SCREEN_ID) {
                     removed++
+                } else {
+                    filtered.add(item)
                 }
             }
             if (removed > 0) {
-                Log.i(TAG, "filtered $removed virtual screen id(s) before OEM workspaceScreens write")
+                Log.i(TAG, "cloned & filtered $removed virtual screen id(s) before OEM workspaceScreens write")
             }
+            filtered
+        }.getOrElse {
+            Log.w(TAG, "filterVirtualScreenIdsCopy failed", it)
+            list
+        }
+    }
+
+    /**
+     * 供原车 `CellLayout.addViewToCellLayout`（E03 混淆为 `OooO0OO`）在 `addView` 前兜底调用：
+     * 若待挂载子视图仍残留旧父容器引用（如原厂编辑态 `AddWidgetView` 复用异常），先安全解绑再挂载，杜绝桌面崩溃。
+     */
+    @JvmStatic
+    fun detachViewFromParentIfNeeded(child: View?) {
+        val parent = child?.parent as? ViewGroup ?: return
+        runCatching {
+            Log.w(TAG, "detachViewFromParentIfNeeded: detaching ${child.javaClass.simpleName} from ${parent.javaClass.simpleName}")
+            parent.removeView(child)
         }.onFailure {
-            Log.w(TAG, "filterVirtualScreenIds failed", it)
+            Log.w(TAG, "detachViewFromParentIfNeeded failed", it)
         }
     }
 
@@ -506,6 +491,16 @@ object OemCardEnhancer {
             writeIntFieldAny(widgetInfo, 2, "spanY", "OooO0oo")
             val lp = hostView.layoutParams
             if (lp != null) {
+                val cellLayout = hostView.parent?.parent as? ViewGroup
+                if (cellLayout != null) {
+                    runCatching {
+                        findMethodAny(
+                            cellLayout.javaClass,
+                            arrayOf("markCellsAsUnoccupiedForView", "OoooOOO"),
+                            View::class.java,
+                        )?.invoke(cellLayout, hostView)
+                    }
+                }
                 val lpCellX = (readFieldAny(lp, "cellX", "OooO00o") as? Int) ?: clampedX
                 val fixedLpX = if (targetX >= 2) lpCellX.coerceIn(0, 1) else lpCellX.coerceIn(0, 2)
                 writeIntFieldAny(lp, fixedLpX, "cellX", "OooO00o")
@@ -515,6 +510,15 @@ object OemCardEnhancer {
                 writeIntFieldAny(lp, targetX, "cellHSpan", "OooO0o")
                 writeIntFieldAny(lp, 2, "cellVSpan", "OooO0oO")
                 hostView.layoutParams = lp
+                if (cellLayout != null) {
+                    runCatching {
+                        findMethodAny(
+                            cellLayout.javaClass,
+                            arrayOf("markCellsAsOccupiedForView", "o000oOoO"),
+                            View::class.java,
+                        )?.invoke(cellLayout, hostView)
+                    }
+                }
                 hostView.requestLayout()
                 (hostView.parent as? View)?.requestLayout()
                 (hostView.parent?.parent as? View)?.requestLayout()
@@ -550,18 +554,21 @@ object OemCardEnhancer {
         restoreOemSystemBars(activity)
         ensureBackendStarted(activity.applicationContext)
         ensureWallpaperBackdrop(activity)
-        scheduleMountWallpaperScenePage(activity)
+        if (activeScenePageRef?.get()?.isAttachedToWindow != true) {
+            scheduleMountWallpaperScenePage(activity)
+        } else {
+            activeScenePageRef?.get()?.reloadStyleAndLayout()
+        }
         activeWallpaperRef?.get()?.onHostResume()
-        appDockBackdrop.hide()
-        startDockRowWatch()
         schedulePipResumeWake(activity)
-        activeVehicleCardRef?.get()?.refreshNow()
-        activeScenePageRef?.get()?.reloadStyleAndLayout()
+        if (VehicleController.initialized) {
+            activeVehicleCardRef?.get()?.refreshNow()
+        }
         scheduleClearRedundantWindowBg(activity)
         mainHandler.removeCallbacks(vehicleSignalTicker)
-        mainHandler.post(vehicleSignalTicker)
+        mainHandler.postDelayed(vehicleSignalTicker, 1000L)
         scheduleWallpaperCarouselIfEnabled(activity.applicationContext)
-        scheduleStartupUpdateCheck(activity)
+        // 已移除开机自动检查更新逻辑（在线更新仅由用户在设置页手动打开触发）
     }
 
     /**
@@ -588,10 +595,11 @@ object OemCardEnhancer {
         HomeForeground.isForeground = true
         restoreOemSystemBars(activity)
         schedulePipResumeWake(activity)
-        startDockRowWatch()
         // 原车日夜切换重建桌面后会走一次 onNewIntent（singleInstance），
-        // 这里再确认一次场景页在位，避免重建后那一次挂载没赶上工作区就绪而一直空着首页。
-        scheduleMountWallpaperScenePage(activity)
+        // 仅当场景页尚未在位时才补挂，避免正常按 Home 时重复触发挂载扫描。
+        if (activeScenePageRef?.get()?.isAttachedToWindow != true) {
+            scheduleMountWallpaperScenePage(activity)
+        }
     }
 
     @JvmStatic
@@ -600,7 +608,6 @@ object OemCardEnhancer {
             backendContext?.let { OemThemeConfig.reload(it) }
             activeWallpaperRef?.get()?.refresh()
             activeScenePageRef?.get()?.reloadStyleAndLayout(force = true)
-            appDockBackdrop.invalidate()
             activeVehicleCardRef?.get()?.refreshTheme(force = true)
             for (ref in activeCustomHostByKind.values) {
                 val host = ref.get() ?: continue
@@ -614,11 +621,10 @@ object OemCardEnhancer {
         }
     }
 
-    /** 一键卸载前在主线程撤掉 Dock 浮层与画中画，避免卸载过程中残留悬浮窗口。 */
+    /** 一键卸载前在主线程撤掉画中画，避免卸载过程中残留悬浮窗口。 */
     @JvmStatic
     fun releaseOverlaysForUninstall() {
         mainHandler.post {
-            runCatching { appDockBackdrop.hide() }
             runCatching { activePipRef?.get()?.release("oem_uninstall") }
         }
     }
@@ -631,11 +637,16 @@ object OemCardEnhancer {
     fun restoreOemSystemBars(ctx: Context) {
         runCatching {
             val current = Settings.Global.getString(ctx.contentResolver, "policy_control")
-            if (!current.isNullOrBlank() && current != "null") {
+            val hadImmersive = !current.isNullOrBlank() && current != "null"
+            if (hadImmersive) {
                 SystemOps.applyPolicyControl(ctx.applicationContext, "null")
                 Log.i(TAG, "cleared immersive policy_control (was=$current) to keep OEM bottom dock visible")
             }
-            SystemOps.setStatusBarDisabled(ctx.applicationContext, 0)
+            // 仅进程首次或刚清完沉浸策略时调用一次 StatusBarManager.disable(0)，避免每次 onResume 反复走反射 Binder IPC
+            if (!statusBarResetDone || hadImmersive) {
+                statusBarResetDone = true
+                SystemOps.setStatusBarDisabled(ctx.applicationContext, 0)
+            }
         }.onFailure {
             Log.w(TAG, "restoreOemSystemBars failed", it)
         }
@@ -707,13 +718,16 @@ object OemCardEnhancer {
     }
 
     private fun scheduleMountWallpaperScenePage(activity: Activity) {
+        if (activeScenePageRef?.get()?.isAttachedToWindow == true) return
         pendingSceneMount?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
             pendingSceneMount = null
+            if (activity.isFinishing || activity.isDestroyed) return@Runnable
             ensureWallpaperScenePage(activity)
         }
         pendingSceneMount = r
-        mainHandler.postDelayed(r, 150L)
+        // 下一帧立即尝试挂载（0ms 延后替代旧 150ms），在首帧合成前完成 -1 屏插入与默认屏落位，消除冷启动跳屏闪烁
+        mainHandler.post(r)
     }
 
     /**
@@ -830,18 +844,27 @@ object OemCardEnhancer {
         addMethod.invoke(cellLayout, sceneHost, 0, 0, lp, true)
         activeScenePageRef = WeakReference(sceneHost)
 
-        // 不再强制注入不可删除的虚拟分栏屏（9002）：高德画中画与媒体播放作为独立原厂小组件自由增删/换位。
-        // 将负一屏壁纸歌词页（index=0）右侧的原厂主屏（index=1）设为默认首页并切到该屏。
+        // 将负一屏壁纸歌词页（-1 屏）右侧的原厂主屏设为默认首页；
+        // 若是日夜切换触发的 Activity.recreate()，则优先恢复重建前用户所在屏，避免被强行拉回第 0 屏。
+        val defaultIdx = resolveNavDefaultPageIndex(workspace)
         if (workspace.childCount > 1) {
-            val defaultIdx = resolveNavDefaultPageIndex(workspace)
+            val nowMs = SystemClock.uptimeMillis()
+            val savedIdx = if (recreateSavedPageIndex >= 0 && nowMs - recreateSavedAtMs < RECONFIG_RECREATE_WINDOW_MS) {
+                recreateSavedPageIndex.coerceIn(0, workspace.childCount - 1)
+            } else {
+                -1
+            }
+            recreateSavedPageIndex = -1
+            val targetIdx = if (savedIdx >= 0) savedIdx else defaultIdx
             runCatching {
                 writeIntField(workspace, "mDefaultPage", defaultIdx)
                 writeIntField(workspace, "mOriginalDefaultPage", defaultIdx)
-                workspace.javaClass.getMethod("setCurrentPage", Int::class.javaPrimitiveType).invoke(workspace, defaultIdx)
+                if (readWorkspaceCurrentPage(workspace) != targetIdx) {
+                    workspace.javaClass.getMethod("setCurrentPage", Int::class.javaPrimitiveType).invoke(workspace, targetIdx)
+                }
                 initialDefaultPageApplied = true
             }
         }
-        val defaultIdx = resolveNavDefaultPageIndex(workspace)
         hookWorkspaceScrollForPip(workspace)
         syncPipWithWorkspace(workspace)
         Log.i(TAG, "mounted CarDesk -1 ScenePage ($SCENE_PAGE_SCREEN_ID), vehicleScreen=${readSeededVehicleScreenId(activity)}, defaultPage=$defaultIdx, pages=${workspace.childCount}")
@@ -866,16 +889,13 @@ object OemCardEnhancer {
         if (!dbFile.exists()) return false
 
         return runCatching {
-            val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READWRITE)
-            try {
-                // 等待原厂工作区完成首启建表与默认屏写入
-                val screenCount = db.rawQuery("SELECT COUNT(*) FROM workspaceScreens", null).use { c ->
+            // 1. 先只读检查原厂库是否就绪、是否已存在车辆卡片（只读阶段不触碰数据库文件）
+            val roCheck = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY).use { roDb ->
+                val screenCount = roDb.rawQuery("SELECT COUNT(*) FROM workspaceScreens", null).use { c ->
                     if (c.moveToFirst()) c.getInt(0) else 0
                 }
-                if (screenCount <= 0) return@runCatching false
-
-                // 若用户已手动添加过任一张新版车辆卡片，直接记下所在屏并标记已初始化，不重复添加
-                val existingScreenId = db.rawQuery(
+                if (screenCount <= 0) return@use -2L
+                roDb.rawQuery(
                     "SELECT screen FROM favorites WHERE appWidgetProvider LIKE ? OR appWidgetProvider LIKE ? OR appWidgetProvider LIKE ? LIMIT 1",
                     arrayOf(
                         "%OemVehicleStatusWidgetProvider%",
@@ -885,14 +905,31 @@ object OemCardEnhancer {
                 ).use { c ->
                     if (c.moveToFirst()) c.getLong(0) else -1L
                 }
-                if (existingScreenId >= 0L) {
-                    sp.edit()
-                        .putBoolean(PREF_VEHICLE_SCREEN_SEEDED, true)
-                        .putLong(PREF_VEHICLE_SCREEN_ID, existingScreenId)
-                        .apply()
-                    Log.i(TAG, "vehicle widgets already exist in launcher.db on screen=$existingScreenId, skip seeding")
+            }
+            if (roCheck == -2L) return@runCatching false
+            if (roCheck >= 0L) {
+                sp.edit()
+                    .putBoolean(PREF_VEHICLE_SCREEN_SEEDED, true)
+                    .putLong(PREF_VEHICLE_SCREEN_ID, roCheck)
+                    .apply()
+                Log.i(TAG, "vehicle widgets already exist in launcher.db on screen=$roCheck, skip seeding")
+                return@runCatching false
+            }
+
+            // 2. 首次修改原厂 launcher.db 前，在数据库未打开写入锁时一次性留存纯净原厂备份（供一键恢复原厂桌面无损还原）
+            val bakFile = java.io.File(dbFile.parentFile, LAUNCHER_DB_BACKUP_NAME)
+            if (!bakFile.exists() || bakFile.length() <= 0L) {
+                runCatching {
+                    dbFile.copyTo(bakFile, overwrite = true)
+                    Logx.i(LogTags.HOME, "已备份原厂纯净 launcher.db", "bak" to bakFile.name, "bytes" to bakFile.length())
+                }.onFailure {
+                    Logx.w(LogTags.HOME, "备份原厂 launcher.db 失败，中止写入 -2 屏以保护原厂数据", it)
                     return@runCatching false
                 }
+            }
+
+            val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READWRITE)
+            try {
 
                 val pkg = appCtx.packageName
                 val specs = listOf(
@@ -1420,18 +1457,14 @@ object OemCardEnhancer {
         pendingResumeWake = null
         pendingWindowBgClear?.let { mainHandler.removeCallbacks(it) }
         pendingWindowBgClear = null
-        pendingUpdateCheck?.let { mainHandler.removeCallbacks(it) }
-        pendingUpdateCheck = null
         mainHandler.removeCallbacks(vehicleSignalTicker)
         mainHandler.removeCallbacks(wallpaperCarouselTicker)
-        stopDockRowWatch()
         runCatching { HostTaskMigration.cancelAll() }
         HomeForeground.isForeground = false
         // 注意：不要在 onPause 里置 HomeForeground.isOnScreen = false 或调 pip.onHostStopped()！
         // Android 9 单 resumed 限制下，用户点击高德画中画或补一次 setFocusedStack 都会让桌面走 onPause，
         // 但桌面此时仍在屏上可见；只有真正 onStop 离开屏幕时才调用 onHostStopped()。
         activeWallpaperRef?.get()?.onHostPause()
-        showAppDockBackdrop(activity)
     }
 
     @JvmStatic
@@ -1453,6 +1486,19 @@ object OemCardEnhancer {
         if (activity.isChangingConfigurations()) {
             configChangedRecreate = true
         }
+        val nowMs = SystemClock.uptimeMillis()
+        if (activity.isChangingConfigurations() || nowMs - launcherPausedAtMs < RECONFIG_RECREATE_WINDOW_MS) {
+            runCatching {
+                val decor = activity.window?.decorView as? ViewGroup
+                val ws = decor?.let { findViewByClassName(it, OemTargetProfile.workspaceClassName) as? ViewGroup }
+                if (ws != null) {
+                    recreateSavedPageIndex = readWorkspaceCurrentPage(ws)
+                    recreateSavedAtMs = nowMs
+                }
+            }
+        } else {
+            recreateSavedPageIndex = -1
+        }
         pendingResumeWake?.let { mainHandler.removeCallbacks(it) }
         pendingResumeWake = null
         pendingWindowBgClear?.let { mainHandler.removeCallbacks(it) }
@@ -1463,11 +1509,8 @@ object OemCardEnhancer {
         pendingSceneMount = null
         pendingSplitPageMount?.let { mainHandler.removeCallbacks(it) }
         pendingSplitPageMount = null
-        pendingUpdateCheck?.let { mainHandler.removeCallbacks(it) }
-        pendingUpdateCheck = null
         mainHandler.removeCallbacks(vehicleSignalTicker)
         mainHandler.removeCallbacks(wallpaperCarouselTicker)
-        stopDockRowWatch()
         runCatching { HostTaskMigration.cancelAll() }
         HomeForeground.isForeground = false
         HomeForeground.isOnScreen = false
@@ -1483,9 +1526,6 @@ object OemCardEnhancer {
         sceneMountAttempt = 0
         closeVehicleDetail()
         closeDoorAlert()
-        closeUpdateDialog()
-        cachedAppPaneRef = null
-        cachedHotseatRef = null
         activeWallpaperRef?.get()?.release()
         activeWallpaperRef = null
         activeScenePageRef = null
@@ -1521,12 +1561,17 @@ object OemCardEnhancer {
             }.onFailure {
                 Logx.e(LogTags.HOME, "OemCardEnhancer 后端日志初始化失败", it)
             }
-            // 将重的车控/媒体/按键/RRO 初始化推迟到首帧渲染之后并在后台线程分担，消除冷启动主线程卡顿
-            mainHandler.postDelayed({ startDeferredBackend(appCtx) }, 220L)
+            // 分层静默冷启动调度（绝不阻塞首帧，不集中抢占 CPU/Binder，不弹任何打扰窗）：
+            // - Phase 1a (+350ms 主线程)：车控与车辆信号采样器
+            // - Phase 1b (+750ms 主线程)：媒体控制与方控按键（后台线程）
+            // - Phase 2  (+2500ms 低优先后台线程)：保活、静默日夜校对、海拔、通知监听校验、遗留缓存清理等非首帧任务
+            mainHandler.postDelayed({ startPhase1Vehicle(appCtx) }, 350L)
+            mainHandler.postDelayed({ startPhase1MediaAndKeys(appCtx) }, 750L)
+            mainHandler.postDelayed({ startPhase2DeferredBackground(appCtx) }, 2500L)
         }
     }
 
-    private fun startDeferredBackend(appCtx: Context) {
+    private fun startPhase1Vehicle(appCtx: Context) {
         runCatching {
             val prefs = Prefs(appCtx)
             VehicleController.init(appCtx, prefs)
@@ -1534,58 +1579,89 @@ object OemCardEnhancer {
                 mainHandler.post { pushVehicleInfoIfChanged(info) }
             }
             VehicleSignalSampler.start(appCtx)
-            AltitudeDesk.onChanged = {
-                val snap = latestVehicleInfo
-                for (listener in vehicleInfoListeners) {
-                    runCatching { listener(snap) }
-                }
-                activeVehiclePageRef?.get()?.bind(snap)
-            }
-            runCatching { AltitudeDesk.start(appCtx) }
-                .onFailure { Logx.w(LogTags.ALT, "海拔采集启动失败", it) }
-            MusicController.get().retain(appCtx, "OemCardEnhancer")
-            appDockBackdrop.bindHost(appCtx)
-            scheduleWallpaperCarouselIfEnabled(appCtx)
-            activeScenePageRef?.get()?.reloadStyleAndLayout(force = true)
             activeVehicleCardRef?.get()?.refreshNow()
         }.onFailure {
-            Logx.e(LogTags.HOME, "OemCardEnhancer 后端主线程阶段初始化失败", it)
+            Logx.e(LogTags.HOME, "OemCardEnhancer Phase1 车控初始化失败", it)
+        }
+    }
+
+    private fun startPhase1MediaAndKeys(appCtx: Context) {
+        runCatching {
+            MusicController.get().retain(appCtx, "OemCardEnhancer")
+            scheduleWallpaperCarouselIfEnabled(appCtx)
+        }.onFailure {
+            Logx.e(LogTags.HOME, "OemCardEnhancer Phase1 媒体初始化失败", it)
         }
         Thread({
             runCatching {
                 val prefs = Prefs(appCtx)
+                runCatching { OemKeyRegistry.start(appCtx) }
+                    .onFailure { Logx.w(LogTags.KEYS, "方控按键通道启动失败", it) }
+                runCatching {
+                    var id = prefs.defaultMusicSource
+                    val fixedPkg = MediaSources.PRIMARY_PACKAGES[id]
+                    val fixedInstalled = !fixedPkg.isNullOrBlank() &&
+                        runCatching { appCtx.packageManager.getLaunchIntentForPackage(fixedPkg) != null }.getOrDefault(false)
+                    val nonFixedValid = id == MediaSources.BLUETOOTH_ID || id == MediaSources.USB_ID || id == "local"
+                    if (id.isBlank() || id == MediaSources.GENERIC_ID || (!fixedInstalled && !nonFixedValid)) {
+                        id = MediaSources.QQ_ID
+                        prefs.defaultMusicSource = id
+                    }
+                    MusicController.get().onDefaultMediaSourceChanged(id)
+                    prefs.musicSource = id
+                }.onFailure { Logx.w(LogTags.MEDIA, "默认媒体源应用失败", it) }
+            }.onFailure {
+                Logx.e(LogTags.HOME, "OemCardEnhancer Phase1 按键后台初始化失败", it)
+            }
+        }, "cardesk-oem-keys-init").start()
+    }
+
+    private fun startPhase2DeferredBackground(appCtx: Context) {
+        Thread({
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                val prefs = Prefs(appCtx)
                 OemKeepAliveService.ensureStarted(appCtx)
                 runCatching { OemDayNightController.start(appCtx) }
                     .onFailure { Logx.w(LogTags.THEME, "全局日夜联动控制器启动失败", it) }
-                Car3dAssets.purgeLegacyCacheAsync(appCtx)
-                runCatching { OemKeyRegistry.start(appCtx) }
-                    .onFailure { Logx.w(LogTags.KEYS, "方控按键通道启动失败", it) }
                 runCatching { OemRecentsSuppressor.restoreIfNeeded(appCtx, prefs) }
                     .onFailure { Logx.w(LogTags.HOME, "原车最近任务恢复失败", it) }
-                runCatching {
-                    val id = prefs.defaultMusicSource
-                    if (id != MediaSources.GENERIC_ID) {
-                        MusicController.get().onDefaultMediaSourceChanged(id)
-                        prefs.musicSource = id
-                    }
-                }.onFailure { Logx.w(LogTags.MEDIA, "默认媒体源应用失败", it) }
-                runCatching {
-                    MediaAppLauncher.launchAndPlay(
-                        context = appCtx,
-                        autoLaunchEnabled = prefs.autoLaunchMediaApp,
-                        sourceId = prefs.defaultMusicSource,
-                    )
-                }.onFailure { Logx.w(LogTags.MEDIA, "启动后唤起媒体 App 失败", it) }
-                runCatching { ClusterLyricsService.apply(appCtx) }
-                    .onFailure { Logx.w(LogTags.CLUSTER, "启动仪表歌词投射失败", it) }
+                if (prefs.autoLaunchMediaApp) {
+                    runCatching {
+                        MediaAppLauncher.launchAndPlay(
+                            context = appCtx,
+                            autoLaunchEnabled = true,
+                            sourceId = prefs.defaultMusicSource,
+                        )
+                    }.onFailure { Logx.w(LogTags.MEDIA, "启动后唤起媒体 App 失败", it) }
+                }
+                if (prefs.clusterOverlayEnabled) {
+                    runCatching { ClusterLyricsService.apply(appCtx) }
+                        .onFailure { Logx.w(LogTags.CLUSTER, "启动仪表歌词投射失败", it) }
+                }
                 ensureNotificationListenerEnabled(appCtx)
-                // Dock 羽化 RRO 已从开机自动安装移除，仅被动同步当前安装/启用状态
                 refreshDockOverlayState(appCtx)
-                Logx.i(LogTags.HOME, "OemCardEnhancer 后端初始化完成", "vehicleSource" to VehicleController.sourceLabel)
+                // 座舱实心底栏 RRO 延后到桌面首屏完全稳定后在后台静默核对一次；已生效态零动作、零闪烁
+                mainHandler.postDelayed({ OemDockStyleController.syncOnBootIdle(appCtx) }, 2000L)
+                // 海拔定位延后到 3s 后启动，避免冷启动抢占 LocationManager
+                mainHandler.postDelayed({
+                    AltitudeDesk.onChanged = {
+                        val snap = latestVehicleInfo
+                        for (listener in vehicleInfoListeners) {
+                            runCatching { listener(snap) }
+                        }
+                        activeVehiclePageRef?.get()?.bind(snap)
+                    }
+                    runCatching { AltitudeDesk.start(appCtx) }
+                        .onFailure { Logx.w(LogTags.ALT, "海拔采集启动失败", it) }
+                }, 500L)
+                // 旧版车模缓存清理延后到 +5s，避免冷启动期间碰磁盘
+                mainHandler.postDelayed({ Car3dAssets.purgeLegacyCacheAsync(appCtx) }, 2500L)
+                Logx.i(LogTags.HOME, "OemCardEnhancer 分层后端初始化完成", "vehicleSource" to VehicleController.sourceLabel)
             }.onFailure {
-                Logx.e(LogTags.HOME, "OemCardEnhancer 后端后台阶段启动失败", it)
+                Logx.e(LogTags.HOME, "OemCardEnhancer Phase2 后台初始化失败", it)
             }
-        }, "cardesk-oem-backend-init").start()
+        }, "cardesk-oem-backend-phase2").start()
     }
 
     /**
@@ -1717,6 +1793,13 @@ object OemCardEnhancer {
     private fun ensureNotificationListenerEnabled(appCtx: Context) {
         runCatching {
             val cn = ComponentName(appCtx.packageName, "com.cardesk.launcher.core.media.MediaNotificationListener")
+            val compFull = cn.flattenToString()
+            val compShort = cn.flattenToShortString()
+            val cur = Settings.Secure.getString(appCtx.contentResolver, "enabled_notification_listeners").orEmpty()
+            val items = cur.split(':').map { it.trim() }.filter { it.isNotEmpty() }
+            if (items.any { it.equals(compFull, ignoreCase = true) || it.equals(compShort, ignoreCase = true) }) {
+                return@runCatching
+            }
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE)
             if (nm != null) {
                 val ok = runCatching {
@@ -1728,17 +1811,13 @@ object OemCardEnhancer {
                     true
                 }.getOrDefault(false)
                 if (ok) {
-                    Logx.i(LogTags.MEDIA, "已通过 NotificationManager 自动授予通知监听权", "cn" to cn.flattenToShortString())
+                    Logx.i(LogTags.MEDIA, "已通过 NotificationManager 自动授予通知监听权", "cn" to compShort)
                     return@runCatching
                 }
             }
-            val comp = cn.flattenToString()
-            val cur = Settings.Secure.getString(appCtx.contentResolver, "enabled_notification_listeners").orEmpty()
-            val items = cur.split(':').map { it.trim() }.filter { it.isNotEmpty() }
-            if (items.any { it.equals(comp, ignoreCase = true) }) return@runCatching
-            val updated = (items + comp).joinToString(":")
+            val updated = (items + compFull).joinToString(":")
             Settings.Secure.putString(appCtx.contentResolver, "enabled_notification_listeners", updated)
-            Logx.i(LogTags.MEDIA, "已通过 Settings.Secure 写入通知监听权", "cn" to comp)
+            Logx.i(LogTags.MEDIA, "已通过 Settings.Secure 写入通知监听权", "cn" to compFull)
         }.onFailure {
             Logx.w(LogTags.MEDIA, "自动授予通知监听权失败", it)
         }
@@ -1775,196 +1854,6 @@ object OemCardEnhancer {
 
     private fun isPackageInstalled(pm: PackageManager, pkg: String): Boolean =
         runCatching { pm.getPackageInfo(pkg, 0); true }.getOrDefault(false)
-
-    /**
-     * 自动静默安装并启用 E03 原厂底栏透明 RRO 覆盖包。
-     */
-    private fun ensureOemDockGlassOverlay(appCtx: Context) {
-        val pkg = OemTargetProfile.dockRroPkg
-        val assetName = OemTargetProfile.dockRroAsset
-        val targetVer = OemTargetProfile.dockRroVersion
-        if (pkg.isBlank() || assetName.isBlank()) return
-        Thread {
-            runCatching {
-                val installedPkgInfo = runCatching {
-                    appCtx.packageManager.getPackageInfo(pkg, 0)
-                }.getOrNull()
-                @Suppress("DEPRECATION")
-                val installedVer = installedPkgInfo?.versionCode ?: 0
-                val sm = Class.forName("android.os.ServiceManager")
-                val binder = sm.getMethod("getService", String::class.java).invoke(null, "overlay") ?: run {
-                    Logx.w(LogTags.HOME, "OverlayManager 服务不可用")
-                    dockRroInstalled = false
-                    dockRroEnabled = false
-                    return@runCatching
-                }
-                val stub = Class.forName("android.content.om.IOverlayManager\$Stub")
-                val om = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching
-                val getInfoMethod = om.javaClass.getMethod("getOverlayInfo", String::class.java, Int::class.javaPrimitiveType)
-                fun readOverlayEnabled(): Boolean = runCatching {
-                    val infoObj = getInfoMethod.invoke(om, pkg, 0) ?: return@runCatching false
-                    val enabled = runCatching {
-                        infoObj.javaClass.getMethod("isEnabled").invoke(infoObj) as? Boolean
-                    }.getOrNull()
-                    enabled ?: infoObj.toString().contains("STATE_ENABLED")
-                }.getOrDefault(false)
-
-                Logx.i(LogTags.HOME, "检查Dock毛玻璃RRO", "pkg" to pkg, "installedVer" to installedVer, "targetVer" to targetVer)
-                if (installedVer < targetVer) {
-                    val installer = appCtx.packageManager.packageInstaller
-                    val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-                    val sid = installer.createSession(params)
-                    installer.openSession(sid).use { session ->
-                        appCtx.assets.open(assetName).use { input ->
-                            session.openWrite("overlay.apk", 0, -1).use { out ->
-                                input.copyTo(out)
-                                session.fsync(out)
-                            }
-                        }
-                        val pi = android.app.PendingIntent.getBroadcast(
-                            appCtx,
-                            sid,
-                            Intent("com.cardesk.oemdock.glass.overlay.INSTALLED"),
-                            android.app.PendingIntent.FLAG_UPDATE_CURRENT,
-                        )
-                        session.commit(pi.intentSender)
-                    }
-                    Thread.sleep(1500L)
-                    val afterVer = runCatching {
-                        @Suppress("DEPRECATION")
-                        appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
-                    }.getOrDefault(0)
-                    Logx.i(LogTags.HOME, "Dock毛玻璃RRO安装提交完成", "afterVer" to afterVer)
-                }
-
-                val ok = om.javaClass.getMethod(
-                    "setEnabled",
-                    String::class.java,
-                    Boolean::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                ).invoke(om, pkg, true, 0) as? Boolean
-                val finalVer = runCatching {
-                    @Suppress("DEPRECATION")
-                    appCtx.packageManager.getPackageInfo(pkg, 0).versionCode
-                }.getOrDefault(0)
-                val isNowEnabled = readOverlayEnabled()
-                dockRroInstalled = finalVer >= targetVer
-                dockRroEnabled = finalVer >= targetVer && isNowEnabled
-                mainHandler.post { activeWallpaperRef?.get()?.refresh() }
-                if (dockRroEnabled) {
-                    mainHandler.post { appDockBackdrop.ensureBelowNavBar() }
-                }
-                Logx.i(LogTags.HOME, "Dock毛玻璃RRO启用结果", "ok" to ok, "finalVer" to finalVer, "isNowEnabled" to isNowEnabled)
-            }.onFailure {
-                dockRroInstalled = false
-                dockRroEnabled = false
-                mainHandler.post { activeWallpaperRef?.get()?.refresh() }
-                Logx.w(LogTags.HOME, "Dock毛玻璃RRO安装或启用失败", it)
-            }
-        }.start()
-    }
-
-    private val appDockBackdrop = OemAppDockBackdrop()
-
-    /** 替换面板打开期间原厂把 Hotseat 变成带减号的 Dock 行压在面板上时，底板是否已由本轮询挂上。 */
-    private var dockRowBackdropShown = false
-
-    /**
-     * 轮询原厂 Dock 行（`Hotseat`）是否被显示出来。
-     *
-     * 长按 Dock 图标进「替换」面板时，E03 会把 Hotseat 变成一行带红色减号的 Dock 压在面板最后一行上，
-     * 而 RRO 已把 `navibar_bg` 置成全透明 —— 那一行既没有底色、又和面板内容叠在一起。
-     * 面板这条流程不经过 `Workspace.updateEditMode()`，只能直接看视图可见性。
-     *
-     * 820A 上替换面板打开时 Hotseat 是 GONE（底栏整条被收起），此时不需要也不能垫底板，
-     * 否则会在纯白面板底部多出一条模糊壁纸。
-     */
-    private val dockRowTicker = object : Runnable {
-        override fun run() {
-            val activity = launcherActivityRef?.get()
-            if (activity == null || activity.isFinishing || activity.isDestroyed) return
-            if (!HomeForeground.isForeground) return
-            val dockRow = runCatching { isOemDockRowShowing(activity) }.getOrDefault(false)
-            if (dockRow && !dockRowBackdropShown) {
-                dockRowBackdropShown = true
-                Logx.i(LogTags.HOME, "原厂 Dock 行显示在面板上，垫毛玻璃底板")
-                showAppDockBackdrop(activity)
-            } else if (!dockRow && dockRowBackdropShown) {
-                dockRowBackdropShown = false
-                Logx.i(LogTags.HOME, "原厂 Dock 行收起，收起毛玻璃底板")
-                appDockBackdrop.hide()
-            }
-            mainHandler.postDelayed(this, DOCK_ROW_POLL_MS)
-        }
-    }
-
-    /** 替换面板（`apppane_view`）在场、且原厂 `Hotseat` 这条 Dock 行可见。 */
-    private fun isOemDockRowShowing(activity: Activity): Boolean {
-        val decor = activity.window?.decorView as? ViewGroup ?: return false
-        if (cachedAppPaneId < 0) {
-            cachedAppPaneId = activity.resources.getIdentifier("apppane_view", "id", activity.packageName)
-        }
-        if (cachedHotseatId < 0) {
-            cachedHotseatId = activity.resources.getIdentifier("hotseat", "id", activity.packageName)
-        }
-        if (cachedAppPaneId == 0 || cachedHotseatId == 0) return false
-        val pane = cachedAppPaneRef?.get()?.takeIf { it.isAttachedToWindow }
-            ?: decor.findViewById<View>(cachedAppPaneId)?.also { cachedAppPaneRef = WeakReference(it) }
-            ?: return false
-        val hotseat = cachedHotseatRef?.get()?.takeIf { it.isAttachedToWindow }
-            ?: decor.findViewById<View>(cachedHotseatId)?.also { cachedHotseatRef = WeakReference(it) }
-            ?: return false
-        // 面板容器自身是 INVISIBLE（只让子视图画），所以不能拿 isShown / visibility == VISIBLE 判在场。
-        if (pane.visibility == View.GONE || pane.width <= 0) return false
-        return hotseat.visibility == View.VISIBLE && hotseat.width > 0
-    }
-
-    private fun startDockRowWatch() {
-        mainHandler.removeCallbacks(dockRowTicker)
-        dockRowBackdropShown = false
-        mainHandler.postDelayed(dockRowTicker, DOCK_ROW_POLL_MS)
-    }
-
-    private fun stopDockRowWatch() {
-        mainHandler.removeCallbacks(dockRowTicker)
-        dockRowBackdropShown = false
-    }
-
-    /**
-     * 其它应用前台时，在原厂透明底栏下方垫一块与桌面同款的模糊壁纸 Dock 底板，
-     * 避免透出应用自己的黑色 navigationBarColor（多媒体里灰蒙蒙/发黑）。
-     */
-    private fun showAppDockBackdrop(ctx: Context) {
-        if (!dockRroEnabled || OemTargetProfile.dockHeightDp <= 0f) {
-            appDockBackdrop.hide()
-            return
-        }
-        val navH = activeWallpaperRef?.get()?.navHeightPx()
-            ?: (OemTargetProfile.dockHeightDp * ctx.resources.displayMetrics.density + 0.5f).toInt()
-        appDockBackdrop.show(navH)
-    }
-
-    private fun setDockGlassOverlayActive(active: Boolean) {
-        val pkg = OemTargetProfile.dockRroPkg
-        if (pkg.isBlank() || dockRroDesiredActive == active) return
-        dockRroDesiredActive = active
-        Thread {
-            runCatching {
-                val sm = Class.forName("android.os.ServiceManager")
-                val binder = sm.getMethod("getService", String::class.java).invoke(null, "overlay") ?: return@runCatching
-                val stub = Class.forName("android.content.om.IOverlayManager\$Stub")
-                val om = stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder) ?: return@runCatching
-                om.javaClass.getMethod(
-                    "setEnabled",
-                    String::class.java,
-                    Boolean::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                ).invoke(om, pkg, active, 0)
-            }.onFailure {
-                Log.w(TAG, "setDockGlassOverlayActive($active) failed", it)
-            }
-        }.start()
-    }
 
     // ------------------------------------------------------------------ 第1屏统一分栏：高德画中画 | 长按调节条 | 媒体播放卡片
 
@@ -2349,87 +2238,6 @@ object OemCardEnhancer {
         activeDoorAlertRef = null
         if (dialog != null) {
             dialog.dismissAnimated { (dialog.parent as? ViewGroup)?.removeView(dialog) }
-        }
-    }
-
-    /**
-     * 桌面启动自动检测更新：延迟 [UpdateStartupCheck.CHECK_DELAY_MS] 在后台线程拉取对应车型的
-     * R2 更新清单，发现新版且未被用户「稍后」跳过时，在桌面弹出 [UpdateAvailableDialog]；
-     * 用户点「立即更新」后切入 [UpdateDialog] 自动下载与安装。
-     */
-    private fun scheduleStartupUpdateCheck(activity: Activity) {
-        pendingUpdateCheck?.let { mainHandler.removeCallbacks(it) }
-        val ref = WeakReference(activity)
-        val r = Runnable {
-            pendingUpdateCheck = null
-            val act = ref.get() ?: return@Runnable
-            if (act.isFinishing || act.isDestroyed || !HomeForeground.isForeground) return@Runnable
-            if (activeUpdateDialogRef?.get()?.parent != null ||
-                activeVehiclePageRef?.get()?.parent != null ||
-                activeDoorAlertRef?.get()?.parent != null
-            ) {
-                return@Runnable
-            }
-            val appCtx = act.applicationContext
-            val prefs = Prefs(appCtx)
-            UpdateStartupCheck.maybeCheck(appCtx, prefs) { release ->
-                showUpdateAvailableDialog(release)
-            }
-        }
-        pendingUpdateCheck = r
-        mainHandler.postDelayed(r, UpdateStartupCheck.CHECK_DELAY_MS)
-    }
-
-    private fun showUpdateAvailableDialog(release: R2Release) {
-        val activity = launcherActivityRef?.get() ?: return
-        if (activity.isFinishing || activity.isDestroyed || !HomeForeground.isForeground) return
-        if (activeUpdateDialogRef?.get()?.parent != null ||
-            activeVehiclePageRef?.get()?.parent != null ||
-            activeDoorAlertRef?.get()?.parent != null
-        ) {
-            return
-        }
-        val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
-        runCatching {
-            val prefs = Prefs(activity.applicationContext)
-            val pal = resolveActivePalette(activity, prefs)
-            val dialog = UpdateAvailableDialog(activity, pal, release).apply {
-                tag = TAG_UPDATE_DIALOG_OVERLAY
-                onUpdate = {
-                    closeUpdateDialog()
-                    Logx.event(LogTags.SETTING, "启动更新：用户选择立即更新", "version" to release.version)
-                    val update = UpdateDialog(
-                        activity,
-                        pal,
-                        autoDownload = release,
-                        channel = AppUpdate.normalizeChannel(prefs.updateChannel),
-                    ).apply {
-                        tag = TAG_UPDATE_DIALOG_OVERLAY
-                        onClose = { closeUpdateDialog() }
-                    }
-                    mountDesignOverlay(content, update)
-                    activeUpdateDialogRef = WeakReference(update)
-                }
-                onLater = {
-                    prefs.updateSkippedVersionCode = release.versionCode
-                    Logx.event(LogTags.SETTING, "启动更新：用户选择稍后", "versionCode" to release.versionCode)
-                    closeUpdateDialog()
-                }
-            }
-            mountDesignOverlay(content, dialog)
-            activeUpdateDialogRef = WeakReference(dialog)
-        }.onFailure {
-            Logx.w(LogTags.SETTING, "弹出桌面更新提示框失败", it)
-        }
-    }
-
-    private fun closeUpdateDialog() {
-        val dialog = activeUpdateDialogRef?.get()
-        activeUpdateDialogRef = null
-        if (dialog is DialogSheet) {
-            dialog.dismissAnimated { (dialog.parent as? ViewGroup)?.removeView(dialog) }
-        } else if (dialog != null) {
-            (dialog.parent as? ViewGroup)?.removeView(dialog)
         }
     }
 
@@ -3141,7 +2949,6 @@ object OemCardEnhancer {
                 )
                 OemWidgetKind.CLIMATE -> OemCabinControlWidgetCard(ctx, night, compact = isCompact)
                 OemWidgetKind.QUICK_APPS -> OemQuickAppsCard(ctx, night, compact = isCompact)
-                OemWidgetKind.CARLINK_FUSION -> OemCarLinkFusionCard(ctx, night, compact = isCompact)
                 OemWidgetKind.CLOCK_WEATHER -> OemClockWeatherCard(ctx, night, compact = isCompact)
                 OemWidgetKind.TRIP_ENERGY -> OemRangeEnergyWidgetCard(ctx, night, compact = isCompact) {
                     openVehicleDetail(activity ?: ctx)
@@ -3175,12 +2982,22 @@ object OemCardEnhancer {
                             val decor = act.window?.decorView as? ViewGroup ?: return@post
                             val ws = findViewByClassName(decor, OemTargetProfile.workspaceClassName) as? ViewGroup
                                 ?: return@post
-                            if (!initialDefaultPageApplied && ws.childCount > 1) {
+                            if (!initialDefaultPageApplied && findScenePageHost(ws) != null && ws.childCount > 1) {
                                 val defaultIdx = resolveNavDefaultPageIndex(ws)
+                                val nowMs = SystemClock.uptimeMillis()
+                                val savedIdx = if (recreateSavedPageIndex >= 0 && nowMs - recreateSavedAtMs < RECONFIG_RECREATE_WINDOW_MS) {
+                                    recreateSavedPageIndex.coerceIn(0, ws.childCount - 1)
+                                } else {
+                                    -1
+                                }
+                                recreateSavedPageIndex = -1
+                                val targetIdx = if (savedIdx >= 0) savedIdx else defaultIdx
                                 runCatching {
                                     writeIntField(ws, "mDefaultPage", defaultIdx)
                                     writeIntField(ws, "mOriginalDefaultPage", defaultIdx)
-                                    ws.javaClass.getMethod("setCurrentPage", Int::class.javaPrimitiveType).invoke(ws, defaultIdx)
+                                    if (readWorkspaceCurrentPage(ws) != targetIdx) {
+                                        ws.javaClass.getMethod("setCurrentPage", Int::class.javaPrimitiveType).invoke(ws, targetIdx)
+                                    }
                                     initialDefaultPageApplied = true
                                 }
                             }

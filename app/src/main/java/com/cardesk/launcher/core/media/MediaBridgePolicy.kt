@@ -48,7 +48,6 @@ object MediaBridgePolicy {
         "com.netease.cloudmusic.iot",
         "com.tencent.qqmusiccar",
         "com.tencent.qqmusic",
-        "com.kugou.android.auto",
         "cn.kuwo.kwmusiccar",
         "cn.kuwo.kwmusiccarclone",
         "com.luna.music.car",
@@ -86,6 +85,11 @@ object MediaBridgePolicy {
         "com.android.bluetooth",
         "com.ecarx.btmusic",
         "com.ecarx.bluetooth",
+    )
+
+    /** 第三方 CarPlay 投屏应用（EasyPlay 等）：走标准 Android 会话/媒体键，无原车 MediaCenter 客户端。 */
+    private val CARPLAY_PACKAGES = listOf(
+        "com.shihab.diplay.legacy",
     )
 
     /**
@@ -126,13 +130,30 @@ object MediaBridgePolicy {
     }
 
     /**
+     * 第三方 CarPlay 投屏应用（EasyPlay：`com.shihab.diplay.legacy`）。
+     *
+     * EasyPlay 通过 `RemoteControlClient` + `LegacyMediaKeyReceiver` 发布 Android 媒体会话，
+     * 并未接入原车 `ecarx.xsf.mediacenter`：
+     * - 若将其当作原车自带音源而 `unregister` 让出方控，原车会把方向盘按键交回默认爱趣听；
+     * - 若对其 `requestPlay` 抢占原车焦点，又可能干扰外部投屏音频通道；
+     * 因此与蓝牙音乐一致采用「只转报 + 接管方控转发」策略（[isRelayOnly]）。
+     */
+    fun isCarPlaySource(pkg: String?): Boolean {
+        val p = pkg?.trim()?.lowercase().orEmpty()
+        if (p.isEmpty()) return false
+        return CARPLAY_PACKAGES.contains(p) ||
+            p.contains("diplay") ||
+            p.contains("xcertplay")
+    }
+
+    /**
      * 这个包的歌名 / 播放态能不能**转报**给原车仪表（[isEligible] 的超集）。
      *
-     * 目前 = 三方在线播放器 + 系统蓝牙音乐。放开蓝牙是因为原车没有蓝牙音乐的
-     * MediaCenter owner（见 [isBluetoothSource]）；**收音机 / USB / 系统多媒体仍然不碰**，
+     * 目前 = 三方在线播放器 + 系统蓝牙音乐 + CarPlay（EasyPlay）。**收音机 / USB / 系统多媒体仍然不碰**，
      * 它们有自己的 owner，抢过来只会让原车功能失效。
      */
-    fun isBridgeable(pkg: String?): Boolean = isEligible(pkg) || isBluetoothSource(pkg)
+    fun isBridgeable(pkg: String?): Boolean =
+        isEligible(pkg) || isBluetoothSource(pkg) || isCarPlaySource(pkg)
 
     /**
      * 这个来源是不是**只转报**（转报歌名/播放态给仪表，但绝不抢播放入口）。
@@ -160,7 +181,7 @@ object MediaBridgePolicy {
      * / `updateCurrentProgress`（喂仪表）都照旧，唯独不 `requestPlay`、不
      * `updateCurrentSourceType` —— 不碰原车的当前音源，就不会动手机那条音频通路。
      */
-    fun isRelayOnly(pkg: String?): Boolean = isBluetoothSource(pkg)
+    fun isRelayOnly(pkg: String?): Boolean = isBluetoothSource(pkg) || isCarPlaySource(pkg)
 
     /**
      * 要不要向原车「抢占播放权」（`requestPlay` + `updateCurrentSourceType`）。
@@ -388,7 +409,7 @@ object MediaBridgePolicy {
     fun isNativeSource(pkg: String?): Boolean {
         val p = pkg?.trim().orEmpty()
         if (p.isEmpty() || p == MEDIA_CENTER_PACKAGE) return false
-        if (isBluetoothSource(p)) return false
+        if (isBluetoothSource(p) || isCarPlaySource(p)) return false
         return !isEligible(p)
     }
 

@@ -93,7 +93,7 @@ class KeyActionExecutor(
     /** 单击定时器（双击窗口到期后触发）。 */
     private val singleRunnable = Runnable {
         if (voiceDetector.onSingleTimeout() == KeyGesture.Gesture.SINGLE) {
-            execute(KeyActionResolver.voice(prefs, KeyActionResolver.VoiceSlot.CLICK), "语音键单击")
+            executeOrOemVoice(KeyActionResolver.voice(prefs, KeyActionResolver.VoiceSlot.CLICK), "语音键单击")
         }
     }
 

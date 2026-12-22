@@ -22,12 +22,6 @@ import com.cardesk.launcher.core.Palettes
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SceneQuickControls
 import com.cardesk.launcher.core.Skin
-import com.cardesk.launcher.core.WEATHER_KEY_CITY
-import com.cardesk.launcher.core.WEATHER_KEY_DISTRICT
-import com.cardesk.launcher.core.WEATHER_KEY_SKY
-import com.cardesk.launcher.core.WEATHER_KEY_TEMP
-import com.cardesk.launcher.core.WEATHER_PREFS_NAME
-import com.cardesk.launcher.core.WeatherDesk
 import com.cardesk.launcher.core.dock.DockBottomProbe
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
@@ -74,7 +68,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
     private var navGuideSource: AmapDesktopGuide? = null
     private var navGuideRaw: AmapDesktopGuide.Guide? = null
     private var navLanesRaw: String? = null
-    private var weatherDesk: WeatherDesk? = null
+    private var pendingNavGuideStart: Runnable? = null
     private var lastFitKey: String = ""
 
     private val tickRunnable = object : Runnable {
@@ -223,7 +217,7 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         MusicController.get().addListener(this)
         MusicController.get().addActionStateListener(this)
         VehicleController.addObserver(hvacObserver)
-        startNavGuideAndWeather()
+        scheduleNavGuideStart()
         reloadStyleAndLayout()
         fitScale()
         mainHandler.removeCallbacks(tickRunnable)
@@ -243,100 +237,78 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         super.onDetachedFromWindow()
         attached = false
         mainHandler.removeCallbacks(tickRunnable)
-        stopNavGuideAndWeather()
+        pendingNavGuideStart?.let { mainHandler.removeCallbacks(it) }
+        pendingNavGuideStart = null
+        stopNavGuide()
         MusicController.get().removeListener(this)
         MusicController.get().removeActionStateListener(this)
         VehicleController.removeObserver(hvacObserver)
     }
 
-    private fun startNavGuideAndWeather() {
-        // 1) 高德导航引导卡 & 巡航红绿灯数据源
-        if (navGuideSource == null) {
-            runCatching {
-                val src = AmapDesktopGuide(
-                    context.applicationContext,
-                    object : AmapDesktopGuide.Listener {
-                        override fun onGuide(guide: AmapDesktopGuide.Guide) {
-                            navGuideRaw = guide
-                            if (guide.lanes.isNotEmpty()) navLanesRaw = guide.lanes
-                            post { applyNavGuide() }
-                        }
-
-                        override fun onLanes(raw: String) {
-                            navLanesRaw = raw
-                            post { applyNavGuide() }
-                        }
-
-                        override fun onTrafficLight(signal: AmapTrafficLight.Signal?) {
-                            post { applyNavGuide() }
-                        }
-
-                        override fun onCruise() {
-                            post { applyNavGuide() }
-                        }
-
-                        override fun onStopped() {
-                            navGuideRaw = null
-                            navLanesRaw = null
-                            post { applyNavGuide() }
-                        }
-
-                        override fun onCityChanged(city: String) {
-                            if (city.isNotBlank()) {
-                                post {
-                                    scenePage.weatherCity = city
-                                    scenePage.invalidate()
-                                }
-                            }
-                        }
-                    },
-                )
-                src.start()
-                navGuideSource = src
-                Logx.i(LogTags.HOME, "首页导航引导卡广播监听已启动")
-            }.onFailure {
-                Logx.w(LogTags.HOME, "首页导航引导卡启动失败", it)
-            }
+    /**
+     * 延后 2.5s 再启动高德导航引导广播监听，避免冷启动首帧期间发广播提前唤起高德抢占资源；
+     * 同时不再在 -1 页启动冗余 WeatherDesk（`scenePage.hideAllCards=true` 不绘制天气，时钟天气卡片自行维护）。
+     */
+    private fun scheduleNavGuideStart() {
+        if (navGuideSource != null) return
+        pendingNavGuideStart?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingNavGuideStart = null
+            if (attached) startNavGuide()
         }
-        // 2) 右上角天气数据源
+        pendingNavGuideStart = r
+        mainHandler.postDelayed(r, 2500L)
+    }
+
+    private fun startNavGuide() {
+        if (navGuideSource != null) return
         runCatching {
-            val sp = context.applicationContext.getSharedPreferences(WEATHER_PREFS_NAME, Context.MODE_PRIVATE)
-            val c = sp.getString(WEATHER_KEY_CITY, "").orEmpty()
-            val d = sp.getString(WEATHER_KEY_DISTRICT, "").orEmpty()
-            val s = sp.getString(WEATHER_KEY_SKY, "").orEmpty()
-            val t = if (sp.contains(WEATHER_KEY_TEMP)) sp.getInt(WEATHER_KEY_TEMP, Int.MIN_VALUE) else Int.MIN_VALUE
-            if (c.isNotBlank()) scenePage.weatherCity = c
-            if (d.isNotBlank()) scenePage.weatherDistrict = d
-            if (s.isNotBlank()) scenePage.weatherSky = s
-            if (t != Int.MIN_VALUE) scenePage.weatherTemp = t
-        }
-        if (weatherDesk == null) {
-            runCatching {
-                weatherDesk = WeatherDesk(
-                    context.applicationContext,
-                    object : WeatherDesk.Listener {
-                        override fun onWeather(city: String, district: String, sky: String, temp: Int?) {
-                            post {
-                                if (city.isNotBlank()) scenePage.weatherCity = city
-                                if (district.isNotBlank()) scenePage.weatherDistrict = district
-                                if (sky.isNotBlank()) scenePage.weatherSky = sky
-                                if (temp != null) scenePage.weatherTemp = temp
-                                scenePage.invalidate()
-                            }
+            val src = AmapDesktopGuide(
+                context.applicationContext,
+                object : AmapDesktopGuide.Listener {
+                    override fun onGuide(guide: AmapDesktopGuide.Guide) {
+                        navGuideRaw = guide
+                        if (guide.lanes.isNotEmpty()) navLanesRaw = guide.lanes
+                        post { applyNavGuide() }
+                    }
+
+                    override fun onLanes(raw: String) {
+                        navLanesRaw = raw
+                        post { applyNavGuide() }
+                    }
+
+                    override fun onTrafficLight(signal: AmapTrafficLight.Signal?) {
+                        post { applyNavGuide() }
+                    }
+
+                    override fun onCruise() {
+                        post { applyNavGuide() }
+                    }
+
+                    override fun onStopped() {
+                        navGuideRaw = null
+                        navLanesRaw = null
+                        post { applyNavGuide() }
+                    }
+
+                    override fun onCityChanged(city: String) {
+                        if (city.isNotBlank()) {
+                            post { scenePage.weatherCity = city }
                         }
-                    },
-                ).also { it.start() }
-            }.onFailure {
-                Logx.w(LogTags.HOME, "首页天气服务启动失败", it)
-            }
+                    }
+                },
+            )
+            src.start()
+            navGuideSource = src
+            Logx.i(LogTags.HOME, "首页导航引导卡广播监听已启动（延迟静默加载）")
+        }.onFailure {
+            Logx.w(LogTags.HOME, "首页导航引导卡启动失败", it)
         }
     }
 
-    private fun stopNavGuideAndWeather() {
+    private fun stopNavGuide() {
         runCatching { navGuideSource?.stop() }
         navGuideSource = null
-        runCatching { weatherDesk?.stop() }
-        weatherDesk = null
     }
 
     private fun applyNavGuide() {
@@ -392,9 +364,6 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         CardStyle.applyRadius(prefs.cardRadius)
         Skin.apply(cardPal, dialogPal = pal, dockOpacity = prefs.dockOpacity)
 
-        val layoutStore = CardLayout.PrefsStore(prefs)
-        scenePage.layoutStore = layoutStore
-        scenePage.cardLayout = CardLayout.normalize(layoutStore.load() ?: CardLayout.DEFAULT)
         scenePage.carModel = prefs.carModel
         scenePage.showCenterLyric = prefs.sceneLyricEnabled
         scenePage.lyricScale = prefs.sceneLyricScalePct / 100f
@@ -402,22 +371,23 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
         scenePage.lyricOffsetX = prefs.sceneLyricOffsetX.toFloat()
         scenePage.lyricOffsetY = prefs.sceneLyricOffsetY.toFloat()
         scenePage.lyricLayout = LyricLayout.fromKey(prefs.sceneLyricLayout)
-        val ctrlStore = SceneQuickControls.PrefsStore(prefs)
-        scenePage.quickControls = SceneQuickControls.normalize(ctrlStore.load())
-        scenePage.refreshQuickControls()
-        scenePage.refreshQuickApps()
+        if (!scenePage.hideAllCards) {
+            val layoutStore = CardLayout.PrefsStore(prefs)
+            scenePage.layoutStore = layoutStore
+            scenePage.cardLayout = CardLayout.normalize(layoutStore.load() ?: CardLayout.DEFAULT)
+            val ctrlStore = SceneQuickControls.PrefsStore(prefs)
+            scenePage.quickControls = SceneQuickControls.normalize(ctrlStore.load())
+            scenePage.refreshQuickControls()
+            scenePage.refreshQuickApps()
+        }
         val vState = runCatching { VehicleController.state }.getOrNull()
             ?: com.cardesk.launcher.vehicle.HvacState()
         scenePage.bind(latestVehicleInfo, vState, prefs.wallpaper)
         bottomCardsRow.applyTheme(night, force = force)
         bottomCardsRow.refreshOrder()
-        bottomCardsRow.refreshControls(force = true)
-        bottomCardsRow.refreshApps(force = true)
+        bottomCardsRow.refreshApps(force = force)
         bottomCardsRow.bindVehicleInfo(latestVehicleInfo)
         bottomCardsRow.bindHvac(vState)
-        bottomCardsRow.bindControlExtras(
-            hotspotOn = HotspotController.isEnablingOrEnabled(context),
-        )
         syncTrack(MusicController.get().track)
         scenePage.invalidate()
     }
@@ -726,7 +696,6 @@ class OemScenePageHost(context: Context) : FrameLayout(context),
     private fun installedCarMusicSources(): List<Triple<String, String, String>> {
         val candidates = listOf(
             Triple("qq", "QQ音乐", "com.tencent.qqmusiccar"),
-            Triple("kugou", "酷狗", "com.kugou.android.auto"),
             Triple("netease", "网易云", "com.netease.cloudmusic.iot"),
             Triple("kuwo", "酷我", "cn.kuwo.kwmusiccar"),
             Triple("soda", "汽水", "com.luna.music.car"),

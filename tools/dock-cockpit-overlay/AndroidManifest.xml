@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.cardesk.oemdock.cockpit.overlay"
+    android:versionCode="1"
+    android:versionName="2.1.2">
+    <overlay
+        android:isStatic="false"
+        android:priority="20"
+        android:targetPackage="com.ecarx.systemui.plugin" />
+    <application
+        android:hasCode="false"
+        android:label="Neon Cockpit Solid Dock RRO" />
+</manifest>

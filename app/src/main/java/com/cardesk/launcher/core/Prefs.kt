@@ -219,18 +219,7 @@ class Prefs(context: Context) {
             .putInt("design_video_wallpaper_backend", VideoWallpaper.normalizeBackend(v))
             .apply()
 
-    // 注：原 `vehicle_source` 已退役，纯 E03 实车版底层固定走真车通道。
-
-    /**
-     * 自定义更新地址。
-     *
-     * **不再使用**：更新源固定为 GitHub Releases
-     * （`github.com/Bigcaibird/cardesk`），检测由用户手动触发。
-     * 键保留是为了老设备上的偏好数据不报错，将来要恢复「自定义源」直接能用。
-     */
-    var updateUrl: String
-        get() = sp.getString("update_url", "") ?: ""
-        set(value) { sp.edit().putString("update_url", value).apply() }
+    // 注：原 `vehicle_source` 与 `update_url` 已退役，纯 E03 实车版底层固定走真车通道与固定 HTTPS OTA 源。
 
     /** 最近一次从桌面启动的应用包名（分屏/浮窗入口用）。 */
     var lastAppPkg: String
@@ -340,14 +329,12 @@ class Prefs(context: Context) {
         set(value) = setIntValue("accent_color", value)
 
     /**
-     * 增强桌面 UI 风格（`oem_ui_style`）：
-     * - `"muse"` = **灵动**（默认：流体水银导航、1px 顶部高光、弹性触感、无界车况骨架）
-     * - `"tesla"` = **极简**（哑光直觉平面、水平分段条、克制硬朗圆角）
+     * 增强桌面统一 Neon UI 风格（已合并为单一风格，忽略历史残留值）。
      */
     var oemUiStyle: String
-        get() = stringValue("oem_ui_style", "muse").let { if (it == "tesla") "tesla" else "muse" }
-        set(value) {
-            sp.edit().putString("oem_ui_style", if (value == "tesla") "tesla" else "muse").commit()
+        get() = "neon"
+        set(@Suppress("UNUSED_PARAMETER") value) {
+            sp.edit().putString("oem_ui_style", "neon").commit()
         }
 
     /**
@@ -372,6 +359,18 @@ class Prefs(context: Context) {
                 else -> "cobalt"
             }
             sp.edit().putString("oem_color_theme", normalized).commit()
+        }
+
+    /**
+     * E03 原厂底栏（`CarNavigationBar`）视觉样式（`oem_dock_style`）：
+     * - `"cockpit"` = 座舱融合实心（默认：夜间曜石深灰 `#FF12151B` / 日间柔雾灰白 `#FFF2F4F8`，柔和图标与细分割线）
+     * - `"stock"` = 原厂默认底栏（一键无损还原出厂夜纯黑 `#FF000000` / 日浅灰 `#FFF8F8F8`）
+     */
+    var oemDockStyle: String
+        get() = if (stringValue("oem_dock_style", "cockpit") == "stock") "stock" else "cockpit"
+        set(value) {
+            val normalized = if (value == "stock") "stock" else "cockpit"
+            sp.edit().putString("oem_dock_style", normalized).commit()
         }
 
     // 氛围灯
@@ -975,6 +974,27 @@ class Prefs(context: Context) {
         return map[key] ?: map[file.trim()]
     }
 
+    /** 是否曾通过云端应用库安装并记录过指定包名的版本（用于同 versionCode 热修包升级识别）。 */
+    fun hasCloudPackageRecord(packageName: String): Boolean {
+        val pkg = packageName.trim()
+        if (pkg.isBlank()) return false
+        return readCloudPackageMap().values.any { it == pkg }
+    }
+
+    /** 卸载指定包名时同步清理包名映射记录。 */
+    fun clearCloudPackageRecords(packageName: String) {
+        val pkg = packageName.trim()
+        if (pkg.isBlank()) return
+        val map = readCloudPackageMap()
+        val filtered = map.filterValues { it != pkg }
+        if (filtered.size != map.size) {
+            setStringValue(
+                "cloud_installed_pkg_map",
+                filtered.entries.joinToString("|") { "${it.key}=${it.value}" },
+            )
+        }
+    }
+
     private fun readCloudPackageMap(): Map<String, String> {
         val raw = stringValue("cloud_installed_pkg_map", "")
         if (raw.isBlank()) return emptyMap()
@@ -994,7 +1014,7 @@ class Prefs(context: Context) {
      * 这里存 id，文案可由 [com.cardesk.launcher.core.media.MediaSources] 还原。
      */
     var musicSource: String
-        get() = stringValue("design_music_source_v1", "generic")
+        get() = stringValue("design_music_source_v1", "qq")
         set(value) = setStringValue("design_music_source_v1", value)
 
     /**
@@ -1015,7 +1035,7 @@ class Prefs(context: Context) {
      * 用户在卡片上临时切了别的，**不**会改这一项 —— 下次启动仍回到默认源。
      */
     var defaultMusicSource: String
-        get() = stringValue("default_music_source_v1", "generic")
+        get() = stringValue("default_music_source_v1", "qq")
         set(value) = setStringValue("default_music_source_v1", value)
 
     /**

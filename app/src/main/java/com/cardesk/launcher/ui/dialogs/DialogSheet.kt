@@ -29,7 +29,6 @@ import com.cardesk.launcher.ui.Ui
 import com.cardesk.launcher.ui.anim.Motion
 import com.cardesk.launcher.ui.anim.MotionSpec
 import com.cardesk.launcher.ui.pressFeedback
-import com.cardesk.launcher.ui.shell.NavSlotBarView
 import com.cardesk.launcher.ui.widget.OverlayBackdrop
 
 /**
@@ -82,6 +81,9 @@ abstract class DialogSheet(
     protected val panelWidth: Int = width
     protected val panelHeight: Int = height
 
+    /** [flowContent] 创建的可滚动内容容器，用于窄高视口收缩面板时同步更新高度。 */
+    private var flowScroll: ScrollView? = null
+
     /** 正在退场（连点两下「关闭」只退场一次）。 */
     private var dismissing = false
 
@@ -125,20 +127,8 @@ abstract class DialogSheet(
         backdrop.alpha = 0f
     }
 
-    /**
-     * 对话框给**增强导航栏**让位。
-     *
-     * 只有在**开启增强导航栏**时，
-     * 对话框窗口高度才减去导航栏高度（遮罩不覆盖导航栏）；普通模式返回 0，
-     * 对话框铺满整屏。
-     */
-    protected fun dockClearancePx(): Int {
-        val enabled = runCatching { Prefs(context.applicationContext).enhancedNav }.getOrDefault(false)
-        if (!enabled) return 0
-        // 排障场景：对话框底部被增强导航栏盖住 —— 记下让位高度
-        Logx.d(LogTags.SYS, "增强导航栏让位高度", "clearancePx" to NavSlotBarView.WIDE_HEIGHT_PX, "dialog" to panelTitle)
-        return NavSlotBarView.WIDE_HEIGHT_PX
-    }
+    /** 兼容保留接口（原独立版增强导航栏已下线，OEM 模式底栏避让统一由 [bottomReservePx] 承载）。 */
+    protected fun dockClearancePx(): Int = 0
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
@@ -149,20 +139,36 @@ abstract class DialogSheet(
         }
         val clearance = maxOf(dockClearancePx(), bottomReservePx)
         if (clearance <= 0) return
+        val availH = (Design.H.toInt() - clearance).coerceAtLeast(480)
         val lp = layoutParams as? FrameLayout.LayoutParams
-        if (lp != null && lp.bottomMargin < clearance) {
-            lp.bottomMargin = clearance
-            layoutParams = lp
+        if (lp != null) {
+            if (lp.height == LayoutParams.MATCH_PARENT) {
+                if (lp.bottomMargin < clearance) {
+                    lp.bottomMargin = clearance
+                    layoutParams = lp
+                }
+            } else if (lp.height > availH) {
+                // 宿主以固定设计坐标高度（如 1920×1080）挂载时，仅设 bottomMargin 不会收缩 View 高度，
+                // 必须将自身高度收缩到可见区 availH，内部 Gravity.CENTER 才会落在底栏之上的视觉正中。
+                lp.height = availH
+                layoutParams = lp
+            }
         }
         // 同时校准固定 topMargin 或超高面板，确保 E03 原厂底栏永不遮挡弹窗底边
         val sheetLp = sheet.layoutParams as? LayoutParams ?: return
-        val availH = (Design.H.toInt() - clearance).coerceAtLeast(480)
         val safeTop = 44
         val maxPanelH = (availH - safeTop - 16).coerceAtLeast(320)
         var changed = false
         if (sheetLp.height > maxPanelH) {
             sheetLp.height = maxPanelH
             changed = true
+            flowScroll?.let { scroll ->
+                val slp = scroll.layoutParams as? LayoutParams
+                if (slp != null) {
+                    slp.height = (maxPanelH - 118 - 28).coerceAtLeast(180)
+                    scroll.layoutParams = slp
+                }
+            }
         }
         if (hasExplicitTop) {
             val effH = sheetLp.height.coerceAtLeast(panelHeight)
@@ -377,6 +383,7 @@ abstract class DialogSheet(
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             addView(column, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
+        flowScroll = scroll
         place(scroll, 40, 118, panelWidth - 80, (panelHeight - 118 - 28).coerceAtLeast(180))
         return column
     }

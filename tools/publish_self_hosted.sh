@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 一键发布 E03 增强版 APK 与 latest.json 到自建 HTTPS 更新服务器（app-updater-vm）
+# 一键发布 E03 增强版 APK 与 latest.json 到 HTTPS 更新服务器（app-updater-vm）
 # 用法：
 #   bash tools/publish_self_hosted.sh \
-#     --apk dist/LynkScape-OEM-E03-521-4412-preview.apk \
+#     --apk dist/LynkScape-OEM-E03-512-4428-preview.apk \
 #     --channel preview \
 #     --notes "更新说明..."
 
@@ -91,7 +91,7 @@ manifest = {
     "versionCode": int(ver_code),
     "tag": f"v{ver_name}",
     "name": f"Neon E03 {ver_name} ({ver_code})",
-    "notes": notes_formatted or f"Neon E03 自建更新源版本 {ver_name} ({ver_code})",
+    "notes": notes_formatted or f"Neon E03 版本 {ver_name} ({ver_code})",
     "publishedAt": published_at,
     "apk": {
         "name": apk_name,

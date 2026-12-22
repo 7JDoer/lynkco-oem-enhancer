@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="navibar_bg">#ff12151b</color>
+    <color name="dock_icon_default">#ffe8ecf4</color>
+    <color name="navigation_bar_text_color">#ffe8ecf4</color>
+    <color name="dock_line">#16ffffff</color>
+</resources>

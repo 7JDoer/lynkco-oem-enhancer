@@ -69,7 +69,7 @@ class OemVehicleStateWidgetCard(
         orientation = VERTICAL
         setPadding(oemDpInt(context, 24), oemDpInt(context, 18), oemDpInt(context, 24), oemDpInt(context, 18))
 
-        // 1. 顶栏：极简 P R N D 档位条 + 驾驶模式 + 单一门盖状态摘要（零「车外 --°C」伪字段）
+        // 1. 顶栏：极简 P R D 档位条（已去掉 N 挡显示）+ 驾驶模式 + 单一门盖状态摘要
         val header = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -79,7 +79,7 @@ class OemVehicleStateWidgetCard(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        gearViews = listOf("P", "R", "N", "D").mapIndexed { idx, g ->
+        gearViews = listOf("P", "R", "D").mapIndexed { idx, g ->
             val tv = oemText(context, g, 32f, bold = true).apply {
                 gravity = Gravity.CENTER
                 minWidth = oemDpInt(context, 38)
@@ -267,8 +267,9 @@ class OemVehicleStateWidgetCard(
     private fun render(info: VehicleInfo) {
         val p = pal()
 
-        // 档位条（PRND）
-        val activeGear = info.gear.uppercase(Locale.ROOT).take(1).ifBlank { "P" }
+        // 档位条（P / R / D，已精简去掉 N 挡）
+        val rawGear = info.gear.uppercase(Locale.ROOT).take(1)
+        val activeGear = if (rawGear == "R" || rawGear == "D") rawGear else "P"
         for ((g, tv) in gearViews) {
             val selected = g == activeGear
             tv.setTextColor(if (selected) p.textMain else p.textMuted)
@@ -891,8 +892,7 @@ class OemCabinControlWidgetCard(
     private val tileDayNight: QuickActionTile
     private val tileSettings: QuickActionTile
 
-    // 1×2 展开态额外提供一键切风格 & 一键切主题
-    private var tileStyleSwitch: QuickActionTile? = null
+    // 1×2 展开态额外提供一键切主题配色
     private var tileThemeSwitch: QuickActionTile? = null
 
     private val infoListener: (VehicleInfo) -> Unit = { info ->
@@ -958,30 +958,23 @@ class OemCabinControlWidgetCard(
             applyTheme()
             renderState()
         }
-        tileSettings = QuickActionTile(context, OemIcon.SETTINGS, "增强设置", "风格 · 按键") {
+        tileSettings = QuickActionTile(context, OemIcon.SETTINGS, "增强设置", "配色 · 按键") {
             OemCardEnhancer.openEnhancedSettings(context)
         }
         r2.addView(tileDayNight, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
         r2.addView(tileSettings, LayoutParams(0, -1, 1f))
         addView(r2, LayoutParams(-1, 0, 1f).apply { topMargin = gap })
 
-        // 1×2 展开模式：第三排直达风格 / 配色切换
+        // 1×2 展开模式：第三排直达主题配色切换
         if (!compact) {
             val r3 = LinearLayout(context).apply { orientation = HORIZONTAL }
-            tileStyleSwitch = QuickActionTile(context, OemIcon.APPS_GRID, "切换风格", OemThemeConfig.style.label) {
-                val next = if (OemThemeConfig.isMuse) OemUiStyle.TESLA else OemUiStyle.MUSE_FLOW
-                OemThemeConfig.setStyle(context, next)
-                OemCardEnhancer.refreshWallpaperAndCards()
-                Toast.makeText(context, "已切换为 ${next.label} 风格", Toast.LENGTH_SHORT).show()
-            }
-            tileThemeSwitch = QuickActionTile(context, OemIcon.DROPLET, "切换主题", OemThemeConfig.theme.label) {
+            tileThemeSwitch = QuickActionTile(context, OemIcon.DROPLET, "切换配色", OemThemeConfig.theme.label) {
                 val all = OemColorTheme.values()
                 val next = all[(all.indexOf(OemThemeConfig.theme) + 1) % all.size]
                 OemThemeConfig.setTheme(context, next)
                 OemCardEnhancer.refreshWallpaperAndCards()
                 Toast.makeText(context, "已切换为「${next.label}」主题", Toast.LENGTH_SHORT).show()
             }
-            r3.addView(tileStyleSwitch, LayoutParams(0, -1, 1f).apply { rightMargin = gap })
             r3.addView(tileThemeSwitch, LayoutParams(0, -1, 1f))
             addView(r3, LayoutParams(-1, 0, 1f).apply { topMargin = gap })
         }
@@ -1053,7 +1046,6 @@ class OemCabinControlWidgetCard(
             active = false,
             p = p,
         )
-        tileStyleSwitch?.bind(sub = p.uiStyle.label, active = false, p = p)
         tileThemeSwitch?.bind(sub = p.colorTheme.label, active = true, p = p)
     }
 

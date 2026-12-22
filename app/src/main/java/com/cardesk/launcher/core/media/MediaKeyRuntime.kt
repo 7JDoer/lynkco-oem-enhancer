@@ -295,15 +295,17 @@ object MediaKeyRuntime {
             Logx.d(LogTags.MEDIA, "$TAG：忽略回环的全局播放键", "path" to path.name)
             return true
         }
+        val tracker = runCatching { MusicSessionTracker.get() }.getOrNull()
         val hasSession = runCatching {
-            MusicSessionTracker.get().controllablePackage() != null
+            tracker?.controllablePackage() != null
         }.getOrElse {
             Logx.w(LogTags.MEDIA, "$TAG：读取会话失败", it)
             false
         }
-        // 返工：没有会话就**一律吞掉**，不再给 QQ 车机版开「广播样本还在」
-        // 的例外 —— 那条通道最后会 startActivity 把播放器拉起来（验收 FAIL）。
-        val canDispatch = hasSession
+        val canColdStartPlay = !hasSession &&
+            (event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY) &&
+            runCatching { tracker?.canColdStartFromPlayKey() == true }.getOrDefault(false)
+        val canDispatch = hasSession || canColdStartPlay
 
         val verdict = MediaKeyRoute.decide(
             MediaKeyRoute.Input(

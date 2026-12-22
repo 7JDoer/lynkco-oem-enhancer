@@ -8,7 +8,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.cardesk.launcher.core.Palette
 import com.cardesk.launcher.core.apkstore.ApkEntry
-import com.cardesk.launcher.core.apkstore.ApkStore
 import com.cardesk.launcher.oem.widgets.OemGlassPalette
 import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
 import com.cardesk.launcher.oem.widgets.oemCardBg
@@ -17,7 +16,7 @@ import com.cardesk.launcher.oem.widgets.oemSurfaceBg
 import com.cardesk.launcher.ui.Ui
 
 /**
- * 云端应用列表的一行（双风格卡片 + 清晰来源标签 + 大字号易点击）。
+ * 云端应用列表的一行（双风格卡片 + 大字号易点击）。
  */
 object CloudAppRowView {
 
@@ -27,6 +26,7 @@ object CloudAppRowView {
         entry: ApkEntry,
         index: Int,
         installed: Boolean,
+        hasUpdate: Boolean = false,
         canUninstall: Boolean = false,
         isSystemUpdate: Boolean = false,
         onDownload: (ApkEntry) -> Unit,
@@ -56,10 +56,6 @@ object CloudAppRowView {
             it.rightMargin = 16
         })
 
-        val titleRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
         val titleText = Ui.text(
             context,
             entry.name.ifBlank { entry.file.substringAfterLast('/') },
@@ -70,16 +66,7 @@ object CloudAppRowView {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        titleRow.addView(titleText, LinearLayout.LayoutParams(0, -2, 1f))
-        if (entry.sourceLabel == ApkStore.SOURCE_SELF) {
-            val badge = Ui.text(context, "自建", 17f, gp.accent, bold = true).apply {
-                gravity = Gravity.CENTER
-                setPadding(12, 3, 12, 3)
-                background = oemCardBg(context, gp.accentSoft, gp.accentBorder, oemDp(context, gp.pillRadiusDp))
-            }
-            titleRow.addView(badge, LinearLayout.LayoutParams(-2, -2).also { it.leftMargin = 10 })
-        }
-        mid.addView(titleRow, LinearLayout.LayoutParams(-1, -2))
+        mid.addView(titleText, LinearLayout.LayoutParams(-1, -2))
 
         val line1 = buildString {
             append(entry.file)
@@ -112,16 +99,22 @@ object CloudAppRowView {
         }
         card.addView(right, LinearLayout.LayoutParams(-2, -2))
         val stateLabel = when {
-            isSystemUpdate -> "已覆盖系统版"
+            hasUpdate -> "有新版本可更新"
+            isSystemUpdate -> "已安装最新（系统增强）"
             installed -> "已安装"
             else -> "可下载"
+        }
+        val stateColor = when {
+            hasUpdate -> gp.accent
+            installed -> gp.ok
+            else -> gp.textMuted
         }
         val state = Ui.text(
             context,
             stateLabel,
             19f,
-            if (installed) gp.ok else gp.textMuted,
-            bold = installed,
+            stateColor,
+            bold = installed || hasUpdate,
         ).apply { gravity = Gravity.END }
         right.addView(state, LinearLayout.LayoutParams(-2, -2))
 
@@ -129,20 +122,26 @@ object CloudAppRowView {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
+        val primaryHighlight = !installed || hasUpdate
+        val btnLabel = when {
+            hasUpdate -> "更新"
+            installed -> "重新安装"
+            else -> "下载"
+        }
         val btn: TextView = Ui.text(
             context,
-            if (installed) "重新安装" else "下载",
+            btnLabel,
             20f,
-            if (installed) gp.textMain else pal.accentInk,
+            if (primaryHighlight) pal.accentInk else gp.textMain,
             bold = true,
         ).apply {
             gravity = Gravity.CENTER
             minHeight = 54
             minWidth = 122
-            background = if (installed) {
-                oemCardBg(context, gp.cardBg, gp.border, oemDp(context, gp.buttonRadiusDp))
-            } else {
+            background = if (primaryHighlight) {
                 oemCardBg(context, gp.accent, 0, oemDp(context, gp.buttonRadiusDp))
+            } else {
+                oemCardBg(context, gp.cardBg, gp.border, oemDp(context, gp.buttonRadiusDp))
             }
             setPadding(22, 12, 22, 12)
             oemAttachTactilePress(this)

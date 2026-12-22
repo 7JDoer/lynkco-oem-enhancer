@@ -594,6 +594,22 @@ object QqBroadcast {
         }
     }
 
+    /** 按指定秒数后台快进/快退（供语音「快进30秒 / 快退10秒」精准跳转，不抢前台焦点）。 */
+    fun sendSeekRelative(context: Context, forward: Boolean, seconds: Int): Boolean {
+        val sec = seconds.coerceIn(1, 3600)
+        val code = if (forward) CMD_SEEK_FORWARD else CMD_SEEK_BACK
+        val uri = "$SCHEME://?action=$URI_ACTION_CONTROL&m0=$code&m1=$sec"
+        return runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+                .setPackage(PACKAGE)
+            context.applicationContext.sendBroadcast(intent)
+            true
+        }.getOrElse {
+            Logx.w(LogTags.MEDIA, "给 QQ 音乐发快进/快退广播失败", it, "forward" to forward, "sec" to sec)
+            false
+        }
+    }
+
     /**
      * 收藏 / 取消收藏当前歌曲。
      *

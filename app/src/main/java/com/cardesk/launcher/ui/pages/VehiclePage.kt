@@ -39,6 +39,7 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
     private val gp = OemGlassPalette.of(pal.night)
 
     private val ignitionVal: TextView
+    private val ambientVal: TextView
     private val batteryVal: TextView
     private val oilVal: TextView
     private val brakeVal: TextView
@@ -164,6 +165,7 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
         }
 
         ignitionVal = addSensorRow("电源状态", first = true)
+        ambientVal = addSensorRow("车外温度")
         batteryVal = addSensorRow("蓄电池状态")
         oilVal = addSensorRow("机油液位")
         brakeVal = addSensorRow("制动液位")
@@ -257,7 +259,15 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
             else -> gp.textSub
         })
 
-        // 2. 蓄电池状态（含电压）
+        // 2. 车外实测环境温度（AmbTIndcd）
+        val hasAmbient = !info.ambientTemp.isNaN() && info.ambientTemp in -45f..70f
+        setText(
+            ambientVal,
+            if (hasAmbient) String.format(Locale.US, "%.1f °C", info.ambientTemp) else "--",
+            if (hasAmbient) gp.textMain else gp.textMuted,
+        )
+
+        // 3. 蓄电池状态（含电压）
         val battV = info.batteryVoltage?.takeIf { it > 0f }
         val battLow = info.batteryEnergyLevel == BatteryVoltageProbe.ENERGY_LEVEL_LOW ||
             (battV != null && battV < 11.8f)

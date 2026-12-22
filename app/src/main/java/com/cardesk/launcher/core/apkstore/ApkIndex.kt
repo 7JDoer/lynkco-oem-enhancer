@@ -13,7 +13,7 @@ import java.net.URLEncoder
  * @property size 字节数（0 = 清单没给 → 不做长度校验）。
  * @property sha256 十六进制小写摘要（空 = 清单没给 → 不做摘要校验）。
  * @property addedAt 上传时间（ISO 串，只用于展示）。
- * @property sourceLabel 来源标签（如 `自建源` / `上游源`，用于列表区分与插件优先级判定）。
+ * @property sourceLabel 可选来源标签（单一源模式下默认留空）。
  */
 data class ApkEntry(
     val name: String,
@@ -24,6 +24,8 @@ data class ApkEntry(
     val addedAt: String,
     val sourceLabel: String = "",
     val packageName: String = "",
+    val versionCode: Long = 0L,
+    val versionName: String = "",
 )
 
 /**
@@ -35,7 +37,7 @@ data class ApkEntry(
  * 约定放在固定路径上：
  *
  * ```
- * https://file.chuxi.bid/cardesk/apks.json
+ * https://ota.jdoer.com/apks/apks.json
  * ```
  *
  * ```json
@@ -95,7 +97,7 @@ data class ApkIndex(
          * 解析清单。
          *
          * @param json 清单原文。
-         * @param rootUrl 域名根地址（`https://file.chuxi.bid/`），
+         * @param rootUrl 域名根地址（`https://ota.jdoer.com/`），
          *   用来把 `key` 里的 R2 对象 key 拼成完整下载地址。
          * @return 解析结果；**结构完全不对时返回空清单**（调用方按「没有可装的包」处理）。
          */
@@ -140,6 +142,8 @@ data class ApkIndex(
                 addedAt = JsonLite.str(map, "addedAt").trim(),
                 sourceLabel = sourceLabel,
                 packageName = JsonLite.str(map, "packageName").trim(),
+                versionCode = JsonLite.long(map, "versionCode", 0L).coerceAtLeast(0L),
+                versionName = JsonLite.str(map, "versionName").trim(),
             )
         }
 

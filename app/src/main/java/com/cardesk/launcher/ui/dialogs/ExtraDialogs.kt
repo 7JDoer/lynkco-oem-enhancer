@@ -337,18 +337,16 @@ private fun hsvOf(color: Int): FloatArray {
  *
  * ## 更新源
  *
- * 原来是让用户手填一个 APK 地址（`prefs.updateUrl`）—— 填错就更新不了。
- * 接着固定检测**本项目自己的 GitHub Release**；
- * 成 **Cloudflare R2 自定义域**（`file.chuxi.bid`）：
- * 拉 `cardesk/latest.json` → 读出版本和安装包地址 → 和车机上装着的版本比。
+ * 读取 HTTPS 更新源（`ota.jdoer.com/oem-enhancer/e03/latest.json`），
+ * 读出版本和安装包地址（强制 HTTPS + 64 位 SHA-256 校验）并与车机当前版本比对。
  *
  * 车机在国内访问 `api.github.com` 又慢又不稳，R2 走 Cloudflare 自己的 CDN。
  * 清单格式见 `core/update/R2Release.kt`。
  *
  * ## 检测时机：启动自动检测一次 + 手动
  *
- * 桌面启动 3 秒后自动检测一次（只查清单，不自动下载）；用户也可以在对话框里
- * 点「检查更新」手动再查。下载始终要用户点按钮才会开始。
+ * 仅在用户主动打开本弹窗时检查更新（不在开机进桌面时自动请求或弹窗）；
+ * 打开弹窗后自动发起检查，省去再手动点一次「检查更新」的多余操作。下载始终由用户确认后开始。
  *
  * ## 下载与安装
  *
@@ -361,8 +359,9 @@ class UpdateDialog(
     pal: Palette,
     private val autoDownload: R2Release? = null,
     private val channel: String = AppUpdate.CHANNEL_STABLE,
+    private val autoCheckOnOpen: Boolean = true,
 ) :
-    DialogSheet(context, pal, 880, 660, "在线更新") {
+    DialogSheet(context, pal, 880, 620, "在线更新") {
 
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     @Volatile
@@ -370,8 +369,22 @@ class UpdateDialog(
     private var checking = false
     private var downloading = false
 
-    private val status = Ui.text(context, "状态：尚未检查", 22f, glassPal.textMain, bold = true)
-    private val detail = Ui.text(context, "", 20f, glassPal.textMain).apply { setLineSpacing(8f, 1f) }
+    private val status = Ui.text(
+        context,
+        if (autoDownload == null && autoCheckOnOpen) "状态：正在检查更新…" else "状态：尚未检查",
+        22f,
+        glassPal.textMain,
+        bold = true,
+    ).apply {
+        fontFeatureSettings = "tnum"
+        includeFontPadding = false
+    }
+    private val detail = Ui.text(
+        context,
+        if (autoDownload == null && autoCheckOnOpen) "正在获取最新版本清单，请稍候…" else "",
+        20f,
+        glassPal.textMain,
+    ).apply { setLineSpacing(8f, 1f) }
     private val bar = OemPillProgressBar(context).apply {
         max = 100
         progress = 0
@@ -380,12 +393,12 @@ class UpdateDialog(
     }
     private val footer = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
+        gravity = Gravity.END or Gravity.CENTER_VERTICAL
     }
-    private val checkBtn: TextView = chip("检查更新", active = false, sizePx = 22f, padH = 30, padV = 14) { check() }
+    private val checkBtn: TextView = chip("重新检查", active = false, sizePx = 22f, padH = 30, padV = 14) { check() }
     private val downloadBtn: TextView = primaryButton("下载并更新", 22f) {
         pendingRelease?.let { (rel, allowDowngrade) -> download(rel, allowDowngrade) }
-    }.apply { visibility = View.INVISIBLE }
+    }.apply { visibility = View.GONE }
     private var pendingRelease: Pair<R2Release, Boolean>? = null
 
     init {
@@ -406,14 +419,20 @@ class UpdateDialog(
         content.addView(detailScroll, Ui.linear(-1, 0, 1f, 0, 14))
         content.addView(bar, Ui.linear(-1, 14, 0f, 0, 14))
         content.addView(footer, Ui.linear(-1, 62, 0f, 0, 16))
-        footer.addView(checkBtn, Ui.linear(-2, 60, 0f, 14))
-        footer.addView(downloadBtn, Ui.linear(-2, 60))
+        footer.addView(checkBtn, Ui.linear(-2, 60))
+        footer.addView(downloadBtn, Ui.linear(-2, 60).apply { leftMargin = 14 })
 
-        autoDownload?.let { release ->
+        if (autoDownload != null) {
             handler.post {
                 if (!alive) return@post
-                onChecked(AppUpdate.CheckResult.Available(release, AppUpdate.versionLabel(context)))
-                download(release)
+                onChecked(AppUpdate.CheckResult.Available(autoDownload, AppUpdate.versionLabel(context)))
+                download(autoDownload)
+            }
+        } else if (autoCheckOnOpen) {
+            setCheckEnabled(false)
+            handler.post {
+                if (!alive) return@post
+                check()
             }
         }
     }
@@ -422,7 +441,7 @@ class UpdateDialog(
         Ui.text(context, text, 20f, glassPal.textSub).apply { setLineSpacing(6f, 1f) }
 
     private fun setStatus(text: String) {
-        if (status.text != text) Motion.nudge(status)
+        if (status.text == text) return
         status.text = text
     }
 
@@ -440,7 +459,7 @@ class UpdateDialog(
         bar.progress = 0
         bar.visibility = View.INVISIBLE
         pendingRelease = null
-        downloadBtn.visibility = View.INVISIBLE
+        downloadBtn.visibility = View.GONE
         Logx.event(
             LogTags.SETTING, "检查更新（手动触发）",
             "channel" to AppUpdate.channelLabel(channel),
@@ -503,7 +522,7 @@ class UpdateDialog(
         setStatus("状态：正在下载更新包…")
         bar.visibility = View.VISIBLE
         bar.progress = 0
-        downloadBtn.visibility = View.INVISIBLE
+        downloadBtn.visibility = View.GONE
         Thread {
             val file = AppUpdate.download(context, release) { p ->
                 handler.post {

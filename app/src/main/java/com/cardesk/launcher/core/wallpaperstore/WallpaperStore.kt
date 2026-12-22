@@ -20,7 +20,7 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * 在线壁纸资源库（自建 HTTPS：`ota.jdoer.com/cardesk/wallpapers.json`）。
+ * 在线壁纸资源库（HTTPS：`ota.jdoer.com/cardesk/wallpapers.json`）。
  *
  * 仅提供静态高清壁纸（含严选 1920×1080 座舱壁纸与历史静态壁纸全量镜像，已移除耗内存的动态视频壁纸）：
  * 下载后走 [CustomWallpaper.importFromFile] 裁切落盘，并保留源文件在 `Download/CarDesk/wallpapers/` 方便离线复用。

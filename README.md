@@ -7,44 +7,51 @@
 >
 > Based on lynkco-oem-enhancer (<https://github.com/Bigcaibird/lynkco-oem-enhancer>).
 
-面向领克 03 / E03（Android 10 / API 29，实车固件 `20.01.01.233740.240512 / 691`）的原厂桌面 `ecarx.launcher3` 深度定制与定点增强工程。
+面向领克 03 / E03（Android 10 / API 29，固件 `512` · `20.01.01.233740.240512`）的原厂桌面 `ecarx.launcher3` 深度定制与定点增强工程。
 
-当前正式版本：**`v2.1.0`（`versionCode = 4427`）** · 自建 HTTPS OTA：`https://ota.jdoer.com`
+当前版本：**`v2.1.3`（`versionCode = 4431`）** · HTTPS OTA：`https://ota.jdoer.com`
 
 ---
 
 ## 核心特性
 
-### 1. 保留原厂稳定底座 + 精简重构交互
-- **100% 保留原厂领克桌面骨架**：原厂实心底栏 Dock（不启用透明毛玻璃 RRO）、`:appsvr` 应用抽屉、高德画中画主屏及全部系统广播。
-- **双设计风格 × 5 套主题色一键切换**：支持「灵境（Muse）」与「极简（Minimal）」两套设计体系，以及 5 套主题配色（含极夜萤绿等），设置项原子持久化，重启/重进不回退。
-- **日落日出自动日夜模式**：内置经纬度天文算法（[SolarTimes.kt](app/src/main/java/com/cardesk/launcher/core/SolarTimes.kt)），默认按日落/日出同步全车及高德日夜状态。
-- **无毛玻璃、文字优先**：移除冗余图标与视觉噪点；裁掉氛围灯、局域网传输、启停控制、自动任务、驾驶模式自动切换、视频壁纸与后台音频 FFT 频谱采集，释放 CPU/内存。
+### 1. 保留原厂稳定底座 + 单一 Neon 座舱设计语言
+- **100% 保留原厂领克桌面骨架**：保留原厂底部空调 Dock 键位、`:appsvr` 应用抽屉、高德画中画主屏及全部系统广播。
+- **单一 Neon 设计体系 × 5 套四字主题色**：统一收敛为单一高辨识度 **Neon** 座舱风格（防眩哑光矿石实底、顶部 `1px` 微高光收边、同心圆角层级、矢量居中指示箭头、等宽 `tnum` 动态读数与弹性触感反馈），搭配全新 **「暗夜内刃」应用图标** 与 **5 套主题配色（石墨钴蓝 / 玄碳炽橙 / 黑曜暖炭 / 缪斯霜紫 / 极夜萤绿）**，原子持久化且跨进程同步至小咔 AI 配置面板。
+- **底栏 (Dock) 座舱融合与一键无损还原**：内置 `8 KB` 纯实心座舱融合底栏覆盖层（`com.cardesk.dockcockpit.rro`，夜间曜石深灰 / 日间柔雾灰白 + 壁纸底边 `1px` 收边线 + 卡片/翻页圆点黄金对齐），支持在「设置 → 外观与日夜 → 底栏样式」一键无损切回原厂默认底栏。
+- **日落日出自动日夜 & 静默极速冷启动**：内置 NOAA 离线天文日出/日落算法（[SolarTimes.kt](app/src/main/java/com/cardesk/launcher/core/SolarTimes.kt)）；彻底裁除旧独立桌面死代码、开机自动检查更新、氛围灯、局域网传输、启停控制、自动任务、视频壁纸、后台音频 FFT 频谱与无用手机融合卡片，冷启动三级异步挂载零闪烁、不跳屏。
 
-### 2. `-2` 车况主屏与 E03 真车信号适配
-- **高对比 03 纯深灰俯视车模**（内置 `assets/car3d/lynk03_clean_darkgray.png`），支持四门 + 前机盖 + 后备箱全车六门/盖事件驱动毫秒级刷新（全关状态保持干净留白）。
-- **E03 挡位融合判定**：因 E03 网关未透传变速箱 P 挡锁止信号，在 `GearIndcn (0x743B)` + `DrvrDesDir (0x73FD)` 基础上融合电子手刹灯 `EpbLampReq (0x7432)` 与车速/溜车状态（`VehSpdLgtSafe` / `VehMtnStSafe`），自动区分 P/N/D/R，并订阅 EPB 实时回调无节流推送。
-- **仪表盘同口径平均油耗**：优先读取 DIM 仪表盘广播 `CarSignalManager.getFuCnsAvg (0x7356)`，次选 `PA_TS_TripAverageConsumption`（支持 `PAFloatType` 与 `areaId = 0x20000000`），避免被单程分段桶拉偏。
-- **「监测与快捷」精简弹窗 + 车机快捷入口**：空调（`HvacControlService` 官方通道）、车辆设置（`CLEAR_TASK` 清理蓝牙残留态）、蓝牙设置、我的汽车、**信号自检**（含挡位与油耗原始寄存器实时核验及一键刷新）。
+### 2. `-2` 车况主屏与 E03 真车仪表级信号对齐
+- **高对比 03 纯深灰俯视数字孪生**（内置 `assets/car3d/lynk03_clean_darkgray.png`），支持四门 + 前机盖 + 后备箱全车六门/盖事件驱动毫秒级刷新（全关状态静默留白，移除冗余车模切换开关与读不到的空占位项）。
+- **E03 极简 `P / R / D` 三挡显示**：顺应 E03 网关硬件边界，车况屏直接移除 `N` 挡展示，仅保留 `P / R / D` 三挡（基于 `GearIndcn (0x743B)` + `DrvrDesDir (0x73FD)` 硬件直出，零启发式误判）。
+- **仪表盘 `行程2` 同口径全程油耗 & 实测车外环温**：
+  - 接入 `CarSignalManager.getAmbTIndcd() (0x7351..0x7353)` 及 `VHAL 0x21407351` 车外实测环境温度（同时向小咔 AI 同步实时天气与环温快照）；
+  - 重构全行程油耗融合算法（`PA_TS_fuelStats100` + `PA_TS_fuelStats10` 分段桶余数 + 城市驻车怠速燃油补偿 + `FuCnsAvg` 优先通道），与仪表盘 `行程2` 平均油耗读数精准对齐。
+- **「监测与快捷」精简双栏弹窗**：传感器实时监测 + 经实车核验的 5 项快捷入口（空调、车辆设置、蓝牙设置、我的汽车、信号自检）。
 
-### 3. `-1` 歌词与场景屏（`1 : 2 : 1` 黄金三卡）
+### 3. `-1` 歌词与场景屏（`1 : 2 : 1` 黄金三卡）& 智能音源协同
 - **左卡（导航）**：高德实时 TBT 引导 / 巡航道路名 / 待机快捷「回家 / 去公司」。
 - **中卡（宽幅媒体控制 + 三态音源切换）**：
-  - 支持 `[ QQ音乐 / 酷狗… ] [ 蓝牙 ] | [ CarPlay ]` 快速切源（长按车机源切换默认播放器，切车机待机不抢播）；
-  - **蓝牙长标题/播客防误杀**：跨音源切歌不继承旧标题，播客期数、冒号结构标题与 ≥10 分钟长音频不再被误判为滚动歌词；
-  - **无蓝牙会话自动唤起**：点击蓝牙且当前无蓝牙会话时，通过 Android 10 AVRCP `BluetoothMediaBrowserService` → E03 `IMediaCenterInternalApiSvc(SOURCE_TYPE_BT=2)` → 原车多媒体宿主三级兜底自动唤起；
-  - **CarPlay 防误触保护**：独立分隔线 + 宽间距隔离，首次点击进入 3 秒「再点确认」武装态，彻底杜绝行车误触跳转全屏。
-- **右卡（快捷应用）**：默认高德地图 / QQ音乐 / EasyPlay / 蓝牙设置，支持长按自定义。
+  - 支持 `[ 车机 ] [ 蓝牙 ] | [ CarPlay ]` 快速切源（真实发声音源自动记忆同步，蓝牙或车机实际播放时自动对齐当前音源状态）；
+  - **蓝牙长标题/播客防误杀**：跨音源切歌不继承旧标题，播客期数、结构化标题与 ≥10 分钟长音频不被误判为滚动歌词；
+  - **无蓝牙会话三级自动唤起 & 隔夜蓝牙静默预激活**：点击蓝牙无会话时自动三级唤起；熄火前为蓝牙音源时，下次点火及手机蓝牙重连后后台静默下发 `BluetoothMediaBrowserService.onPrepare()` 预激活 A2DP Sink 焦点（100% 静音不自启，手机点播客即刻出声，免进原车「多媒体」）；
+  - **CarPlay 防误触保护**：独立分隔线 + 宽间距物理隔离，首次点击进入 3 秒「再点确认」武装态，杜绝行车误触切走画面。
+- **右卡（快捷应用）**：默认高德地图 / QQ 音乐 / EasyPlay / 蓝牙设置，支持长按自定义。
+- **四级方控智能音源调度与小咔 AI V3 单通道精准控音**：
+  - **四级方控路由**：① 混音器真实出声音源优先 → ② CarPlay 按键中继防抢焦点 → ③ 全暂停恢复最近存活会话 → ④ 无任何音源时**仅按「播放/暂停键」**冷启动并起播 QQ 音乐；
+  - **小咔 AI 单通道联动**：通过受 `WRITE_SECURE_SETTINGS` 权限保护的 `com.cardesk.media.VOICE_CMD` 定向广播统一承接小咔 AI 语音控音（播放/暂停/切歌/重播/快进快退 N 秒/单曲·随机·列表循环/收藏/推荐音乐/搜歌点播），彻底杜绝唤醒爱趣听或双倍切歌。
 
-### 4. 设置体系（7 大分组）与运维能力
-- 精简重组为 **外观与日夜 / 壁纸与歌词 / 方向盘与按键 / 媒体源 / 更新与插件 / 维护与重启 / 高级与关于**。
-- **双源云端应用 & 壁纸**：自建源（可通过 `OEM_UPDATE_HOST` 配置）优先，上游源过滤掉 820A 应用；支持单项插件/云应用安全卸载。
-- **双层诊断日志一键上报**：应用日志（封顶 4MB / 8 份）+ 系统双层 `logcat` 快照一键上传至自建服务器（Token 通过本地 `../diag-upload.secret` 或 `OEM_DIAG_UPLOAD_TOKEN` 环境变量注入，绝不入库），配合 `tools/pull_diag_logs.sh` 拉回本地排查。
-- **ADB 管理**：支持一键开启有线/无线 ADB 与直达开发者调试页。
+### 4. 设置体系（7 大分组）、单一可信源与 100% 纯净无痕还原
+- 精简重组为 **外观与日夜 / 壁纸与歌词 / 方向盘与按键 / 媒体源（安装小咔 AI 后扩展为「音乐与小咔」） / 更新与应用 / 维护与重启 / 高级与关于** 共 7 页。
+- **单一 HTTPS 云端源 & 强完整性校验**：「更新与应用」统一收口 `在线更新` 与 `云端应用` 双 Tab（移除全部冗余「自建」文案，彻底关闭第三方外部源），统一托管于 `https://ota.jdoer.com`，所有下载强制要求 `https://` 与非空 64 位十六进制 `SHA-256` 校验；下载进度采用等宽 `tnum` 无跳动排版，系统增强补丁（如小咔 AI）安装后自动热重载生效。
+- **100% 纯净删除与原厂无痕还原**：
+  - 首次向原厂 `launcher.db` 注入 `-2` 车辆页前自动生成 `launcher.db.oem.bak` 纯净快照；
+  - 执行「一键卸载并恢复原厂桌面」时，自动先行通知小咔 AI 销毁私有加密配置、Android Keystore 密钥与缓存并同步卸载小咔 AI 与底栏 RRO 覆盖包，同时还原原厂自动日夜策略、方控按键、系统栏与 `launcher.db.oem.bak`，确保卸载后车机系统与安装前 100% 一致。
+- **双层诊断日志一键上报 & ADB 管理**：应用环形日志（封顶 4MB / 8 份）+ 系统 `logcat` 快照一键加密上报（配合 `tools/pull_diag_logs.sh` 拉回排查）；支持一键开启有线/无线 ADB 与直达开发者选项。
 
 ---
 
-## 本地构建与自建 OTA 发版
+## 本地构建与 OTA 发版
 
 ```bash
 # 1. 激活独立工具链环境（JDK 17 / Gradle 8.7 / Android SDK API 29 / Apktool 3.0.3）
@@ -54,13 +61,18 @@ source ../env.sh
 bash tools/build-oem-enhanced-launcher.sh --target e03 --stable
 bash tools/build-oem-enhanced-launcher.sh --target e03 --preview --skip-build
 
-# 3. 发布至自建 HTTPS OTA 源（默认通过 APP_UPDATER_SSH / OEM_UPDATE_HOST 配置）
+# 3. 发布至 HTTPS OTA 源（默认通过 APP_UPDATER_SSH / OEM_UPDATE_HOST 配置）
 bash tools/publish_self_hosted.sh --target e03 --channel stable \
-  --apk dist/LynkScape-OEM-E03-521-<versionCode>-stable.apk --notes "更新说明"
+  --apk dist/LynkScape-OEM-E03-512-<versionCode>-stable.apk --notes "更新说明"
 bash tools/publish_self_hosted.sh --target e03 --channel preview \
-  --apk dist/LynkScape-OEM-E03-521-<versionCode>-preview.apk --notes "更新说明"
+  --apk dist/LynkScape-OEM-E03-512-<versionCode>-preview.apk --notes "更新说明"
 
-# 4. 拉取车机上报的诊断日志包
+# 4. 发布/更新配套云端应用（如小咔 AI 语音增强版）
+bash tools/publish_self_apks.sh \
+  --apk ../lynkco-xiaoka-ai/dist/GKAIServiceUI_e03_ai_v2.1.3.apk \
+  --name "小咔 AI 语音增强（E03 Neon 专属版 v2.1.3）"
+
+# 5. 拉取车机上报的诊断日志包
 bash tools/pull_diag_logs.sh
 ```
 

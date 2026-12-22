@@ -682,11 +682,12 @@ class OemSettingsActivity : Activity() {
 
     private fun showDialog(dialog: DialogSheet) {
         dialog.bottomReservePx = currentBottomReservePx
+        val visibleDesignH = (Design.H.toInt() - currentBottomReservePx).coerceAtLeast(480)
         rootCanvas.addView(
             dialog,
             FrameLayout.LayoutParams(
                 Design.W.toInt(),
-                Design.H.toInt(),
+                visibleDesignH,
             ),
         )
         fitCanvasScale(dialog)

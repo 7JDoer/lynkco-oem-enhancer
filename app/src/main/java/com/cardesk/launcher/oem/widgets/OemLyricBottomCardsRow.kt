@@ -92,7 +92,8 @@ class OemLyricBottomCardsRow(
         if (hostW <= 0 || hostH <= 0) return
         val lp = layoutParams as? FrameLayout.LayoutParams ?: return
         val isFullHeightHost = hostH > 960
-        val bottomMargin = oemDpInt(context, if (isFullHeightHost) 176 else 20)
+        // 对齐第 0 屏 / -2 屏卡片底边（y = 913px = 1080 - 167px），为上方沉浸歌词多释放空间，同时在实心 Dock（y=943px）上方与分页点保持等距呼吸感
+        val bottomMargin = oemDpInt(context, if (isFullHeightHost) 167 else 16)
         val isFullWidthHost = winW <= 0 || hostW >= (winW * 0.96f).toInt()
         val horizMargin = oemDpInt(context, if (isFullWidthHost) 42 else 2)
         val wantH = oemDpInt(context, 232)
@@ -475,7 +476,8 @@ class OemLyricBottomCardsRow(
         private val nextIcon = OemIconView(ctx, OemIcon.NEXT)
 
         private var lastPalette: OemGlassPalette = OemGlassPalette.of(night)
-        private var selectedSlot: AudioSourceSlot = AudioSourceSlot.CAR
+        private var selectedSlot: AudioSourceSlot =
+            if (prefs.musicSource == MediaSources.BLUETOOTH_ID) AudioSourceSlot.BLUETOOTH else AudioSourceSlot.CAR
         private var carSourceLabel: String = resolveCarSourceLabel()
         private var lastTitle: String? = null
         private var lastArtist: String? = null
@@ -655,7 +657,6 @@ class OemLyricBottomCardsRow(
         private fun resolveCarSourceLabel(): String {
             val id = prefs.defaultMusicSource.ifBlank { prefs.musicSource }
             return when (id) {
-                "kugou" -> "酷狗"
                 "netease" -> "网易云"
                 "kuwo" -> "酷我"
                 "soda" -> "汽水"
@@ -832,7 +833,6 @@ class OemLyricBottomCardsRow(
 
         private fun shortCarLabelForPkg(pkg: String): String? = when (pkg) {
             "com.tencent.qqmusiccar" -> "QQ音乐"
-            "com.kugou.android.auto" -> "酷狗"
             "com.netease.cloudmusic.iot" -> "网易云"
             "cn.kuwo.kwmusiccar", "cn.kuwo.kwmusiccarclone" -> "酷我"
             "com.luna.music.car" -> "汽水"
@@ -1045,8 +1045,8 @@ class OemLyricBottomCardsRow(
 
             // 1. 高德地图
             tryPickFirst("com.autonavi.amapauto", "com.autonavi.amapautp.yh", "com.autonavi.amapautolite")
-            // 2. 车机音乐（优先 QQ音乐 → 酷狗 → 网易云）
-            tryPickFirst("com.tencent.qqmusiccar", "com.kugou.android.auto", "com.netease.cloudmusic.iot")
+            // 2. 车机音乐（优先 QQ音乐 → 网易云）
+            tryPickFirst("com.tencent.qqmusiccar", "com.netease.cloudmusic.iot")
             // 3. EasyPlay（CarPlay 投屏）
             tryPickFirst(EASYPLAY_PKG)
             // 4. 蓝牙设置（虚拟快捷入口）
@@ -1054,7 +1054,6 @@ class OemLyricBottomCardsRow(
 
             // 兜底补齐
             val extras = listOf(
-                "com.kugou.android.auto",
                 "com.ximalaya.ting.android.car",
                 "com.ecarx.mycar",
                 "com.ecarx.settings",

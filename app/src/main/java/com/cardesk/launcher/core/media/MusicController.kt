@@ -1,5 +1,6 @@
 package com.cardesk.launcher.core.media
 
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -899,9 +900,17 @@ class MusicController private constructor() {
         //（它没有可用会话，`transportControls` 发过去没人接）。
         MusicSessionTracker.get().broadcastControl = { action -> sendQqControl(action) }
         registerQqReceiver(app)
+        registerBtSinkReceiver(app)
         // 默认源是 QQ 音乐的话，先把「允许对外发送」这扇门打开 ——
         // 不开门，QQ 音乐一个字节都不会往外广播（歌名、歌词全都没有）。
         maybeOpenQqDoor(force = true)
+        // 熄火前停留在「蓝牙」音源时：开机自动恢复锁定并静默预激活 E03 蓝牙 A2DP Sink 音频焦点（onPrepare），
+        // 保证全程静音不自启播放，但用户在手机播客/音乐 App 点击播放时车机立即可出声、不再被 A2dpSinkStreamHandler 反向暂停。
+        if (isBluetoothPreferredAndIdle()) {
+            qqCurrentCache = MediaSources.BLUETOOTH_ID
+            MusicSessionTracker.get().lockToPackage("com.android.bluetooth")
+            scheduleBluetoothSinkPreArm(app, "cold-start", longArrayOf(600L, 2_600L))
+        }
         tickerRunning = true
         main.post(ticker)
         Logx.i(
@@ -925,6 +934,7 @@ class MusicController private constructor() {
         // 广播来源的方控落点也要一起摘掉。
         MusicSessionTracker.get().broadcastControl = null
         runCatching { context?.unregisterReceiver(qqReceiver) }
+        runCatching { context?.unregisterReceiver(btSinkReceiver) }
     }
 
     fun addListener(l: Listener) {
@@ -1350,7 +1360,36 @@ class MusicController private constructor() {
      *   避免每 200ms 一次的进度 tick 把磁盘写爆
      *   （5000ms 节流）。
      */
+    /**
+     * 当某路音源（蓝牙或车机已识别播放器）实际进入 `playing == true` 出声状态时，
+     * 自动将 `prefs.musicSource`（`-1` 屏音源记忆槽位）同步到该音源：
+     * - 解决用户通过原车「多媒体」切到蓝牙播放、未手动点 `-1` 屏「蓝牙」胶囊就熄火，次日仍回落 `QQ音乐` 的问题；
+     * - 仅在 `playing == true` 时触发，后台暂停态会话绝不会误覆盖手动选中的 `CarPlay` 槽位。
+     */
+    private fun syncRememberedActiveSource(pkg: String) {
+        val p = prefs ?: return
+        val sid = MediaSources.idForPackage(pkg)
+        if (sid.isEmpty() || sid == MediaSources.GENERIC_ID || sid == MediaSources.USB_ID || sid == "local") {
+            return
+        }
+        if (p.musicSource != sid) {
+            val prev = p.musicSource
+            p.musicSource = sid
+            qqCurrentCache = sid
+            Logx.i(
+                LogTags.MEDIA,
+                "实际出声音源变化，自动同步记忆槽位",
+                "from" to prev,
+                "to" to sid,
+                "pkg" to pkg,
+            )
+        }
+    }
+
     private fun persistTrack(t: TrackInfo, force: Boolean = false) {
+        if (t.playing && t.pkg.isNotEmpty()) {
+            syncRememberedActiveSource(t.pkg)
+        }
         val st = store ?: return
         val now = System.currentTimeMillis()
         if (!force && now - lastPersistAt < PERSIST_THROTTLE_MS) return
@@ -2617,6 +2656,123 @@ class MusicController private constructor() {
         Logx.i(LogTags.MEDIA, "外部音源接管前暂停车机/蓝牙会话", "reason" to reason)
     }
 
+    // ------------------------------------------------- 蓝牙 A2DP Sink 静默预激活（解决隔夜点火手机点播无声）
+
+    private var lastBtPreArmAtMs = 0L
+
+    /**
+     * 当前是否应将蓝牙音频通道保持在「预就绪（Prepared）」状态：
+     * - 用户当前选定的媒体源为「蓝牙」（或未显式切换时上次落盘曲目来自蓝牙）；
+     * - 且当前没有其他车机音源（如 QQ 音乐 / CarPlay）正在播放，绝不抢占正在出声的其他音源。
+     */
+    private fun isBluetoothPreferredAndIdle(): Boolean {
+        val savedSrc = runCatching { prefs?.musicSource }.getOrNull().orEmpty()
+        val btSelected = savedSrc == MediaSources.BLUETOOTH_ID ||
+            (savedSrc.isBlank() && restoredSourcePkg == "com.android.bluetooth")
+        if (!btSelected) return false
+        val cur = track
+        if (cur != null && cur.playing && cur.pkg != "com.android.bluetooth") return false
+        return true
+    }
+
+    private val btSinkReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            val app = ctx?.applicationContext ?: context ?: return
+            val act = intent?.action ?: return
+            when (act) {
+                ACTION_A2DP_SINK_CONN,
+                ACTION_AVRCP_CTRL_CONN -> {
+                    val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                    if (st == BluetoothProfile.STATE_CONNECTED && isBluetoothPreferredAndIdle()) {
+                        val tag = if (act == ACTION_A2DP_SINK_CONN) "a2dp-connected" else "avrcp-connected"
+                        scheduleBluetoothSinkPreArm(app, tag, longArrayOf(450L, 1_800L))
+                    }
+                }
+                ACTION_A2DP_SINK_PLAYING -> {
+                    val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                    if (st == A2DP_STATE_PLAYING && isBluetoothPreferredAndIdle()) {
+                        prepareBluetoothSinkSilently(app, "a2dp-stream-playing")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun registerBtSinkReceiver(app: Context) {
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(ACTION_A2DP_SINK_CONN)
+                addAction(ACTION_AVRCP_CTRL_CONN)
+                addAction(ACTION_A2DP_SINK_PLAYING)
+            }
+            app.registerReceiver(btSinkReceiver, filter)
+        }.onFailure {
+            Logx.w(LogTags.MEDIA, "注册蓝牙 A2DP Sink 监听失败", it)
+        }
+    }
+
+    private fun scheduleBluetoothSinkPreArm(app: Context, reason: String, delaysMs: LongArray) {
+        for (d in delaysMs) {
+            main.postDelayed({
+                if (started && isBluetoothPreferredAndIdle()) {
+                    prepareBluetoothSinkSilently(app, "$reason+${d}ms")
+                }
+            }, d)
+        }
+    }
+
+    /**
+     * 静默连接 E03 `BluetoothMediaBrowserService` 并调用 `transportControls.prepare()`：
+     * - 仅触发 `AvrcpControllerStateMachine.onPrepare()` → `A2dpSinkStreamHandler` `REQUEST_FOCUS (8)`，
+     *   将蓝牙音轨焦点置为 `1`（增益 `1.0`）并激活 `com.android.bluetooth` 的 `MediaSession`；
+     * - **绝不发送 AVRCP PLAY (`key_code=68`)**，上车连蓝牙时保持 100% 静音不自启；
+     * - 随后用户在手机播客/音乐软件上点击播放时，车机立即出声，不会被 `A2dpSinkStreamHandler` 反向发 `PAUSE (key_code=70)` 掐断。
+     */
+    private fun prepareBluetoothSinkSilently(ctx: Context, reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastBtPreArmAtMs < 1_000L) return
+        lastBtPreArmAtMs = now
+        main.post {
+            if (!started || !isBluetoothPreferredAndIdle()) return@post
+            runCatching {
+                var browserRef: MediaBrowser? = null
+                val disconnectGuard = Runnable {
+                    runCatching { browserRef?.disconnect() }
+                    browserRef = null
+                }
+                val cb = object : MediaBrowser.ConnectionCallback() {
+                    override fun onConnected() {
+                        val b = browserRef ?: return
+                        runCatching {
+                            if (isBluetoothPreferredAndIdle()) {
+                                MediaController(ctx, b.sessionToken).transportControls.prepare()
+                                Logx.i(LogTags.MEDIA, "蓝牙音频通道静默预激活(onPrepare)", "reason" to reason)
+                            }
+                        }.onFailure {
+                            Logx.d(LogTags.MEDIA, "蓝牙 MediaBrowser prepare 失败", "reason" to reason, "err" to (it.message ?: ""))
+                        }
+                        main.removeCallbacks(disconnectGuard)
+                        main.postDelayed(disconnectGuard, 500L)
+                    }
+
+                    override fun onConnectionFailed() {
+                        main.removeCallbacks(disconnectGuard)
+                        browserRef = null
+                    }
+                }
+                val browser = MediaBrowser(
+                    ctx,
+                    ComponentName("com.android.bluetooth", "com.android.bluetooth.avrcpcontroller.BluetoothMediaBrowserService"),
+                    cb,
+                    null,
+                )
+                browserRef = browser
+                browser.connect()
+                main.postDelayed(disconnectGuard, 2_200L)
+            }
+        }
+    }
+
     /**
      * 媒体键（85 / 旋钮）的**切换**入口。
      *
@@ -2646,6 +2802,10 @@ class MusicController private constructor() {
         val tracker = MusicSessionTracker.get()
         val pkg = tracker.controllablePackage()
         if (pkg == null) {
+            if (tracker.coldStartFromPlayKeyIfAllowed(source)) {
+                rememberMediaKey(MediaKeyPolicy.KEYCODE_MEDIA_PLAY_PAUSE, downTimeMs)
+                return true
+            }
             Logx.i(
                 LogTags.MEDIA, "媒体键：没有活动会话，吞掉（不拉起播放器）",
                 "source" to source,
@@ -2684,6 +2844,10 @@ class MusicController private constructor() {
         val tracker = MusicSessionTracker.get()
         val pkg = tracker.controllablePackage()
         if (pkg == null) {
+            if (desired && tracker.coldStartFromPlayKeyIfAllowed("媒体键PLAY")) {
+                rememberMediaKey(keyCode, downTimeMs)
+                return true
+            }
             Logx.i(
                 LogTags.MEDIA, "媒体键（绝对语义）：没有活动会话，吞掉（不拉起播放器）",
                 "desired" to desired,
@@ -2885,6 +3049,11 @@ class MusicController private constructor() {
 
         /** 语音收藏在状态未知时，等 QQ 回报状态快照的最长时间。 */
         const val VOICE_FAV_SNAPSHOT_WAIT_MS = 700L
+
+        private const val ACTION_A2DP_SINK_CONN = "android.bluetooth.a2dp-sink.profile.action.CONNECTION_STATE_CHANGED"
+        private const val ACTION_AVRCP_CTRL_CONN = "android.bluetooth.avrcp-controller.profile.action.CONNECTION_STATE_CHANGED"
+        private const val ACTION_A2DP_SINK_PLAYING = "android.bluetooth.a2dp-sink.profile.action.PLAYING_STATE_CHANGED"
+        private const val A2DP_STATE_PLAYING = 10
 
         fun songKey(title: String, artist: String): String =
             LyricMatch.buildSongKey(null, LyricMatch.clean(title, artist).title)

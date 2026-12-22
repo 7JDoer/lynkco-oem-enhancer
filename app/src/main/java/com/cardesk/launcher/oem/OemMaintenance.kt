@@ -1,11 +1,16 @@
 package com.cardesk.launcher.oem
 
+import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -16,9 +21,13 @@ import com.cardesk.launcher.core.SystemOps
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MediaNotificationListener
+import com.cardesk.launcher.core.media.OfficialMediaBridge
+import com.cardesk.launcher.core.media.VoiceMediaBridge
 import com.cardesk.launcher.ui.OemKeyRegistry
 import com.cardesk.launcher.ui.SettingsOverlay
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 领克 E03 原厂桌面增强维护工具：
@@ -29,8 +38,11 @@ import java.io.File
 object OemMaintenance {
 
     private const val MEDIACENTER_PKG = "ecarx.xsf.mediacenter"
-    private const val XIAOKAGUI_PKG = "com.ecarx.xiaokagui"
+    internal const val XIAOKAGUI_PKG = "com.ecarx.xiaokagui"
+    private const val ACTION_XIAOKA_AI_CMD = "com.cardesk.xiaoka.AI_CMD"
+    private const val PERM_SECURE_IPC = "android.permission.WRITE_SECURE_SETTINGS"
     private val KNOWN_RRO_PKGS = listOf(
+        "com.cardesk.oemdock.cockpit.overlay",
         "com.cardesk.oemdock.glass.overlay",
         "com.cardesk.oemdock.glass.overlay.e03",
     )
@@ -94,6 +106,16 @@ object OemMaintenance {
         for (target in enhancerDataFiles(appCtx)) {
             freed += deleteRecursivelyCount(target)
         }
+        // 清理可能残留的公共下载临时安装包目录（/sdcard/Download/CarDesk）
+        runCatching {
+            val pubDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "CarDesk",
+            )
+            if (pubDir.exists()) {
+                freed += deleteRecursivelyCount(pubDir)
+            }
+        }
         Logx.i(LogTags.SYS, "清理增强桌面缓存与配置数据完成", "freedBytes" to freed)
         return freed
     }
@@ -133,13 +155,17 @@ object OemMaintenance {
                 0,
             )
         }
+        runCatching { OemDayNightController.restoreOemDefaultAndStop(appCtx) }
+            .onFailure { Logx.w(LogTags.THEME, "复原原厂自动日夜策略失败", it) }
+        runCatching { OfficialMediaBridge.stop() }
+        runCatching { VoiceMediaBridge.stop() }
         runCatching { SystemOps.applyPolicyControl(appCtx, "null") }
         runCatching { SystemOps.setStatusBarDisabled(appCtx, 0) }
         runCatching { appCtx.stopService(Intent(appCtx, ClusterLyricsService::class.java)) }
         runCatching { appCtx.stopService(Intent(appCtx, OemKeepAliveService::class.java)) }
         runCatching { OemCardEnhancer.releaseOverlaysForUninstall() }
         runCatching { removeNotificationListener(appCtx) }
-        Logx.i(LogTags.SYS, "已复原方控、按键增强与系统状态")
+        Logx.i(LogTags.SYS, "已复原方控、按键增强、日夜策略与系统状态")
     }
 
     /**
@@ -166,7 +192,14 @@ object OemMaintenance {
                 restoreKeyAndSystemFeatures(appCtx)
 
                 report("正在清理增强桌面缓存与配置数据…")
+                val seededVehicleScreenId = runCatching {
+                    appCtx.getSharedPreferences("cardesk_oem_widget_prefs", Context.MODE_PRIVATE)
+                        .getLong("oem_vehicle_screen_id", -1L)
+                }.getOrDefault(-1L)
                 clearEnhancerData(appCtx)
+
+                report("正在还原原厂桌面布局数据库…")
+                restoreStockLauncherDb(appCtx, seededVehicleScreenId)
 
                 uninstallPluginsInternal(appCtx, ::report)
 
@@ -232,7 +265,7 @@ object OemMaintenance {
 
     private fun uninstallPluginsInternal(appCtx: Context, report: (String) -> Unit): Int {
         var removed = 0
-        report("正在卸载透明 Dock 插件（RRO）…")
+        report("正在卸载底栏覆盖插件（Dock RRO）并恢复原厂底栏…")
         val rroPkgs = (KNOWN_RRO_PKGS + OemTargetProfile.dockRroPkg)
             .filter { it.isNotBlank() }
             .distinct()
@@ -262,14 +295,77 @@ object OemMaintenance {
         }
 
         if (isUpdatedSystemApp(appCtx, XIAOKAGUI_PKG)) {
-            report("正在恢复原厂小咔语音助手（$XIAOKAGUI_PKG）…")
+            report("正在清理小咔 AI 增强数据并恢复原厂语音助手（$XIAOKAGUI_PKG）…")
+            prepareXiaokaAiForUninstall(appCtx, report)
             if (SystemOps.uninstallPackage(appCtx, XIAOKAGUI_PKG)) {
                 removed++
                 Thread.sleep(600L)
                 OemPluginInstaller.reloadProcessSafely(appCtx, XIAOKAGUI_PKG)
             }
         }
+        // 即便未检测到覆盖包，一键卸载时也顺带清理旧版可能遗留的 /sdcard/xiaoka_ai 目录
+        cleanupLegacyXiaokaExternalResidue()
         return removed
+    }
+
+    /**
+     * 卸载小咔 AI 增强版前的无痕清理握手：
+     * 系统应用卸载 `/data/app` 覆盖更新时不会清空 `/data/user/0/com.ecarx.xiaokagui`（保留原厂语音自身数据），
+     * 因此先通过受权限保护的有序广播通知增强版小咔自毁其私有加密配置、缓存与 Keystore 密钥，并兜底清除旧版外部目录。
+     */
+    internal fun prepareXiaokaAiForUninstall(
+        context: Context,
+        report: ((String) -> Unit)? = null,
+    ) {
+        val appCtx = context.applicationContext
+        if (isUpdatedSystemApp(appCtx, XIAOKAGUI_PKG)) {
+            report?.invoke("正在通知小咔 AI 清理私有加密配置与缓存…")
+            runCatching {
+                val svc = Intent().setClassName(XIAOKAGUI_PKG, "com.ecarx.xiaoka.GUIForegroundService")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appCtx.startForegroundService(svc)
+                } else {
+                    appCtx.startService(svc)
+                }
+            }
+            Thread.sleep(180L)
+            val latch = CountDownLatch(1)
+            runCatching {
+                val cmd = Intent(ACTION_XIAOKA_AI_CMD).apply {
+                    setPackage(XIAOKAGUI_PKG)
+                    putExtra("op", "prepare_uninstall")
+                    addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
+                }
+                appCtx.sendOrderedBroadcast(
+                    cmd,
+                    PERM_SECURE_IPC,
+                    object : BroadcastReceiver() {
+                        override fun onReceive(ctx: Context?, intent: Intent?) {
+                            Logx.i(LogTags.SYS, "小咔 AI 自清理广播回执", "resultCode" to resultCode)
+                            latch.countDown()
+                        }
+                    },
+                    mainHandler,
+                    Activity.RESULT_CANCELED,
+                    null,
+                    null,
+                )
+                latch.await(1500L, TimeUnit.MILLISECONDS)
+            }.onFailure { t ->
+                Logx.w(LogTags.SYS, "发送小咔 AI 自清理广播失败（继续执行卸载回退）", t)
+            }
+        }
+        cleanupLegacyXiaokaExternalResidue()
+    }
+
+    private fun cleanupLegacyXiaokaExternalResidue() {
+        runCatching {
+            val legacyDir = File(Environment.getExternalStorageDirectory(), "xiaoka_ai")
+            if (legacyDir.exists()) {
+                val bytes = deleteRecursivelyCount(legacyDir)
+                Logx.i(LogTags.SYS, "已清理旧版遗留 /sdcard/xiaoka_ai 目录", "freedBytes" to bytes)
+            }
+        }
     }
 
     fun isUpdatedSystemApp(context: Context, pkg: String): Boolean = runCatching {
@@ -315,6 +411,68 @@ object OemMaintenance {
                 Boolean::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType,
             ).invoke(om, pkg, false, 0)
+        }
+    }
+
+    /**
+     * 一键恢复原厂桌面时还原 `launcher.db`：
+     * 1. 若存在首次注入前留存的纯净备份 `launcher.db.oem.bak`，直接无损覆盖还原；
+     * 2. 若属于旧版本升级、尚未生成 `.oem.bak` 的存量设备，则精准剔除本增强版插入的自研卡片记录与空 `-2` 屏，并重排 `screenRank`，杜绝卸载后残留空白屏。
+     */
+    private fun restoreStockLauncherDb(appCtx: Context, seededVehicleScreenId: Long) {
+        runCatching {
+            val dbFile = appCtx.getDatabasePath("launcher.db") ?: return
+            val parent = dbFile.parentFile ?: return
+            val bakFile = File(parent, OemCardEnhancer.LAUNCHER_DB_BACKUP_NAME)
+            if (bakFile.isFile && bakFile.length() > 0L) {
+                for (suffix in listOf("-wal", "-shm", "-journal")) {
+                    runCatching { File(dbFile.path + suffix).delete() }
+                }
+                bakFile.copyTo(dbFile, overwrite = true)
+                bakFile.delete()
+                Logx.i(LogTags.SYS, "已从纯净备份还原原厂 launcher.db", "bytes" to dbFile.length())
+                return
+            }
+            if (!dbFile.isFile || dbFile.length() <= 0L) return
+            SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.beginTransaction()
+                try {
+                    val removedWidgets = db.delete(
+                        "favorites",
+                        "appWidgetProvider LIKE ?",
+                        arrayOf("%com.cardesk.launcher.%"),
+                    )
+                    if (seededVehicleScreenId >= 0L) {
+                        val remainOnSeeded = db.rawQuery(
+                            "SELECT COUNT(*) FROM favorites WHERE screen = ?",
+                            arrayOf(seededVehicleScreenId.toString()),
+                        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+                        val totalScreens = db.rawQuery("SELECT COUNT(*) FROM workspaceScreens", null)
+                            .use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+                        if (remainOnSeeded == 0 && totalScreens > 1) {
+                            db.delete("workspaceScreens", "_id = ?", arrayOf(seededVehicleScreenId.toString()))
+                            val ids = mutableListOf<Long>()
+                            db.rawQuery("SELECT _id FROM workspaceScreens ORDER BY screenRank ASC, _id ASC", null).use { c ->
+                                while (c.moveToNext()) ids += c.getLong(0)
+                            }
+                            ids.forEachIndexed { idx, id ->
+                                db.execSQL("UPDATE workspaceScreens SET screenRank = ? WHERE _id = ?", arrayOf<Any>(idx, id))
+                            }
+                        }
+                    }
+                    db.setTransactionSuccessful()
+                    Logx.i(
+                        LogTags.SYS,
+                        "已从 launcher.db 清理自研增强卡片与空 -2 屏",
+                        "removedWidgets" to removedWidgets,
+                        "seededScreenId" to seededVehicleScreenId,
+                    )
+                } finally {
+                    db.endTransaction()
+                }
+            }
+        }.onFailure {
+            Logx.w(LogTags.SYS, "还原原厂 launcher.db 失败（不影响继续卸载回退）", it)
         }
     }
 

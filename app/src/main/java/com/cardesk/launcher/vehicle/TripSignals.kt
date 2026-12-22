@@ -39,7 +39,7 @@ object TripSignals {
     const val PROP_TRIP2_TIME = 560992362
 
     /**
-     * 领克 E03（691/512）实车 `dumpsys car_service` 实测的 `PA_TS_*` 属性 ID：
+     * 领克 E03（512）实车 `dumpsys car_service` 实测的 `PA_TS_*` 属性 ID：
      * - `PA_TS_TripAverageConsumption` = 561021972 (0x21708314) — 表显平均油耗（L/100km）
      * - `PA_TS_OdometerTripMeter2`     = 561021970 (0x21708312) — 行程 2 里程（km）
      * - `PA_TS_EDT_time2`              = 561021969 (0x21708311) — 行程 2 时长（HH:mm）

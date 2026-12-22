@@ -120,9 +120,6 @@ object Diagnostics {
         // 本项目 compileSdk 29（一致）编不到 —— 这里用权限名字符串。
         "android.permission.QUERY_ALL_PACKAGES",
         android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
-        // 频谱采集（氛围灯）：这两个之前**根本没在快照里**，
-        // 于是「频谱没起来」在诊断包里无法自证 —— 只能翻几百行日志猜。
-        android.Manifest.permission.RECORD_AUDIO,
         android.Manifest.permission.MODIFY_AUDIO_SETTINGS,
     )
 
@@ -171,7 +168,7 @@ object Diagnostics {
     }
 
     /**
-     * 手动打包并上传诊断包到自建私有云服务器（`https://ota.jdoer.com/api/diag-upload`）。
+     * 手动打包并上传诊断包到云服务器（`https://ota.jdoer.com/api/diag-upload`）。
      *
      * 必须在**后台线程**调用；临时 zip 上传完立即删除，不占车机存储。
      */
