@@ -9,7 +9,43 @@
 
 面向 **领克 03 · E03（`e03_high_arm64`，Android 10 / API 29，固件 `512` · `20.01.01.233740.240512`，`1920×1080 @ 240dpi`）** 的原厂桌面 `ecarx.launcher3` 深度定制与定点增强工程，与配套语音工程 **[lynkco-xiaoka-ai](https://github.com/7JDoer/lynkco-xiaoka-ai)（小咔 AI 语音增强版）** 深度协同。
 
-当前版本：**`v2.1.4`（`versionCode = 4432`）** · HTTPS OTA：`https://ota.jdoer.com`
+当前版本：**`v2.1.5`（`versionCode = 4433`）** · HTTPS OTA：`https://ota.jdoer.com`
+
+---
+
+## E03 实车界面预览（`v2.1.5` 夜间 / 日间双模式）
+
+> 以下全部截图均为 **领克 03 · E03（`512` 固件，`1920×1080 @ 240dpi`）** 实车直出（当前演示主题色：**极夜萤绿** + **座舱融合实心底栏**）。
+
+### 1. `-2` 车况主屏 &「监测与快捷」精简双栏弹窗
+
+| 夜间模式（曜石深灰实心底栏） | 日间模式（柔雾灰白实心底栏） |
+| :---: | :---: |
+| ![车况主屏 · 夜间](docs/screenshots/01-vehicle-night.jpg) | ![车况主屏 · 日间](docs/screenshots/01-vehicle-day.jpg) |
+| ![监测与快捷弹窗 · 夜间](docs/screenshots/02-monitor-night.jpg) | ![监测与快捷弹窗 · 日间](docs/screenshots/02-monitor-day.jpg) |
+
+### 2. `-1` 沉浸歌词与 `1 : 2 : 1` 三态音源场景屏 & 第 `0` 屏高德实时画中画
+
+| 夜间模式 | 日间模式 |
+| :---: | :---: |
+| ![-1 场景屏 · 夜间](docs/screenshots/03-lyric-scene-night.jpg) | ![-1 场景屏 · 日间](docs/screenshots/03-lyric-scene-day.jpg) |
+| ![第 0 屏高德画中画 · 夜间](docs/screenshots/04-home-pip-night.jpg) | ![第 0 屏高德画中画 · 日间](docs/screenshots/04-home-pip-day.jpg) |
+
+### 3. 第 `+1` 屏增强时钟天气日出日落卡 & 原厂应用抽屉（方案 6「暗夜内刃」图标）
+
+| 夜间模式 | 日间模式 |
+| :---: | :---: |
+| ![时钟天气增强卡 · 夜间](docs/screenshots/05-weather-cards-night.jpg) | ![时钟天气增强卡 · 日间](docs/screenshots/05-weather-cards-day.jpg) |
+| ![原厂应用抽屉 · 夜间](docs/screenshots/06-app-drawer-night.jpg) | ![原厂应用抽屉 · 日间](docs/screenshots/06-app-drawer-day.jpg) |
+
+### 4. 统一 Neon 设置中心、双态音源记忆、云端应用库与小咔 AI 配置面板
+
+| 夜间模式 | 日间模式 / 弹窗详情 |
+| :---: | :---: |
+| ![外观与日夜 · 夜间](docs/screenshots/07-settings-appearance-night.jpg) | ![外观与日夜 · 日间](docs/screenshots/07-settings-appearance-day.jpg) |
+| ![云端应用库 · 夜间](docs/screenshots/08b-settings-cloud-night.jpg) | ![云端应用库 · 日间](docs/screenshots/08b-settings-cloud-day.jpg) |
+| ![音乐与小咔 · 双态音源记忆](docs/screenshots/08-settings-media-night.jpg) | ![居中无跳动在线更新弹窗](docs/screenshots/08c-update-dialog-night.jpg) |
+| ![小咔 AI 车机配置面板 · 夜间](docs/screenshots/09-xiaoka-panel-night.jpg) | ![小咔 AI 车机配置面板 · 日间](docs/screenshots/09-xiaoka-panel-day.jpg) |
 
 ---
 
@@ -49,14 +85,14 @@
 
 ### 3. `-1` 歌词与场景屏（`1 : 2 : 1` 黄金三卡）& 智能音源协同
 - **左卡（导航）**：高德实时 TBT 引导 / 巡航道路名 / 待机快捷「回家 / 去公司」。
-- **中卡（宽幅媒体控制 + 三态音源切换）**：
-  - 支持 `[ 车机 ] [ 蓝牙 ] | [ CarPlay ]` 快速切源（真实发声音源自动记忆同步，蓝牙或车机实际播放时自动对齐当前音源状态）；
-  - **蓝牙长标题/播客防误杀**：跨音源切歌不继承旧标题，播客期数、结构化标题及 `≥20 分钟` 长音频跳过在线歌词反查，绝不误判为滚动歌词；
-  - **无蓝牙会话三级自动唤起 & 隔夜蓝牙静默预激活**：点击蓝牙无会话时自动三级唤起；熄火前为蓝牙音源时，下次点火及手机蓝牙重连后后台静默下发 `BluetoothMediaBrowserService.onPrepare()` 预激活 A2DP Sink 焦点（100% 静音不自启，手机点播客即刻出声，免进原车「多媒体」）；
+- **中卡（宽幅媒体控制 + 三态音源切换与双态持久化记忆）**：
+  - **激活音源与车机默认播放器彻底解耦**：支持 `[ 车机 ] [ 蓝牙 ] | [ CarPlay ]` 快速切源，「当前激活音源（车机 / 蓝牙）」与「车机默认播放器（QQ 音乐）」独立持久化记忆，冷启动/重启桌面绝不将蓝牙记忆覆盖回 QQ 音乐；切源自带 8 秒尾音竞态锁与 15 秒慢网旧播放器延迟抢焦点压制（彻底拦截 4G 慢网下 QQ 音乐电台延迟起播反抢蓝牙焦点）；
+  - **E03 蓝牙 A2DP 硬件 Offload 适配 & 长标题/播客防误杀**：针对 E03 蓝牙协议栈固定上报 `position=0` 的硬件 Offload 特性豁免伪停滞判定（播客全程保持真实播放态与持久媒体卡片记忆）；跨音源切歌不继承旧标题，播客期数、结构化标题及 `≥20 分钟` 长音频跳过在线歌词反查，绝不误判为滚动歌词；
+  - **无蓝牙会话三级自动唤起 & 隔夜蓝牙静默预激活**：点击蓝牙或无会话按播放键/方控播放键/语音播放时，若当前记忆音源为蓝牙则自动走蓝牙唤醒链路（不再误拉起 QQ 音乐）；熄火前为蓝牙音源时，下次点火及手机蓝牙重连后后台静默下发 `BluetoothMediaBrowserService.onPrepare()` 预激活 A2DP Sink 焦点（100% 静音不自启，手机点播客即刻出声，免进原车「多媒体」）；
   - **CarPlay 防误触保护**：独立分隔线 + 宽间距物理隔离，首次点击进入 3 秒「再点确认」武装态，杜绝行车误触切走画面。
 - **右卡（快捷应用）**：默认高德地图 / QQ 音乐 / EasyPlay / 蓝牙设置，支持长按自定义。
 - **四级方控智能音源调度与小咔 AI V3 单通道精准控音**：
-  - **四级方控路由**：① 混音器真实出声音源优先 → ② CarPlay 按键中继防抢焦点 → ③ 全暂停恢复最近存活会话 → ④ 无任何音源时**仅按「播放/暂停键」**冷启动并起播 QQ 音乐；
+  - **四级方控路由**：① 混音器真实出声音源优先 → ② CarPlay 按键中继防抢焦点 → ③ 全暂停恢复最近存活会话 → ④ 无任何存活会话时**仅按「播放/暂停键」**按当前记忆音源唤醒蓝牙音乐或冷启动 QQ 音乐；
   - **小咔 AI 单通道联动**：通过受 `WRITE_SECURE_SETTINGS` 权限保护的 `com.cardesk.media.VOICE_CMD` 定向广播统一承接小咔 AI 语音控音（播放/暂停/切歌/重播/快进快退 N 秒/单曲·随机·列表循环/收藏/推荐音乐/搜歌点播），彻底杜绝唤醒爱趣听或双倍切歌。
 
 ### 4. 设置体系（7 大分组）、单一可信源与 100% 纯净无痕还原

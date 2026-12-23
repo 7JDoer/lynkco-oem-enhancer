@@ -1629,17 +1629,31 @@ object OemCardEnhancer {
                 runCatching { OemKeyRegistry.start(appCtx) }
                     .onFailure { Logx.w(LogTags.KEYS, "方控按键通道启动失败", it) }
                 runCatching {
-                    var id = prefs.defaultMusicSource
-                    val fixedPkg = MediaSources.PRIMARY_PACKAGES[id]
+                    // 1) 车机槽位默认播放器（仅存车机音乐 App，如 qq / netease / kuwo / soda）
+                    var defId = prefs.defaultMusicSource
+                    val fixedPkg = MediaSources.PRIMARY_PACKAGES[defId]
                     val fixedInstalled = !fixedPkg.isNullOrBlank() &&
                         runCatching { appCtx.packageManager.getLaunchIntentForPackage(fixedPkg) != null }.getOrDefault(false)
-                    val nonFixedValid = id == MediaSources.BLUETOOTH_ID || id == MediaSources.USB_ID || id == "local"
-                    if (id.isBlank() || id == MediaSources.GENERIC_ID || (!fixedInstalled && !nonFixedValid)) {
-                        id = MediaSources.QQ_ID
-                        prefs.defaultMusicSource = id
+                    if (defId.isBlank() || defId == MediaSources.GENERIC_ID || defId == MediaSources.BLUETOOTH_ID || !fixedInstalled) {
+                        defId = MediaSources.QQ_ID
+                        prefs.defaultMusicSource = defId
                     }
-                    MusicController.get().onDefaultMediaSourceChanged(id)
-                    prefs.musicSource = id
+                    // 2) 当前激活音源槽位（严禁冷启动时用 defaultMusicSource 覆盖用户已选/记忆的 bluetooth！）
+                    var activeId = prefs.musicSource
+                    val activePkg = MediaSources.PRIMARY_PACKAGES[activeId]
+                    val activeInstalled = !activePkg.isNullOrBlank() &&
+                        runCatching { appCtx.packageManager.getLaunchIntentForPackage(activePkg) != null }.getOrDefault(false)
+                    val activeNonAppValid = activeId == MediaSources.BLUETOOTH_ID || activeId == MediaSources.USB_ID || activeId == "local"
+                    if (activeId.isBlank() || activeId == MediaSources.GENERIC_ID || (!activeInstalled && !activeNonAppValid)) {
+                        activeId = if (MusicController.get().restoredSourcePkg == "com.android.bluetooth") {
+                            MediaSources.BLUETOOTH_ID
+                        } else {
+                            defId
+                        }
+                        prefs.musicSource = activeId
+                    }
+                    MusicController.get().onDefaultMediaSourceChanged(defId)
+                    MusicController.get().onCurrentMediaSourceChanged(activeId)
                 }.onFailure { Logx.w(LogTags.MEDIA, "默认媒体源应用失败", it) }
             }.onFailure {
                 Logx.e(LogTags.HOME, "OemCardEnhancer Phase1 按键后台初始化失败", it)

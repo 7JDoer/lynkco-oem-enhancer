@@ -741,32 +741,59 @@ class OemLyricBottomCardsRow(
         }
 
         fun bind(track: TrackInfo?) {
-            val rawTitle = track?.title?.trim().orEmpty()
+            // 非出声态下，槽位高亮严格对齐 prefs.musicSource（避免后台暂停的 QQ 音乐把刚选中的「蓝牙」胶囊顶回「QQ音乐」）
+            val prefSlot = if (prefs.musicSource == MediaSources.BLUETOOTH_ID) {
+                AudioSourceSlot.BLUETOOTH
+            } else {
+                AudioSourceSlot.CAR
+            }
+            if ((track == null || !track.playing) && selectedSlot != AudioSourceSlot.CARPLAY && selectedSlot != prefSlot) {
+                selectedSlot = prefSlot
+                applySourcePillStyles(lastPalette)
+            }
+
+            // 当选定蓝牙音源但传入的是已暂停的非蓝牙后台曲目时，优先展示上次记忆的蓝牙曲目或蓝牙待机提示，绝不串显车机暂停歌名
+            val effectiveTrack: TrackInfo? = if (
+                selectedSlot == AudioSourceSlot.BLUETOOTH &&
+                track != null &&
+                !track.playing &&
+                track.pkg != "com.android.bluetooth"
+            ) {
+                com.cardesk.launcher.core.media.MusicController.get().restoredTrack?.takeIf { it.pkg == "com.android.bluetooth" }
+            } else {
+                track
+            }
+
+            val rawTitle = effectiveTrack?.title?.trim().orEmpty()
             val resolvedTitle = when {
-                track == null -> ""
+                effectiveTrack == null -> ""
                 !MediaText.isPlaceholderTrackTitle(rawTitle) -> rawTitle
-                track.playerCurrentLine.isNotBlank() && !MediaText.isPlaceholderTrackTitle(track.playerCurrentLine) ->
-                    track.playerCurrentLine.trim()
-                track.album.isNotBlank() && !MediaText.isPlaceholderTrackTitle(track.album) -> track.album.trim()
-                track.artist.isNotBlank() && !MediaText.isPlaceholderTrackTitle(track.artist) -> track.artist.trim()
+                effectiveTrack.playerCurrentLine.isNotBlank() && !MediaText.isPlaceholderTrackTitle(effectiveTrack.playerCurrentLine) ->
+                    effectiveTrack.playerCurrentLine.trim()
+                effectiveTrack.album.isNotBlank() && !MediaText.isPlaceholderTrackTitle(effectiveTrack.album) -> effectiveTrack.album.trim()
+                effectiveTrack.artist.isNotBlank() && !MediaText.isPlaceholderTrackTitle(effectiveTrack.artist) -> effectiveTrack.artist.trim()
                 else -> ""
             }
-            val valid = track != null && (resolvedTitle.isNotBlank() || track.playing)
+            val valid = effectiveTrack != null && (resolvedTitle.isNotBlank() || effectiveTrack.playing)
             val title = when {
                 resolvedTitle.isNotBlank() -> resolvedTitle
-                valid -> MediaSources.labelForPackage(track!!.pkg)
+                valid -> MediaSources.labelForPackage(effectiveTrack!!.pkg)
+                selectedSlot == AudioSourceSlot.BLUETOOTH -> "蓝牙音乐"
                 else -> "暂无播放"
             }
-            val rawArtist = track?.artist?.trim().orEmpty()
+            val rawArtist = effectiveTrack?.artist?.trim().orEmpty()
             val artist = if (valid) {
                 rawArtist.takeIf { it.isNotBlank() && !MediaText.isPlaceholderTrackTitle(it) } ?: "未知歌手"
+            } else if (selectedSlot == AudioSourceSlot.BLUETOOTH) {
+                "点击播放或从手机起播"
             } else {
                 "点击打开音乐或点右上切换音源"
             }
-            val playing = valid && track!!.playing
+            val playing = valid && effectiveTrack!!.playing
 
-            if (valid) {
-                val pkg = track!!.pkg
+            // 仅当某路音源真正进入 playing == true 出声状态（且未被手动切源压制）时，才自动翻转胶囊高亮
+            if (playing) {
+                val pkg = effectiveTrack!!.pkg
                 val inferredSlot = when {
                     pkg == "com.android.bluetooth" -> AudioSourceSlot.BLUETOOTH
                     pkg == EASYPLAY_PKG -> AudioSourceSlot.CARPLAY
@@ -784,6 +811,9 @@ class OemLyricBottomCardsRow(
                 } else {
                     pillCar.text = carSourceLabel
                 }
+            } else {
+                carSourceLabel = resolveCarSourceLabel()
+                pillCar.text = carSourceLabel
             }
 
             if (title != lastTitle) {
@@ -800,7 +830,7 @@ class OemLyricBottomCardsRow(
                 playLabelTv.text = if (playing) "暂停" else "播放"
             }
 
-            val art = if (valid) track!!.artwork?.takeIf { !it.isRecycled } else null
+            val art = if (valid) effectiveTrack!!.artwork?.takeIf { !it.isRecycled } else null
             if (art !== lastArtworkRef) {
                 lastArtworkRef = art
                 if (art != null) {
@@ -814,8 +844,8 @@ class OemLyricBottomCardsRow(
                 }
             }
 
-            val durMs = if (valid) track!!.durationMs.coerceAtLeast(0L) else 0L
-            val posMs = if (valid) track!!.positionMs.coerceIn(0L, durMs.coerceAtLeast(0L)) else 0L
+            val durMs = if (valid) effectiveTrack!!.durationMs.coerceAtLeast(0L) else 0L
+            val posMs = if (valid) effectiveTrack!!.positionMs.coerceIn(0L, durMs.coerceAtLeast(0L)) else 0L
             val prog = if (durMs > 0L) ((posMs * 1000L) / durMs).toInt().coerceIn(0, 1000) else 0
             progressBar.progress = prog
 

@@ -511,7 +511,26 @@ class MusicSessionTracker private constructor() {
             }
 
             override fun onPlaybackStateChanged(state: PlaybackState?) {
-                //
+                val st = state?.state
+                if ((st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) &&
+                    isSuppressedBySourceSwitch(pkg)
+                ) {
+                    Logx.i(
+                        LogTags.MEDIA,
+                        "拦截切源后旧播放器延迟抢播",
+                        "pkg" to pkg,
+                        "lockedTo" to (suppressedExcludePkg ?: ""),
+                    )
+                    userPauseRequested = true
+                    pauseTransport(controller)
+                    if (PlayTarget.isQqTarget(pkg)) {
+                        appContext?.let { QqBroadcast.sendControlBroadcast(it, MediaButtonTransport.ACTION_PAUSE) }
+                    }
+                    if (suppressedExcludePkg == "com.android.bluetooth") {
+                        main.postDelayed({ resumeSessionIfPresent("com.android.bluetooth") }, 250L)
+                    }
+                    return
+                }
                 updateState(state)
                 touch()
                 selectAndNotify("playback")
@@ -951,40 +970,75 @@ class MusicSessionTracker private constructor() {
 
     // ---------------------------------------------------------------- state
 
+    @Volatile
+    private var suppressedExcludePkg: String? = null
+    @Volatile
+    private var suppressOtherAudioUntilMs: Long = 0L
+
+    fun isSuppressedBySourceSwitch(pkg: String?): Boolean {
+        if (pkg.isNullOrEmpty()) return false
+        val excl = suppressedExcludePkg ?: return false
+        if (pkg == excl) return false
+        return SystemClock.uptimeMillis() < suppressOtherAudioUntilMs
+    }
+
+    private fun isBluetoothSelectedInPrefs(): Boolean {
+        val ctx = appContext ?: return false
+        return runCatching { Prefs(ctx).musicSource == MediaSources.BLUETOOTH_ID }.getOrDefault(false)
+    }
+
     fun lockToPackage(pkg: String) {
         lockedPkg = pkg
+        if (suppressedExcludePkg != null && suppressedExcludePkg != pkg) {
+            suppressedExcludePkg = pkg
+        }
         Logx.d(LogTags.MEDIA, "锁定来源包", "pkg" to pkg)
-        // `refreshInternal("source-lock")`
-        // 而 是**同步**调 `reconcile(getActiveSessions(...))` 的。
-        // 这里之前用的是 `requestRescan(0)`（postDelayed 异步）——
-        // 调用方紧接着就 两次 rescan 都在锁被清掉之后才跑，
-        // **锁定完全没生效**：切来源时那次「按锁定包选中」的 reconcile 从来没发生过，
-        // 只能等目标 App 自己发布带元数据的会话（车机上实测 45 秒）。
-        // 改成同步扫描，时序。
         rescanNow()
     }
 
     fun clearPackageLock() {
         lockedPkg = null
+        suppressedExcludePkg = null
+        suppressOtherAudioUntilMs = 0L
         Logx.d(LogTags.MEDIA, "释放来源包锁定")
-        // `refreshInternal("source-auto")`（同步）
         rescanNow()
     }
 
     fun isLockedTo(pkg: String?): Boolean = !pkg.isNullOrEmpty() && pkg == lockedPkg
 
     /**
-     * 静音切换音源辅助：暂停所有正在播放且非 [excludePkg] 的媒体会话（不拉起任何新应用、不抢占 MediaCenter 焦点）。
+     * 静音切换音源辅助：暂停所有正在播放且非 [excludePkg] 的媒体会话，并作废在途冷启动轮询与延迟网络抢播。
      */
     fun pauseOtherSessions(excludePkg: String? = null) {
+        coldPlayGen++
+        dmtResumeRequested = false
+        if (excludePkg != null) {
+            suppressedExcludePkg = excludePkg
+            suppressOtherAudioUntilMs = SystemClock.uptimeMillis() + 15_000L
+        } else {
+            suppressedExcludePkg = null
+            suppressOtherAudioUntilMs = 0L
+        }
+        var sentQqPause = false
         for (rec in records.values.toList()) {
             if (excludePkg != null && rec.pkg == excludePkg) continue
+            rec.userPauseRequested = true
             val st = rec.state?.state ?: rec.controller.playbackState?.state
-            if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+            if (st == PlaybackState.STATE_PLAYING ||
+                st == PlaybackState.STATE_BUFFERING ||
+                st == PlaybackState.STATE_CONNECTING
+            ) {
                 Logx.i(LogTags.MEDIA, "音源切换暂停其他会话", "pkg" to rec.pkg, "exclude" to (excludePkg ?: ""))
-                rec.userPauseRequested = true
                 pauseTransport(rec.controller)
+                if (PlayTarget.isQqTarget(rec.pkg)) {
+                    appContext?.let { QqBroadcast.sendControlBroadcast(it, MediaButtonTransport.ACTION_PAUSE) }
+                    sentQqPause = true
+                }
             }
+        }
+        // 若 QQ 音乐刚被冷启动拉起（尚未发布 MediaSession 或正拉取 4G 列表），补发一次后台 PAUSE 阻断其延迟起播
+        if (!sentQqPause && excludePkg != QqBroadcast.PACKAGE && isQqWarm()) {
+            appContext?.let { QqBroadcast.sendControlBroadcast(it, MediaButtonTransport.ACTION_PAUSE) }
         }
     }
 
@@ -1906,8 +1960,10 @@ class MusicSessionTracker private constructor() {
      * @return true 表示「卡住了」
      */
     private fun isStalled(statePlaying: Boolean, positionMs: Long, nowMs: Long): Boolean {
-        // 系统音频混音器确认该会话 UID 正在真实出声时（如 EasyPlay RemoteControlClient 的 position 恒为 0），绝不误判停滞。
-        if (statePlaying && currentRecord()?.isAudioOutputting() == true) {
+        // 系统音频混音器确认该会话 UID 正在真实出声时（如 EasyPlay RemoteControlClient 的 position 恒为 0），
+        // 或 E03 蓝牙 A2DP Sink（走硬件 DSP 直通故 outputting=false，且手机播客 AVRCP 进度低频跳变）报 STATE_PLAYING 时，绝不误判停滞。
+        val activePkg = controller?.packageName
+        if (statePlaying && (currentRecord()?.isAudioOutputting() == true || activePkg == "com.android.bluetooth")) {
             lastObservedMediaPos = positionMs
             lastObservedMediaPosAt = nowMs
             stallReported = false
@@ -2147,6 +2203,16 @@ class MusicSessionTracker private constructor() {
     fun coldStartFromPlayKeyIfAllowed(reason: String): Boolean {
         val ctx = appContext ?: return false
         if (!canColdStartFromPlayKey()) return false
+        if (isBluetoothSelectedInPrefs()) {
+            val now = SystemClock.elapsedRealtime()
+            if (lastColdStartTriggerElapsed > 0L && now - lastColdStartTriggerElapsed < 1_200L) {
+                return true
+            }
+            lastColdStartTriggerElapsed = now
+            Logx.i(LogTags.MEDIA, "媒体键播放：当前选定蓝牙音源且无会话，唤起蓝牙音乐", "reason" to reason)
+            MusicController.get().selectBluetoothSource(ctx)
+            return true
+        }
         if (isQqWarm()) {
             val ok = QqBroadcast.sendControlBroadcast(ctx, MediaButtonTransport.ACTION_PLAY)
             Logx.i(LogTags.MEDIA, "媒体键播放：QQ 热态无会话，走后台广播起播", "reason" to reason, "ok" to ok)
@@ -2268,6 +2334,11 @@ class MusicSessionTracker private constructor() {
                         return true
                     }
                     lastColdStartTriggerElapsed = now
+                    if (origin == MediaKeyPolicy.Origin.MEDIA_KEY && isBluetoothSelectedInPrefs()) {
+                        Logx.i(LogTags.MEDIA, "OEM 播放回调：当前选定蓝牙音源且无会话，唤起蓝牙音乐")
+                        MusicController.get().selectBluetoothSource(ctx)
+                        return true
+                    }
                     val target = if (origin == MediaKeyPolicy.Origin.SOURCE_SELECTED &&
                         source.isNotBlank() &&
                         MediaSources.PRIMARY_PACKAGES.values.contains(source) &&
@@ -2625,6 +2696,11 @@ class MusicSessionTracker private constructor() {
             coldPlayGen++
         }
         val c = controllableController()
+        if (c == null && action == MediaButtonTransport.ACTION_PLAY && isBluetoothSelectedInPrefs()) {
+            Logx.i(LogTags.MEDIA, "语音播放控制：当前选定蓝牙音源且无会话，唤起蓝牙音乐")
+            MusicController.get().selectBluetoothSource(appContext)
+            return true
+        }
         if (c != null && c.packageName == target) {
             return when (action) {
                 MediaButtonTransport.ACTION_PLAY -> setPlaying(true)
@@ -3614,6 +3690,12 @@ class MusicSessionTracker private constructor() {
      * 定向广播才是「明确叫醒那一个 App」。
      */
     private fun playWithoutSession() {
+        if (isBluetoothSelectedInPrefs()) {
+            Logx.i(LogTags.MEDIA, "播放指令（无会话）：当前选定蓝牙音源，走蓝牙唤醒起播")
+            applyOptimisticTransport(true)
+            MusicController.get().selectBluetoothSource(appContext)
+            return
+        }
         val pkg = rememberedMusicPkg()
         // 暂停态恢复
         //

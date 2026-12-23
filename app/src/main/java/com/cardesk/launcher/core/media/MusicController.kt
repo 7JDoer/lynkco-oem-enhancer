@@ -1366,10 +1366,24 @@ class MusicController private constructor() {
      * - 解决用户通过原车「多媒体」切到蓝牙播放、未手动点 `-1` 屏「蓝牙」胶囊就熄火，次日仍回落 `QQ音乐` 的问题；
      * - 仅在 `playing == true` 时触发，后台暂停态会话绝不会误覆盖手动选中的 `CarPlay` 槽位。
      */
+    @Volatile
+    private var manualSourceLockId: String = ""
+    @Volatile
+    private var manualSourceLockUntilMs: Long = 0L
+    private var lastBtSelectAtMs: Long = 0L
+
     private fun syncRememberedActiveSource(pkg: String) {
         val p = prefs ?: return
         val sid = MediaSources.idForPackage(pkg)
         if (sid.isEmpty() || sid == MediaSources.GENERIC_ID || sid == MediaSources.USB_ID || sid == "local") {
+            return
+        }
+        // 用户刚手动切换音源的保护窗口内，或该包正处于切源后的压制期内，严禁被旧音源残留的 PCM 尾帧覆盖回退
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now < manualSourceLockUntilMs && manualSourceLockId.isNotEmpty() && sid != manualSourceLockId) {
+            return
+        }
+        if (MusicSessionTracker.get().isSuppressedBySourceSwitch(pkg)) {
             return
         }
         if (p.musicSource != sid) {
@@ -2512,6 +2526,10 @@ class MusicController private constructor() {
      * 暂停蓝牙/其它活动会话并锁定目标播放器，**不自动播放**，等待用户点按播放键。
      */
     fun selectCarMusicSourceStandby(sourceId: String, pkg: String) {
+        manualSourceLockId = sourceId
+        manualSourceLockUntilMs = android.os.SystemClock.uptimeMillis() + 8_000L
+        prefs?.musicSource = sourceId
+        prefs?.defaultMusicSource = sourceId
         val tracker = MusicSessionTracker.get()
         tracker.pauseOtherSessions(excludePkg = pkg)
         onCurrentMediaSourceChanged(sourceId)
@@ -2520,6 +2538,7 @@ class MusicController private constructor() {
             broadcastTrack = null
         }
         tracker.lockToPackage(pkg)
+        listeners.forEach { it.onMediaChanged(track) }
         Logx.i(LogTags.MEDIA, "一键切至车机音源（待机不自动播放）", "sourceId" to sourceId, "pkg" to pkg)
     }
 
@@ -2532,14 +2551,28 @@ class MusicController private constructor() {
      */
     fun selectBluetoothSource(context: Context? = null): Boolean {
         val btPkg = "com.android.bluetooth"
+        val now = android.os.SystemClock.uptimeMillis()
+        val debounced = (now - lastBtSelectAtMs < 450L) && qqCurrentCache == MediaSources.BLUETOOTH_ID
+        lastBtSelectAtMs = now
+        manualSourceLockId = MediaSources.BLUETOOTH_ID
+        manualSourceLockUntilMs = now + 8_000L
+        prefs?.musicSource = MediaSources.BLUETOOTH_ID
         val tracker = MusicSessionTracker.get()
         tracker.pauseOtherSessions(excludePkg = btPkg)
         broadcastTrack = null
+        if (sessionTrack != null && sessionTrack?.pkg != btPkg) {
+            sessionTrack = null
+        }
         OfficialMediaBridge.clearSelfBridgedFocus("一键切至蓝牙音源")
         OfficialMediaBridge.setControlTarget("")
         onCurrentMediaSourceChanged(MediaSources.BLUETOOTH_ID)
         tracker.lockToPackage(btPkg)
         val hasSession = tracker.resumeSessionIfPresent(btPkg)
+        listeners.forEach { it.onMediaChanged(track) }
+        if (debounced) {
+            Logx.d(LogTags.MEDIA, "一键切至蓝牙音源（450ms 内防抖跳过重复唤起）", "hasBtSession" to hasSession)
+            return hasSession
+        }
         Logx.i(LogTags.MEDIA, "一键切至蓝牙音源", "hasBtSession" to hasSession)
         if (!hasSession) {
             val ctx = context?.applicationContext ?: this.context
@@ -2638,11 +2671,11 @@ class MusicController private constructor() {
             }
         }
 
-        // 通道 3：1.5s 后若蓝牙会话仍未出现且仍选在蓝牙源，拉起原车「多媒体」宿主接管音频焦点
+        // 通道 3：2.5s 后若蓝牙会话仍未出现且仍选在蓝牙源，拉起原车「多媒体」宿主接管音频焦点
         main.postDelayed({
             val tracker = MusicSessionTracker.get()
             if (qqCurrentCache != MediaSources.BLUETOOTH_ID) return@postDelayed
-            if (tracker.hasActiveSessionFor(btPkg)) return@postDelayed
+            if (tracker.hasActiveSessionFor(btPkg) || track?.pkg == btPkg) return@postDelayed
             val pm = ctx.packageManager
             val hostPkg = MediaSources.MULTIMEDIA_CANDIDATES.firstOrNull { p ->
                 runCatching { pm.getLaunchIntentForPackage(p) != null }.getOrDefault(false)
@@ -2653,10 +2686,10 @@ class MusicController private constructor() {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     } ?: return@runCatching
                     ctx.startActivity(launch)
-                    Logx.i(LogTags.MEDIA, "蓝牙音乐唤起：1.5s 无蓝牙会话，已拉起原车多媒体", "pkg" to hostPkg)
+                    Logx.i(LogTags.MEDIA, "蓝牙音乐唤起：2.5s 无蓝牙会话，已拉起原车多媒体", "pkg" to hostPkg)
                 }
             }
-        }, 1_500L)
+        }, 2_500L)
     }
 
     /**

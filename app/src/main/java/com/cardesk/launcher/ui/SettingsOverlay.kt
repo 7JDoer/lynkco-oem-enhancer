@@ -5583,35 +5583,51 @@ class SettingsOverlay(
     private fun pageMedia() {
         section("媒体播放")
         val sources = com.cardesk.launcher.core.media.MediaSources.LIST
-        var genericNote: TextView? = null
+        val carSources = sources.filter {
+            com.cardesk.launcher.core.media.MediaSources.PRIMARY_PACKAGES.containsKey(it.id)
+        }
+        val activeBt = prefs.musicSource == com.cardesk.launcher.core.media.MediaSources.BLUETOOTH_ID
+        chipRow(
+            label = "当前激活音源",
+            options = listOf("车机播放器", "蓝牙音乐"),
+            selected = if (activeBt) 1 else 0,
+            subtitle = "与 -1 屏音源胶囊及真实出声音源双向同步记忆，重启不回退",
+            subtitleMarked = false,
+        ) { idx ->
+            if (idx == 1) {
+                prefs.musicSource = com.cardesk.launcher.core.media.MediaSources.BLUETOOTH_ID
+                com.cardesk.launcher.core.media.MusicController.get().selectBluetoothSource(context)
+            } else {
+                val carId = prefs.defaultMusicSource
+                    .takeIf { com.cardesk.launcher.core.media.MediaSources.PRIMARY_PACKAGES.containsKey(it) }
+                    ?: com.cardesk.launcher.core.media.MediaSources.QQ_ID
+                val carPkg = com.cardesk.launcher.core.media.MediaSources.PRIMARY_PACKAGES[carId]
+                    ?: "com.tencent.qqmusiccar"
+                com.cardesk.launcher.core.media.MusicController.get().selectCarMusicSourceStandby(carId, carPkg)
+            }
+            com.cardesk.launcher.oem.OemCardEnhancer.refreshWallpaperAndCards()
+        }
+
         mediaPopupRow(
-            "默认媒体源",
-            sources,
-            sources.indexOfFirst { it.id == prefs.defaultMusicSource }
-                .let { if (it >= 0) it else sources.indexOfFirst { s -> s.id == com.cardesk.launcher.core.media.MediaSources.GENERIC_ID } },
+            "车机默认播放器",
+            carSources,
+            carSources.indexOfFirst { it.id == prefs.defaultMusicSource }.coerceAtLeast(0),
             height = MEDIA_DEFAULT_ROW_H,
         ) { index ->
-            val src = sources[index]
+            val src = carSources[index]
             prefs.defaultMusicSource = src.id
-            genericNote?.visibility =
-                if (src.id == com.cardesk.launcher.core.media.MediaSources.GENERIC_ID) View.VISIBLE else View.GONE
+            if (prefs.musicSource != com.cardesk.launcher.core.media.MediaSources.BLUETOOTH_ID) {
+                prefs.musicSource = src.id
+                com.cardesk.launcher.core.media.MusicController.get().onCurrentMediaSourceChanged(src.id)
+            }
             onDefaultMediaSource?.invoke(src.id)
+            com.cardesk.launcher.oem.OemCardEnhancer.refreshWallpaperAndCards()
         }
 
         switchRow("启动后自动播放", prefs.autoLaunchMediaApp) { on ->
             val from = prefs.autoLaunchMediaApp
             prefs.autoLaunchMediaApp = on
             logSetting("auto_launch_media_app", "启动后自动播放", from, on)
-        }
-        genericNote = note(
-            "要先在上面把默认来源选成具体的 App ——「通用音乐」是跟随系统当前会话，没有对应的 App 可拉。",
-        ).apply {
-            visibility =
-                if (prefs.defaultMusicSource == com.cardesk.launcher.core.media.MediaSources.GENERIC_ID) {
-                    View.VISIBLE
-                } else {
-                    View.GONE
-                }
         }
 
         // 将已安装/通路来源置于上方，未安装来源默认折叠收起，减少视觉噪音

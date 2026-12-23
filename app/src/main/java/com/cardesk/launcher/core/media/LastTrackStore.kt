@@ -150,7 +150,13 @@ class LastTrackStore(private val storage: Storage) {
      */
     fun loadRestored(isLyricSource: (String) -> Boolean): State {
         val state = load()
-        val restored = state.copy(title = restoredTitle(state.packageName, state.title, isLyricSource))
+        // 蓝牙长音频（播客/有声书 >= 10 分钟）或非歌词形态的稳定标题直接保留，避免重启后播客期数标题被误清空
+        val preserveBtTitle = state.packageName == "com.android.bluetooth" &&
+            state.title.isNotBlank() &&
+            (state.durationMs >= 10L * 60_000L || !LyricMatch.isLikelyLyricTitle(state.title))
+        val restored = state.copy(
+            title = if (preserveBtTitle) state.title else restoredTitle(state.packageName, state.title, isLyricSource),
+        )
         // 排障场景：恢复后歌名是空的（歌词型来源会被置空），这里能看到原因
         Logx.i(
             LogTags.MEDIA, "上次歌曲状态恢复",
