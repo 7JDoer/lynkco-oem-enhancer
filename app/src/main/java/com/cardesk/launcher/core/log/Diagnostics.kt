@@ -86,6 +86,7 @@ object Diagnostics {
     private const val LOGCAT_ERRORS_MAX_BYTES = 1536 * 1024 // 1.5 MB 全缓冲区 W/E/F 尾部
     private const val LOGCAT_TAIL_LINES = 10_000
     private const val LOGCAT_TAIL_MAX_BYTES = 2 * 1024 * 1024 // 2 MB 最近 10000 行全量上下文
+    private const val LOGCAT_XIAOKA_MAX_BYTES = 256 * 1024 // 256 KB 专属小咔 AI 全链路日志（不受车控高频刷屏冲刷）
     private const val UPLOAD_MAX_BYTES = 5L * 1024 * 1024
 
     val UPLOAD_HOST: String = BuildConfig.OEM_UPDATE_HOST.trim().ifEmpty { "ota.jdoer.com" }
@@ -275,6 +276,20 @@ object Diagnostics {
         } else {
             null
         }
+        val logcatXiaoka = if (includeLogcat) {
+            captureLogcatBounded(
+                listOf(
+                    "logcat", "-d", "-v", "threadtime", "-s",
+                    "XiaokaAI.Hub:V", "XiaokaAI.LLM:V", "XiaokaAI.TTS:V", "XiaokaAI.Bridge:V",
+                    "XiaokaAI.ASR:V", "XiaokaAI.Config:V", "XiaokaAI.Panel:V", "XiaokaAI.WebCfg:V",
+                    "XiaokaAI.Vault:V", "XKTtsPlay:I", "XKTtsHandler:I", "XKFlowWindowManager:I",
+                    "EasServiceManager:I",
+                ),
+                LOGCAT_XIAOKA_MAX_BYTES,
+            )
+        } else {
+            null
+        }
         val cacheZip = File(app.cacheDir, name)
         ZipOutputStream(FileOutputStream(cacheZip)).use { zos ->
             zos.putNextEntry(ZipEntry("summary.txt"))
@@ -288,6 +303,11 @@ object Diagnostics {
             if (logcatTail != null && logcatTail.isNotEmpty()) {
                 zos.putNextEntry(ZipEntry("logcat-tail.txt"))
                 zos.write(logcatTail)
+                zos.closeEntry()
+            }
+            if (logcatXiaoka != null && logcatXiaoka.isNotEmpty()) {
+                zos.putNextEntry(ZipEntry("logcat-xiaoka.txt"))
+                zos.write(logcatXiaoka)
                 zos.closeEntry()
             }
             for (item in picked) {

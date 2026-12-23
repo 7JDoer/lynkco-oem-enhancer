@@ -1690,6 +1690,17 @@ class MusicController private constructor() {
             listeners.forEach { it.onLyricChanged(null, -1, 0f) }
             return
         }
+        // 2.5) 超长音频（≥ 20 分钟，典型为蓝牙播客/有声书/长访谈且无播放器内嵌歌词）：
+        // 直接进入「暂无歌词」，避免在线检索失败后酷狗旧接口无时长过滤误挂上同名 3 分钟流行歌歌词。
+        if (t.durationMs >= 20L * 60_000L) {
+            Logx.i(
+                LogTags.MEDIA, "超长音频跳过在线歌词检索（播客/有声书保护）",
+                "key" to key, "title" to t.title, "durationMs" to t.durationMs,
+            )
+            lyricState = LYRIC_NONE
+            listeners.forEach { it.onLyricChanged(null, -1, 0f) }
+            return
+        }
         // 3) 在线竞速（QQ / 网易 / 酷狗并行）
         val pkg = t.pkg
         enterLyricLoading()

@@ -5334,24 +5334,45 @@ class SettingsOverlay(
         }
     }
 
-    /** 将当前 Neon 主题色、UI 风格、日夜状态与车机本地天气快照同步给小咔 AI。 */
+    /** 组装车机本地定位城市+区县、天气、温度快照（全类型安全，供小咔 AI 实时天气回答与主题同步）。 */
+    private fun putXiaokaWeatherAndThemeExtras(
+        intent: android.content.Intent,
+        appCtx: Context,
+    ): android.content.Intent {
+        OemThemeConfig.ensureLoaded(appCtx)
+        val themeMode = if (com.cardesk.launcher.oem.OemDayNightController.isGlobalNight(appCtx)) "night" else "day"
+        val cityPart = prefs.weatherCity.trim().ifEmpty { prefs.stringValue("weather_last_city", "").trim() }
+        val distPart = prefs.weatherDistrict.trim().ifEmpty { prefs.stringValue("weather_last_district", "").trim() }
+        val fullCity = when {
+            cityPart.isNotEmpty() && distPart.isNotEmpty() && !cityPart.contains(distPart) -> "$cityPart$distPart"
+            cityPart.isNotEmpty() -> cityPart
+            else -> distPart
+        }
+        val sky = prefs.stringValue("weather_last_sky", "").trim()
+        val tempInt = prefs.intValue("weather_last_temp", Int.MIN_VALUE)
+        val tempStr = if (tempInt != Int.MIN_VALUE) tempInt.toString() else ""
+        return intent
+            .putExtra("theme", themeMode)
+            .putExtra("color_theme", OemThemeConfig.theme.id)
+            .putExtra("city", fullCity)
+            .putExtra("sky", sky)
+            .putExtra("temp", tempStr)
+    }
+
+    /** 将当前 Neon 主题色、日夜状态与车机本地天气快照同步给小咔 AI。 */
     private fun syncXiaokaAiTheme(ctx: Context) {
         if (!isPatchedXiaokaInstalled()) return
         val appCtx = ctx.applicationContext ?: ctx
-        OemThemeConfig.ensureLoaded(appCtx)
-        val themeMode = if (com.cardesk.launcher.oem.OemDayNightController.isGlobalNight(appCtx)) "night" else "day"
         runCatching {
-            appCtx.sendBroadcast(
+            val intent = putXiaokaWeatherAndThemeExtras(
                 android.content.Intent("com.cardesk.xiaoka.AI_CMD")
                     .setPackage("com.ecarx.xiaokagui")
-                    .putExtra("op", "sync_theme")
-                    .putExtra("theme", themeMode)
-                    .putExtra("color_theme", OemThemeConfig.theme.id)
-                    .putExtra("city", prefs.stringValue("weather_last_city", ""))
-                    .putExtra("sky", prefs.stringValue("weather_last_sky", ""))
-                    .putExtra("temp", prefs.stringValue("weather_last_temp", "")),
-                "android.permission.WRITE_SECURE_SETTINGS",
+                    .putExtra("op", "sync_theme"),
+                appCtx,
             )
+            appCtx.sendBroadcast(intent, "android.permission.WRITE_SECURE_SETTINGS")
+        }.onFailure {
+            Logx.w(LogTags.SETTING, "同步小咔 AI 主题与天气快照失败", it)
         }
     }
 
@@ -5373,9 +5394,7 @@ class SettingsOverlay(
         section("模型与面板控制")
         actionButton("打开小咔 AI 配置面板（含一次性口令扫码配 Key）", primary = true, full = true) {
             val appCtx = context.applicationContext ?: context
-            OemThemeConfig.ensureLoaded(appCtx)
-            val themeMode = if (com.cardesk.launcher.oem.OemDayNightController.isGlobalNight(appCtx)) "night" else "day"
-            val colorTheme = OemThemeConfig.theme.id
+            Logx.i(LogTags.SETTING, "[EVT] 打开小咔 AI 配置面板")
             try {
                 val svc = android.content.Intent().setClassName(
                     "com.ecarx.xiaokagui",
@@ -5386,23 +5405,22 @@ class SettingsOverlay(
                 } else {
                     appCtx.startService(svc)
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Logx.w(LogTags.SETTING, "拉起小咔 AI 前台服务异常", t)
             }
+            val uiIntent = putXiaokaWeatherAndThemeExtras(
+                android.content.Intent("com.cardesk.xiaoka.AI_CMD")
+                    .setPackage("com.ecarx.xiaokagui")
+                    .putExtra("op", "ui"),
+                appCtx,
+            )
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 runCatching {
-                    appCtx.sendBroadcast(
-                        android.content.Intent("com.cardesk.xiaoka.AI_CMD")
-                            .setPackage("com.ecarx.xiaokagui")
-                            .putExtra("op", "ui")
-                            .putExtra("theme", themeMode)
-                            .putExtra("color_theme", colorTheme)
-                            .putExtra("city", prefs.stringValue("weather_last_city", ""))
-                            .putExtra("sky", prefs.stringValue("weather_last_sky", ""))
-                            .putExtra("temp", prefs.stringValue("weather_last_temp", "")),
-                        "android.permission.WRITE_SECURE_SETTINGS",
-                    )
+                    appCtx.sendBroadcast(uiIntent, "android.permission.WRITE_SECURE_SETTINGS")
+                }.onFailure {
+                    Logx.e(LogTags.SETTING, "发送打开小咔 AI 配置面板广播失败", it)
                 }
-            }, 220L)
+            }, 180L)
             onClose?.invoke()
         }
         actionButton("热重载 AI 配置", primary = false, full = true) {

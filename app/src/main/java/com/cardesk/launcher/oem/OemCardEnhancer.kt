@@ -1585,6 +1585,37 @@ object OemCardEnhancer {
         }
     }
 
+    private fun syncXiaokaAiContextQuietly(appCtx: Context, prefs: Prefs) {
+        runCatching {
+            val pi = appCtx.packageManager.getPackageInfo("com.ecarx.xiaokagui", 0)
+            val vc = if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+            if (vc < 20990101L) return
+            OemThemeConfig.ensureLoaded(appCtx)
+            val themeMode = if (OemDayNightController.isGlobalNight(appCtx)) "night" else "day"
+            val cityPart = prefs.weatherCity.trim().ifEmpty { prefs.stringValue("weather_last_city", "").trim() }
+            val distPart = prefs.weatherDistrict.trim().ifEmpty { prefs.stringValue("weather_last_district", "").trim() }
+            val fullCity = when {
+                cityPart.isNotEmpty() && distPart.isNotEmpty() && !cityPart.contains(distPart) -> "$cityPart$distPart"
+                cityPart.isNotEmpty() -> cityPart
+                else -> distPart
+            }
+            val sky = prefs.stringValue("weather_last_sky", "").trim()
+            val tempInt = prefs.intValue("weather_last_temp", Int.MIN_VALUE)
+            val tempStr = if (tempInt != Int.MIN_VALUE) tempInt.toString() else ""
+            appCtx.sendBroadcast(
+                android.content.Intent("com.cardesk.xiaoka.AI_CMD")
+                    .setPackage("com.ecarx.xiaokagui")
+                    .putExtra("op", "sync_theme")
+                    .putExtra("theme", themeMode)
+                    .putExtra("color_theme", OemThemeConfig.theme.id)
+                    .putExtra("city", fullCity)
+                    .putExtra("sky", sky)
+                    .putExtra("temp", tempStr),
+                "android.permission.WRITE_SECURE_SETTINGS",
+            )
+        }
+    }
+
     private fun startPhase1MediaAndKeys(appCtx: Context) {
         runCatching {
             MusicController.get().retain(appCtx, "OemCardEnhancer")
@@ -1657,6 +1688,8 @@ object OemCardEnhancer {
                 }, 500L)
                 // 旧版车模缓存清理延后到 +5s，避免冷启动期间碰磁盘
                 mainHandler.postDelayed({ Car3dAssets.purgeLegacyCacheAsync(appCtx) }, 2500L)
+                // 开机桌面稳定后向小咔 AI 静默同步一次当前 Neon 主题色与车机本地定位天气快照
+                mainHandler.postDelayed({ syncXiaokaAiContextQuietly(appCtx, prefs) }, 3500L)
                 Logx.i(LogTags.HOME, "OemCardEnhancer 分层后端初始化完成", "vehicleSource" to VehicleController.sourceLabel)
             }.onFailure {
                 Logx.e(LogTags.HOME, "OemCardEnhancer Phase2 后台初始化失败", it)

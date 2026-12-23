@@ -1799,7 +1799,16 @@ class Prefs(context: Context) {
         }
     }
 
-    fun stringValue(name: String, def: String): String = sp.getString(name, def) ?: def
+    /**
+     * 读一个字符串设置（容错：若历史键值被存成 Int/Long/Float/Boolean，自动转成字符串，绝不抛 ClassCastException）。
+     */
+    fun stringValue(name: String, def: String): String {
+        val raw = runCatching { sp.all[name] }.getOrNull() ?: return def
+        return when (raw) {
+            is String -> raw
+            else -> raw.toString()
+        }
+    }
 
     fun setStringValue(name: String, value: String) {
         sp.edit().putString(name, value).apply()

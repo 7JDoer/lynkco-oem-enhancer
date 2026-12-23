@@ -13,7 +13,7 @@
   - 正式版：`https://<OEM_UPDATE_HOST>/oem-enhancer/e03/latest.json`
   - 预览版：`https://<OEM_UPDATE_HOST>/oem-enhancer/e03/preview/latest.json`
   - 云端壁纸：`https://<OEM_UPDATE_HOST>/cardesk/wallpapers.json`
-  - 云端应用（含纯 E03 小咔 AI 语音增强 `GKAIServiceUI_e03_ai_v2.1.3.apk`）：`https://<OEM_UPDATE_HOST>/apks/apks.json`
+  - 云端应用（含纯 E03 小咔 AI 语音增强 `GKAIServiceUI_e03_ai_v2.1.4.apk`）：`https://<OEM_UPDATE_HOST>/apks/apks.json`
 
 ## 2. 常用命令
 
@@ -29,7 +29,7 @@ bash tools/publish_self_hosted.sh --target e03 --channel stable --apk dist/LynkS
 bash tools/publish_self_hosted.sh --target e03 --channel preview --apk dist/LynkScape-OEM-E03-512-<code>-preview.apk --notes "..."
 
 # 发布/更新云端应用清单（自动按 packageName 去重并清理旧包）
-bash tools/publish_self_apks.sh --apk ../lynkco-xiaoka-ai/dist/GKAIServiceUI_e03_ai_v2.1.3.apk --name "小咔 AI 语音增强（E03 Neon 专属版 v2.1.3）"
+bash tools/publish_self_apks.sh --apk ../lynkco-xiaoka-ai/dist/GKAIServiceUI_e03_ai_v2.1.4.apk --name "小咔 AI 语音增强（E03 Neon 专属版 v2.1.4）"
 
 # ADB 覆盖安装（务必在驻车 P 档执行）
 adb install -r -d -g dist/LynkScape-OEM-E03-512-<code>-stable.apk
