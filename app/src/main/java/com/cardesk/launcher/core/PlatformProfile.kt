@@ -76,9 +76,9 @@ object Platforms {
     private fun screenMetrics(context: Context): DisplayMetrics {
         val metrics = DisplayMetrics()
         runCatching {
-            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
             @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(metrics)
+            wm?.defaultDisplay?.getRealMetrics(metrics)
         }.onFailure {
             metrics.setTo(context.resources.displayMetrics)
         }

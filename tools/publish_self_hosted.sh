@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# 一键发布 E03 增强版 APK 与 latest.json 到 HTTPS 更新服务器（app-updater-vm）
+# 一键发布 E03 单通道正式版 APK 与 latest.json 到 HTTPS 更新服务器（app-updater）
 # 用法：
 #   bash tools/publish_self_hosted.sh \
-#     --apk dist/LynkScape-OEM-E03-512-4428-preview.apk \
-#     --channel preview \
+#     --apk dist/LynkScape-OEM-E03-512-4440.apk \
 #     --notes "更新说明..."
 
 set -euo pipefail
@@ -13,7 +12,6 @@ CARDESK_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$CARDESK_DIR/.." && pwd)"
 
 TARGET="e03"
-CHANNEL="preview"
 APK_PATH=""
 NOTES=""
 NOTES_FILE=""
@@ -23,7 +21,6 @@ REMOTE_ROOT="${APP_UPDATER_ROOT:-/srv/app-updater}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) TARGET="$2"; shift 2 ;;
-    --channel) CHANNEL="$2"; shift 2 ;;
     --apk) APK_PATH="$2"; shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
     --notes-file) NOTES_FILE="$2"; shift 2 ;;
@@ -38,7 +35,6 @@ if [[ -n "$NOTES_FILE" ]]; then
 fi
 
 [[ -n "$APK_PATH" && -f "$APK_PATH" ]] || { echo "ERROR: --apk file not found: $APK_PATH" >&2; exit 1; }
-[[ "$CHANNEL" == "stable" || "$CHANNEL" == "preview" ]] || { echo "ERROR: --channel must be stable or preview" >&2; exit 1; }
 
 # shellcheck source=/dev/null
 source "$CARDESK_DIR/targets/${TARGET}.env"
@@ -65,23 +61,17 @@ APK_NAME="$(basename "$APK_PATH")"
 APK_SIZE="$(stat -f%z "$APK_PATH")"
 APK_SHA256="$(shasum -a 256 "$APK_PATH" | awk '{print $1}')"
 PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-VER_CLEAN="${VER_NAME%-preview}"
-VER_CLEAN="${VER_CLEAN%-oem}"
 
-if [[ "$CHANNEL" == "preview" ]]; then
-  SUB_PATH="${PREFIX}/preview"
-else
-  SUB_PATH="${PREFIX}"
-fi
+SUB_PATH="${PREFIX}"
 APK_KEY="${SUB_PATH}/${APK_NAME}"
 MANIFEST_KEY="${SUB_PATH}/latest.json"
 
 TMP_JSON="$(mktemp /tmp/latest.XXXXXX)"
 trap 'rm -f "$TMP_JSON"' EXIT
 
-python3 - "$TMP_JSON" "$VER_NAME" "$VER_CLEAN" "$VER_CODE" "$OEM_TARGET" "$NOTES" "$PUBLISHED_AT" "$APK_NAME" "$APK_KEY" "$APK_SIZE" "$APK_SHA256" <<'PY'
+python3 - "$TMP_JSON" "$VER_NAME" "$VER_CODE" "$OEM_TARGET" "$NOTES" "$PUBLISHED_AT" "$APK_NAME" "$APK_KEY" "$APK_SIZE" "$APK_SHA256" <<'PY'
 import json, sys
-out, ver_name, ver_clean, ver_code, target, notes, published_at, apk_name, apk_key, apk_size, apk_sha = sys.argv[1:]
+out, ver_name, ver_code, target, notes, published_at, apk_name, apk_key, apk_size, apk_sha = sys.argv[1:]
 # 允许命令行传入字面量 "\n"，统一展开为真实换行，确保车机更新弹窗逐条分行展示
 notes_formatted = notes.replace("\\n", "\n").strip()
 manifest = {
@@ -108,7 +98,7 @@ PY
 SSH_OPTS=(-o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20)
 
 echo "==> [1/3] Uploading APK (${APK_NAME}, ${APK_SIZE} bytes) to ${SSH_HOST}:${REMOTE_ROOT}/${APK_KEY}"
-ssh "${SSH_OPTS[@]}" "$SSH_HOST" "mkdir -p '${REMOTE_ROOT}/${SUB_PATH}'"
+ssh "${SSH_OPTS[@]}" "$SSH_HOST" "mkdir -p '${REMOTE_ROOT}/${SUB_PATH}' && rm -rf '${REMOTE_ROOT}/${SUB_PATH}/preview'"
 if command -v rsync >/dev/null 2>&1; then
   rsync -a --partial -e "ssh ${SSH_OPTS[*]}" "$APK_PATH" "${SSH_HOST}:${REMOTE_ROOT}/${APK_KEY}.tmp"
 else

@@ -53,9 +53,19 @@ object CoverArtSearch {
     /** 酷狗图片 URL 的实际尺寸（`CoverArtSearch.fromKugou` `replace("{size}", "400")`）。 */
     const val KUGOU_SIZE = "400"
 
+    /** Apple Podcasts 公开免鉴权栏目搜索接口（国内 CDN 直连，与小宇宙 RSS 同源，返回 `600x600` 高清栏目图）。 */
+    const val ITUNES_PODCAST_SEARCH =
+        "https://itunes.apple.com/search?media=podcast&country=%s&limit=6&term=%s"
+    const val ITUNES_REFERER = "https://podcasts.apple.com/"
+
     private const val UA = "Mozilla/5.0 LyricsCompanion/desktop"
     private const val CONNECT_MS = 2500
     private const val READ_MS = 3000
+
+    /** 播客栏目名 → 高清封面 URL 内存记忆（同一栏目跨单集切换 0 网络开销）。 */
+    private val podcastShowMemo = object : LinkedHashMap<String, String>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 24
+    }
 
     /** 一条封面候选（搜索结果里的一条）。 */
     data class Candidate(
@@ -156,6 +166,49 @@ object CoverArtSearch {
     fun kugouCoverUrl(image: String): String =
         image.replace(KUGOU_SIZE_TOKEN, KUGOU_SIZE).replaceFirst("http://", "https://")
 
+    private val SHOW_CLEAN_REGEX = Regex("""[\s·•‧\-–—_|｜:：\.、()（）【】\[\]《》"'“”‘’]+""")
+
+    private fun normalizePodcastShowName(raw: String?): String =
+        raw?.trim()?.lowercase()?.replace(SHOW_CLEAN_REGEX, "").orEmpty()
+
+    /**
+     * 从 Apple Podcasts 搜索结果中严格匹配对应播客栏目的 `600×600` 高清封面（纯函数，支持 JVM 单测）：
+     * - 严格校验 `collectionName` 与目标栏目名的归一化匹配度（`>= 85`），杜绝单集简介提及时误拿无关播客封面。
+     */
+    fun pickItunesPodcast(root: Map<*, *>?, showName: String): String? {
+        val target = normalizePodcastShowName(showName)
+        if (target.length < 2) return null
+        val list = root?.get("results") as? List<*> ?: return null
+        var bestScore = 0
+        var bestUrl = ""
+        for (raw in list) {
+            val item = raw as? Map<String, Any?> ?: continue
+            val colName = JsonLite.str(item, "collectionName")
+                .ifEmpty { JsonLite.str(item, "trackName") }
+            val cand = normalizePodcastShowName(colName)
+            if (cand.isEmpty()) continue
+            val rawArt = JsonLite.str(item, "artworkUrl600")
+                .ifEmpty {
+                    JsonLite.str(item, "artworkUrl100")
+                        .replace("100x100bb", "600x600bb")
+                }
+                .replaceFirst("http://", "https://")
+            if (rawArt.isEmpty()) continue
+
+            val score = when {
+                cand == target -> 100
+                target.length >= 3 && cand.length >= 3 && (cand.startsWith(target) || target.startsWith(cand)) -> 92
+                target.length >= 4 && cand.length >= 4 && (cand.contains(target) || target.contains(cand)) -> 86
+                else -> 0
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestUrl = rawArt
+            }
+        }
+        return if (bestScore >= 85) bestUrl else null
+    }
+
     /**
      * 搜索用的关键词（`CoverArtSearch` 里 `歌名 + (" " + 歌手)`）。
      * 歌手为空（或只有空白）时只有歌名。
@@ -168,13 +221,71 @@ object CoverArtSearch {
     // ------------------------------------------------------------------ 网络
 
     /**
+     * 播客栏目高清封面检索（先中国区 `CN`，未命中再查全球华语 RSS 库 `US`，结果按栏目名缓存）。
+     */
+    fun findPodcastCover(showName: String): String {
+        val cleanShow = showName.trim()
+        val normKey = normalizePodcastShowName(cleanShow)
+        if (normKey.length < 2 || MediaText.isPlaceholderTrackTitle(cleanShow)) return ""
+        synchronized(podcastShowMemo) {
+            podcastShowMemo[normKey]?.let { cached ->
+                if (cached.isNotEmpty()) {
+                    Logx.d(LogTags.MEDIA, "播客栏目封面记忆命中", "show" to cleanShow, "url" to cached)
+                }
+                return cached
+            }
+        }
+        for (country in arrayOf("CN", "US")) {
+            try {
+                val url = String.format(ITUNES_PODCAST_SEARCH, country, enc(cleanShow))
+                val body = http(url, ITUNES_REFERER)
+                val hitUrl = pickItunesPodcast(JsonLite.parseObject(body), cleanShow)
+                if (!hitUrl.isNullOrEmpty()) {
+                    synchronized(podcastShowMemo) { podcastShowMemo[normKey] = hitUrl }
+                    Logx.i(
+                        LogTags.MEDIA, "播客栏目高清封面命中（Apple Podcasts）",
+                        "country" to country, "show" to cleanShow, "imageUrl" to hitUrl,
+                    )
+                    return hitUrl
+                }
+            } catch (t: Throwable) {
+                Logx.w(LogTags.MEDIA, "Apple Podcasts 封面搜索异常", t, "country" to country, "show" to cleanShow)
+            }
+        }
+        Logx.i(LogTags.MEDIA, "播客栏目封面未命中", "show" to cleanShow)
+        return ""
+    }
+
+    /**
      * 同步搜索封面 URL（**阻塞**，调用方要放到后台线程）。
      *
-     * 先 QQ，QQ 失败再酷狗。
+     * - 播客 / 有声书：优先按栏目名（`artist` / `album`）检索 `600×600` 高清播客栏目封面；
+     * - 音乐曲目：保持原有先 QQ 音乐、再酷狗音乐双通道检索。
      * 返回空串表示没找到。
      */
-    fun find(title: String, artist: String, durationMs: Long): String {
+    fun find(
+        title: String,
+        artist: String,
+        durationMs: Long,
+        album: String = "",
+        pkg: String = "",
+    ): String {
         if (title.isBlank()) return ""
+        val isPodcast = PodcastDetector.isPodcastOrSpoken(
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = durationMs,
+            pkg = pkg,
+        )
+        if (isPodcast) {
+            val showCandidate = artist.trim().takeUnless { it.isEmpty() || MediaText.isPlaceholderTrackTitle(it) }
+                ?: album.trim().takeUnless { it.isEmpty() || MediaText.isPlaceholderTrackTitle(it) }
+            if (!showCandidate.isNullOrEmpty()) {
+                val podcastUrl = findPodcastCover(showCandidate)
+                if (podcastUrl.isNotEmpty()) return podcastUrl
+            }
+        }
         val kw = keyword(title.trim(), artist.trim())
         // ① QQ 音乐
         try {

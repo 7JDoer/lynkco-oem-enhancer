@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.cardesk.oemdock.cockpit.overlay"
-    android:versionCode="1"
-    android:versionName="2.1.2">
+    android:versionCode="4"
+    android:versionName="4.0.0">
     <overlay
         android:isStatic="false"
-        android:priority="20"
+        android:priority="120"
         android:targetPackage="com.ecarx.systemui.plugin" />
     <application
         android:hasCode="false"

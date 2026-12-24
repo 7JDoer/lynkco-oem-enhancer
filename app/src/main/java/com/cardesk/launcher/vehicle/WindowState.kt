@@ -136,4 +136,32 @@ object WindowState {
 
         return Result(eachOpen = each, allClosed = allClosed, source = source)
     }
+
+    /**
+     * 读取天窗开闭状态（`true` = 滑开或翘起未全闭，`false` = 已全闭，`null` = 暂不可读）。
+     *
+     * 字节码级核验（E03 `512`）：
+     * 1. 首选 `CarSignalManager.getSunRoofPosnSts()` / VHAL `0x2140724F`（`area = 0x20000000`）：`0` 为全关，`> 0` 为开启/翘起；
+     * 2. 次选 `ICarFunction.getFunctionValue(BCM_FUNC_WINDOW = 553844992, WINDOW_ROOF_TOP = 4)`：
+     *    - `0` (`IBcm.WINDOW_CLOSE`) -> `false`
+     *    - `1` (`IBcm.WINDOW_OPEN`) 或 `0x21030102` (`IBcm.WINDOW_HALF`) -> `true`
+     *    - `0x21030101` (`IBcm.WINDOW_PAUSE`，空闲初值 `dataValue=0`) -> `null`（绝不误判为开启）。
+     */
+    fun resolveSunroofOpen(gw: VehicleGateway, signalsReady: Boolean): Boolean? {
+        if (gw is MockVehicleGateway) return gw.simSunroofOpen
+        if (signalsReady) {
+            EcarxSignals.sunroofOpen()?.let { return it }
+        }
+        val raw = runCatching {
+            gw.readValue(OemWindowController.BCM_FUNC_WINDOW, OemWindowController.ZONE_ROOF_TOP)
+        }.getOrNull()
+        return interpretRoofFunctionValue(raw)
+    }
+
+    internal fun interpretRoofFunctionValue(raw: Int?): Boolean? = when (raw) {
+        null -> null
+        0 -> false
+        1, 0x21030102 -> true
+        else -> null
+    }
 }

@@ -19,8 +19,8 @@ import android.content.SharedPreferences
  */
 class Prefs(context: Context) {
 
-    private val appCtx: Context = context.applicationContext
-    private val sp: SharedPreferences = sharedPrefsFor(context)
+    private val appCtx: Context = context.applicationContext ?: context
+    private val sp: SharedPreferences = sharedPrefsFor(appCtx)
 
     // ------------------------------------------------------------------ 日夜模式
 
@@ -338,25 +338,23 @@ class Prefs(context: Context) {
         }
 
     /**
-     * 增强桌面统一配色主题（`oem_color_theme`，日夜自适应，与 UI 风格正交解耦）：
-     * - `"cobalt"` = 石墨钴蓝（默认）
-     * - `"ember"` = 玄碳炽橙
-     * - `"warm"` = 黑曜暖炭
-     * - `"muse"` = 缪斯霜紫
-     * - `"volt"` = 极夜萤绿
+     * 增强桌面纯夜精选 3 套配色主题（`oem_color_theme`）：
+     * - `"volt"` = 极夜萤绿（默认，`#2EE66B`）
+     * - `"amber"` = 琥珀流金（`#F5B731`）
+     * - `"glacier"` = 冰川冷青（`#38BDF8`）
      */
     var oemColorTheme: String
-        get() = when (stringValue("oem_color_theme", "cobalt")) {
-            "ember" -> "ember"
-            "warm" -> "warm"
-            "muse" -> "muse"
+        get() = when (stringValue("oem_color_theme", "volt")) {
             "volt" -> "volt"
-            else -> "cobalt"
+            "amber", "warm", "ember" -> "amber"
+            "glacier", "cobalt", "muse", "cyan" -> "glacier"
+            else -> "volt"
         }
         set(value) {
             val normalized = when (value) {
-                "ember", "warm", "muse", "volt" -> value
-                else -> "cobalt"
+                "amber", "warm", "ember" -> "amber"
+                "glacier", "cobalt", "muse", "cyan" -> "glacier"
+                else -> "volt"
             }
             sp.edit().putString("oem_color_theme", normalized).commit()
         }
@@ -707,32 +705,6 @@ class Prefs(context: Context) {
         get() = CardStyle.clampRadius(intValue("card_radius", CardStyle.DEFAULT_RADIUS))
         set(value) = setIntValue("card_radius", CardStyle.clampRadius(value))
 
-    // ------------------------------------------------------------------ 原车 Dock / 状态栏
-
-    /**
-     * 「Dock 生效应用」：**已废弃**（读写都不再发生）。
-     *
-     * 「隐藏原车 Dock」改成**全局生效**（`immersive.navigation=*`，所有 App 都去掉系统 Dock），
-     * 不再按名单挑应用，设置页里的选择器也整行删掉了。
-     *
-     * 保留这个属性只是为了**别把老用户存下来的名单弄丢**（将来要恢复按名单豁免时还能用）。
-     * 键名 `dockbar_hide_dock_pkgs`。
-     */
-    var hideDockApps: Set<String>
-        get() = OemDockPolicy.decodePackages(stringValue("dockbar_hide_dock_pkgs", ""))
-        set(value) = setStringValue(
-            "dockbar_hide_dock_pkgs",
-            OemDockPolicy.encodePackages(value.ifEmpty { setOf(OemDockPolicy.NO_APPS) }),
-        )
-
-    /** 「状态栏生效应用」：命中这些包时隐藏系统状态栏（`dockbar_hide_status_pkgs`）。 */
-    var hideStatusApps: Set<String>
-        get() = OemDockPolicy.decodePackages(stringValue("dockbar_hide_status_pkgs", ""))
-        set(value) = setStringValue(
-            "dockbar_hide_status_pkgs",
-            OemDockPolicy.encodePackages(value.ifEmpty { setOf(OemDockPolicy.NO_APPS) }),
-        )
-
     // ------------------------------------------------------------------ 状态栏显示项（REQ-20261203-02）
 
     /** 状态栏显示时间（默认开；关闭可避免与桌面时钟重复）。 */
@@ -807,38 +779,6 @@ class Prefs(context: Context) {
         )
 
     /**
-     * Dock **快捷应用**的槽位配置：逗号分隔的包名，按槽位顺序。
-     *
-     * 存取与规整在 [DockQuickApps] 里，这里只做「读出来 / 写进去」的转发。
-     */
-    var dockQuickApps: List<String>
-        get() = DockQuickApps.parse(stringValue(DockQuickApps.KEY, ""))
-        set(value) = setStringValue(DockQuickApps.KEY, DockQuickApps.toCsv(value))
-
-    /** 桌面「快捷应用」卡片槽位配置（定长 4 槽，保留空位）。 */
-    var sceneQuickApps: List<String>
-        get() = SceneQuickApps.parse(stringValue(SceneQuickApps.KEY, ""))
-        set(value) {
-            setStringValue(SceneQuickApps.KEY, SceneQuickApps.toCsv(value))
-            setFlag(SceneQuickApps.CONFIGURED_KEY, true)
-        }
-
-    /** 桌面「快捷应用」卡片是否由用户自定义过（未自定义时自动填充默认应用）。 */
-    var sceneQuickAppsConfigured: Boolean
-        get() = flag(SceneQuickApps.CONFIGURED_KEY, false)
-        set(value) = setFlag(SceneQuickApps.CONFIGURED_KEY, value)
-
-    /** 桌面「快捷车控」卡片自定义按钮列表（1..4 项车控 ID，空时回落默认 3 项）。 */
-    var sceneQuickControls: List<String>
-        get() = SceneQuickControls.parse(stringValue(SceneQuickControls.KEY, ""))
-        set(value) = setStringValue(SceneQuickControls.KEY, SceneQuickControls.toCsv(value))
-
-    /** Dock 栏按钮与控件的自定义顺序（16 项 ID 逗号分隔）。 */
-    var dockOrder: List<String>
-        get() = DockOrder.parse(stringValue(DockOrder.KEY, ""))
-        set(value) = setStringValue(DockOrder.KEY, DockOrder.toCsv(value))
-
-    /**
      * 应用重命名别名（C5，`launcher_app_alias`）。
      *
      * 存成一行一个 `包名=别名`，别名做 URL 编码（允许中文/空格/等号）。
@@ -888,26 +828,6 @@ class Prefs(context: Context) {
             .filter { it.isNotEmpty() }
             .toSet()
         set(value) = setStringValue("recent_locked", value.filter { it.isNotBlank() }.joinToString(","))
-
-    /**
-     * 在线更新渠道（`update_channel`），独立使用 R2 `oem-enhancer/` 路径：
-     *
-     * - `stable` = **正式版**：只查 `oem-enhancer/latest.json`；
-     * - `preview` = **开发版**：查 `oem-enhancer/preview/latest.json`（`-preview` 包）。
-     *
-     * 未手动设置时，若当前安装的是 `-preview` 包则默认走 `preview` 通道，否则默认 `stable`。
-     */
-    var updateChannel: String
-        get() {
-            val saved = sp.getString("update_channel", null)
-            if (!saved.isNullOrBlank()) return saved
-            val ver = runCatching {
-                @Suppress("DEPRECATION")
-                appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).versionName ?: ""
-            }.getOrDefault("")
-            return if (ver.endsWith("-preview", ignoreCase = true)) "preview" else "stable"
-        }
-        set(value) = setStringValue("update_channel", value)
 
     /**
      * 启动更新检测里用户点过「稍后」的版本号（`update_skipped_code`）。
@@ -1214,145 +1134,6 @@ class Prefs(context: Context) {
     var deskPage3SubSp: Int
         get() = intValue("desk_desk_page3_sub_sp", 28).coerceIn(10, 48)
         set(value) = setIntValue("desk_desk_page3_sub_sp", value.coerceIn(10, 48))
-
-    // ------------------------------------------------------------- 仪表 Overlay
-
-    /** 仪表 Overlay 歌词总开关（`desk_cluster_overlay`，默认关闭）。 */
-    var clusterOverlayEnabled: Boolean
-        get() = flag("desk_cluster_overlay", false)
-        set(v) = setFlag("desk_cluster_overlay", v)
-
-    /**
-     * Overlay 模块宽度百分比（`desk_overlay_w`，默认 100，范围 **10..100**）。
-     *
-     * 下限从 30 放宽到 10（用户要求）。这里和
-     * `ClusterPanelGeometry.MIN_WIDTH_RATIO` 是**同一个下限的两个副本** ——
-     * 一处在存储层（一进 prefs 就夹），一处在几何层（算面板宽度时夹）。
-     * 两边都要改，否则会出现「设置里拖到 10%，实际还是 20%」的错位。
-     */
-    var overlayWidthPct: Int
-        get() = intValue("desk_overlay_w", 100).coerceIn(10, 100)
-        set(value) = setIntValue("desk_overlay_w", value.coerceIn(10, 100))
-
-    /**
-     * Overlay 底板透明度百分比（`desk_overlay_bg_alpha`，默认 **0**，范围 0..100）。
-     *
-     * ## 默认为什么是 0（没有底板）
-     *
-     * 歌词是投到**仪表自己的画面**上的。仪表底色本来就是深色，
-     * 再压一块半透明深色底 = 一条灰蒙蒙的带子横在仪表中间，
-     * 反而把车速 / 档位那些信息衬得更脏。
-     *
-     * 所以默认**不画底板**：文字直接落在仪表画面上，
-     * 「胶囊 / 纯文字 / 发光」三种样式的差别只在字本身。
-     *
-     * 需要底板（比如仪表底色太亮、字看不清）时，用设置页的
-     * 「仪表背景透明度」把它拉上去即可 —— 滑杆还在，语义不变。
-     */
-    var overlayBgAlpha: Int
-        get() = intValue("desk_overlay_bg_alpha", 0).coerceIn(0, 100)
-        set(value) = setIntValue("desk_overlay_bg_alpha", value.coerceIn(0, 100))
-
-    /** Overlay 主歌词字号（`desk_overlay_main_sp`，默认 28，范围 12..72）。 */
-    var overlayMainSp: Int
-        get() = intValue("desk_overlay_main_sp", 28).coerceIn(12, 72)
-        set(value) = setIntValue("desk_overlay_main_sp", value.coerceIn(12, 72))
-
-    /** Overlay 副歌词字号（`desk_overlay_sub_sp`，默认 18，范围 8..48）。 */
-    var overlaySubSp: Int
-        get() = intValue("desk_overlay_sub_sp", 18).coerceIn(8, 48)
-        set(value) = setIntValue("desk_overlay_sub_sp", value.coerceIn(8, 48))
-
-    /** Overlay 水平位置百分比（`desk_overlay_x`，默认 50，范围 0..100）。 */
-    var overlayXPct: Int
-        get() = intValue("desk_overlay_x", 50).coerceIn(0, 100)
-        set(value) = setIntValue("desk_overlay_x", value.coerceIn(0, 100))
-
-    /** Overlay 垂直位置百分比（`desk_overlay_y`，默认 88，范围 0..100）。 */
-    var overlayYPct: Int
-        get() = intValue("desk_overlay_y", 88).coerceIn(0, 100)
-        set(value) = setIntValue("desk_overlay_y", value.coerceIn(0, 100))
-
-    /** 仪表主歌词颜色（`desk_cluster_lyric_main_color`，0 = 跟随主题）。 */
-    var clusterLyricMainColor: Int
-        get() = intValue("desk_cluster_lyric_main_color", 0)
-        set(value) = setIntValue("desk_cluster_lyric_main_color", value)
-
-    /** 仪表副歌词颜色（`desk_cluster_lyric_sub_color`，0 = 跟随主题）。 */
-    var clusterLyricSubColor: Int
-        get() = intValue("desk_cluster_lyric_sub_color", 0)
-        set(value) = setIntValue("desk_cluster_lyric_sub_color", value)
-
-    /**
-     * 仪表歌词是否加**对比描边**（`desk_cluster_halo`，默认开）。
-     *
-     * ## 为什么默认开
-     *
-     * 承载面是高德地图 —— 底色不是纯色，浅的（米白底 + 绿地 + 深色 POI 标签）
-     * 深的（深蓝黑底 + 青蓝路网 + 亮色路名）都有，而且**每一块都不一样**。
-     * 只靠一个字色压不住：深字会陷进地图的深色细节里，浅字会混进地图的青色元素里。
-     *
-     * 描边（白天套白边、夜里套黑边）是地图类 UI 的标准做法：
-     * 不管底下是地图还是照片，字都能立得住。
-     *
-     * 留这个开关是给「觉得描边太重」的用户 —— 关掉就是原来那套纯色字。
-     */
-    var clusterHalo: Boolean
-        get() = flag("desk_cluster_halo", true)
-        set(value) = setFlag("desk_cluster_halo", value)
-
-    /**
-     * 歌词投射的目标屏 id（`desk_cluster_display_id`，默认 -1 = 没选过）。
-     *
-     * 存 id 是为了「同一块屏重启后还在」；但 id 会变（车机重连、副屏热插后
-     * 重新枚举出来的新 id），所以同时存了 [clusterDisplayName]，
-     * 真正认屏时以**名字唯一命中**为兜底（见 `DisplayPicker.pick`）。
-     *
-     * 注意：**主屏 id ≤ 0 永远不会成为目标**，
-     * 单屏设备上把歌词投到主屏会把桌面自己盖住。
-     */
-    var clusterDisplayId: Int
-        get() = intValue("desk_cluster_display_id", -1)
-        set(value) = setIntValue("desk_cluster_display_id", value)
-
-    /**
-     * 歌词投射的目标屏名字（`desk_cluster_display_name`，默认空）。
-     *
-     * 只在**名字唯一命中**时用来找回换了 id 的屏；
-     * 两块屏同名 ⇒ 宁可判不了也不猜（猜错会把歌词糊到副驾屏上）。
-     */
-    var clusterDisplayName: String
-        get() = stringValue("desk_cluster_display_name", "")
-        set(value) = setStringValue("desk_cluster_display_name", value)
-
-    /**
-     * 歌词面板可见行数（`desk_cluster_rows`，默认 3，范围 1..3）。
-     *
-     * 3 = 上一句 + 当前句 + 下一句；2 = 当前句 + 下一句；1 = 只有当前句。
-     */
-    var clusterRows: Int
-        get() = intValue("desk_cluster_rows", 3).coerceIn(1, 3)
-        set(value) = setIntValue("desk_cluster_rows", value.coerceIn(1, 3))
-
-    /**
-     * 歌词面板样式（`desk_cluster_style`，默认 `plain`）。
-     *
-     * 取值：`pill`（胶囊底板）/ `plain`（纯文字）/ `glow`（发光）。
-     * 标签 ↔ 键的映射见 `com.cardesk.launcher.cluster.ClusterLyricStyles`
-     * （老机器上可能存着中文标签，读取方要能认 —— 见那里的说明）。
-     *
-     * ## 为什么默认是「纯文字」而不是「胶囊」
-     *
-     * 「胶囊」样式自带一档淡底板（滑杆在 0% 时也有 40%），
-     * 否则默认配置下它和「纯文字」画出来一模一样、切样式等于没切。
-     *
-     * 而**升级前的默认观感是「没有底板」**（滑杆默认 0%，底板根本不画）。
-     * 把默认样式设成 `pill` 等于给所有老用户凭空加一块底板 —— 那是没人要求的改变。
-     * 所以默认走 `plain`：观感与升级前完全一致，想要胶囊自己点一下。
-     */
-    var clusterStyle: String
-        get() = stringValue("desk_cluster_style", "plain")
-        set(value) = setStringValue("desk_cluster_style", value)
 
     // ------------------------------------------------------------------ 按键增强
 
@@ -1845,7 +1626,35 @@ class Prefs(context: Context) {
         sp.edit().remove(name).apply()
     }
 
+    /** 熄火未关窗提醒开关（默认开启：熄火或开门离车时若检测到仍有车窗未关，弹窗提醒并提供一键关窗）。 */
+    var windowOffAlertEnabled: Boolean
+        get() = sp.getBoolean(KEY_WINDOW_OFF_ALERT_ENABLED, true)
+        set(v) = sp.edit().putBoolean(KEY_WINDOW_OFF_ALERT_ENABLED, v).apply()
+
+    /**
+     * 蓝牙连接时「语音输入走手机」开关（默认 false = 保持原车蓝牙 HFP 通话/车载麦克风；
+     * true = 仅保留蓝牙 A2DP 媒体与播控，断开 HFP 车载麦克风接管以消除手机语音输入延迟，跨重启记忆）。
+     */
+    var bluetoothPhoneMicPreferred: Boolean
+        get() = sp.getBoolean(KEY_BT_PHONE_MIC_PREFERRED, false)
+        set(v) = sp.edit().putBoolean(KEY_BT_PHONE_MIC_PREFERRED, v).apply()
+
+    /** 记录因开启「语音输入走手机」被临时关闭 HFP 自动连接的蓝牙设备 MAC 集合，便于关闭开关时精确恢复。 */
+    var bluetoothHfpMutedMacs: Set<String>
+        get() = sp.getString(KEY_BT_HFP_MUTED_MACS, "")
+            .orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        set(v) = sp.edit()
+            .putString(KEY_BT_HFP_MUTED_MACS, v.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(","))
+            .apply()
+
     companion object {
+        const val KEY_WINDOW_OFF_ALERT_ENABLED = "vehicle_window_off_alert_enabled"
+        const val KEY_BT_PHONE_MIC_PREFERRED = "bt_phone_mic_preferred_v1"
+        const val KEY_BT_HFP_MUTED_MACS = "bt_hfp_muted_macs_v1"
         /** 引擎 = 新版（V2，感知色空间 + 二阶限速）。 */
         const val ENGINE_V2 = 0
 

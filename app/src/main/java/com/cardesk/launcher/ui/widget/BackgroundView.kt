@@ -310,10 +310,9 @@ class BackgroundView(context: Context) : View(context) {
     var skipGlassBlur: Boolean = false
 
     fun refreshBackdrop() {
-        if (skipBackdropSampling && skipGlassBlur) return
+        if (skipBackdropSampling) return
         if (videoPassthrough) {
-            if (!skipBackdropSampling) publishBackdrop(null, null)
-            if (!skipGlassBlur) com.cardesk.launcher.core.Glass.clear()
+            publishBackdrop(null, null)
             return
         }
         val w = width.toInt()
@@ -377,9 +376,6 @@ class BackgroundView(context: Context) : View(context) {
                     }
                 }
             }
-        }
-        if (!skipGlassBlur) {
-            refreshGlass()
         }
     }
 
@@ -449,57 +445,6 @@ class BackgroundView(context: Context) : View(context) {
      * |---|---|---|
      * | **首帧**（还没有玻璃底图） | 就地**同步** 3 遍盒式 | 异步的话首帧卡片会先以纯半透明出现、随后"跳"成模糊玻璃 = 一眼可见的闪；且 RS 上下文初始化 86ms 不能放主线程，这里只走盒式 |
      * | 之后（壁纸/日夜变化） | [Glass.blurAsync] 后台线程（RS 真高斯 → 回退盒式），算完回调 [onGlassChanged] | 不占主线程；RS 实测 1ms/张 |
-     */
-    private var lastGlassKey: String = ""
-
-    private fun refreshGlass() {
-        val glass = com.cardesk.launcher.core.Glass
-        val night = palette.night
-        val key = "$night:$defaultDayNight:$wallpaper:$custom:$customUsesNightAsset:${customBitmap?.let { System.identityHashCode(it) } ?: 0}:${palette.bgTop}:${palette.bgBottom}:${palette.accent}"
-        if (glass.backdrop != null && key == lastGlassKey) return
-        val bw = (com.cardesk.launcher.core.Design.W * com.cardesk.launcher.core.Glass.SCALE).toInt()
-        val bh = (com.cardesk.launcher.core.Design.H * com.cardesk.launcher.core.Glass.SCALE).toInt()
-        if (bw <= 0 || bh <= 0) return
-        val raw = runCatching {
-            android.graphics.Bitmap.createBitmap(bw, bh, android.graphics.Bitmap.Config.ARGB_8888)
-        }.getOrNull() ?: return
-        val radius = (com.cardesk.launcher.core.Glass.BLUR_DESIGN * com.cardesk.launcher.core.Glass.SCALE).toInt()
-            .coerceAtLeast(1)
-        try {
-            val canvas = android.graphics.Canvas(raw)
-            canvas.drawColor(palette.bgTop)
-            when {
-                custom -> WallpaperRenderer.drawCustom(canvas, customBitmap, bw.toFloat(), bh.toFloat(), night && !customUsesNightAsset)
-                defaultDayNight -> drawDefaultDayNight(canvas, palette, bw.toFloat(), bh.toFloat(), washPaint, glowPaint, opaqueBase = true)
-                else -> WallpaperRenderer.drawDirect(canvas, Wallpapers.spec(wallpaper), bw.toFloat(), bh.toFloat(), night)
-            }
-        } catch (t: Throwable) {
-            com.cardesk.launcher.core.log.Logx.w(
-                com.cardesk.launcher.core.log.LogTags.SCENE, "玻璃底图绘制失败", "err" to t.toString(),
-            )
-            raw.recycle()
-            return
-        }
-
-        // 统一异步在后台线程模糊（绝不在主线程同步跑 1.4s 盒式模糊卡死冷启动首帧）。
-        val queued = glass.blurAsync(context, raw, radius) {
-            lastGlassKey = key
-            onGlassChanged?.invoke()
-        }
-        if (!queued) {
-            raw.recycle()
-            com.cardesk.launcher.core.log.Logx.w(
-                com.cardesk.launcher.core.log.LogTags.SCENE, "玻璃模糊线程未启动，跳过同步阻塞模糊",
-            )
-        }
-    }
-
-    /**
-     * 玻璃底图**算完并发布**之后的回调。
-     *
-     * 模糊挪到后台线程后，[com.cardesk.launcher.core.Glass.publish] 不再发生在
-     * 主线程的绘制流程里，所以必须显式把画玻璃的层标脏 ——
-     * 否则卡片会继续用旧底图，直到下一次别的原因触发重绘（看起来像"切换不生效"）。
      */
     var onGlassChanged: (() -> Unit)? = null
 

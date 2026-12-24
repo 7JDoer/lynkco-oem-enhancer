@@ -921,7 +921,10 @@ object HostTaskMigration {
                 // 一起搬进虚拟屏。若栈内混有其它应用：
                 // 1) 若虚拟屏上已有栈，优先 moveTaskToStack 只搬单个 task；
                 // 2) 否则通过 ActivityView 定向拉起（不触发同步递归 schedule）。
-                if (stackHasOtherApps(host.stackId!!, pkg)) {
+                val hostStackId = host.stackId
+                if (hostStackId == null) {
+                    false
+                } else if (stackHasOtherApps(hostStackId, pkg)) {
                     val targetStackOnVd = findStackOnDisplay(ourId, pkg)
                     val movedSingle = if (targetStackOnVd != null && host.taskId > 0) {
                         moveTaskToStack(host.taskId, targetStackOnVd, toTop = true).also {
@@ -932,7 +935,7 @@ object HostTaskMigration {
                     }
                     if (movedSingle) {
                         true
-                    } else if (host.taskId > 0 && isolateAndMoveStackToDisplay(host.stackId, host.taskId, ourId, pkg)) {
+                    } else if (host.taskId > 0 && isolateAndMoveStackToDisplay(hostStackId, host.taskId, ourId, pkg)) {
                         usedApi = "ISOLATE_STACK_TO_DISPLAY"
                         true
                     } else {

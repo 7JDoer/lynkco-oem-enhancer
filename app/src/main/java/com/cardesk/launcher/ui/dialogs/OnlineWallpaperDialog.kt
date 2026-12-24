@@ -211,25 +211,11 @@ class OnlineWallpaperDialog(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        if (entry.kind == WallpaperKind.STATIC) {
-            btnRow.addView(
-                actionPill("设为日间静态", primary = true) { openDownload(entry, asNightVideo = false) },
-                LinearLayout.LayoutParams(0, 54, 1f),
-            )
-            btnRow.addView(
-                actionPill("设为夜间静态", primary = false) { openDownload(entry, asNightVideo = true) },
-                LinearLayout.LayoutParams(0, 54, 1f).also { it.leftMargin = 10 },
-            )
-        } else {
-            btnRow.addView(
-                actionPill("设为日间动态", primary = true) { openDownload(entry, asNightVideo = false) },
-                LinearLayout.LayoutParams(0, 54, 1f),
-            )
-            btnRow.addView(
-                actionPill("设为夜间动态", primary = false) { openDownload(entry, asNightVideo = true) },
-                LinearLayout.LayoutParams(0, 54, 1f).also { it.leftMargin = 10 },
-            )
-        }
+        val label = if (entry.kind == WallpaperKind.STATIC) "设为桌面壁纸" else "设为动态壁纸"
+        btnRow.addView(
+            actionPill(label, primary = true) { openDownload(entry, asNightVideo = true) },
+            LinearLayout.LayoutParams(0, 54, 1f),
+        )
         card.addView(btnRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 14 })
         return card
     }
@@ -295,7 +281,7 @@ class OnlineWallpaperDialog(
 }
 
 /**
- * 在线壁纸下载与导入进度弹窗（对齐 [CloudDownloadDialog] 的视觉与交互）。
+ * 在线壁纸下载与导入进度弹窗。
  */
 class WallpaperDownloadDialog(
     context: Context,
@@ -347,12 +333,7 @@ class WallpaperDownloadDialog(
     init {
         val content = flowContent()
         content.addView(title, Ui.linear(-1, -2))
-        val targetLabel = when {
-            entry.kind == WallpaperKind.STATIC && asNightVideo -> "夜间静态壁纸"
-            entry.kind == WallpaperKind.STATIC -> "日间静态壁纸"
-            asNightVideo -> "夜间动态壁纸"
-            else -> "日间动态壁纸"
-        }
+        val targetLabel = if (entry.kind == WallpaperKind.STATIC) "高清桌面壁纸" else "桌面动态壁纸"
         val sizeStr = if (entry.size > 0) " · ${TransferFormat.bytes(entry.size)}" else ""
         content.addView(
             Ui.text(context, "$targetLabel$sizeStr", 20f, glassPal.textSub),
@@ -453,19 +434,19 @@ class WallpaperDownloadDialog(
         statusText.setTextColor(glassPal.textMain)
         when (result) {
             is WallpaperStore.ApplyResult.StaticApplied -> {
-                statusText.text = if (result.night) "已设为夜间静态壁纸" else "已设为日间静态壁纸"
+                statusText.text = "已设为桌面壁纸"
                 resultText.text = "「${entry.name}」已裁切适配车机分辨率并生效。"
                 setPercent("100%")
                 bar.progress = 100
                 onApplied(WallpaperKind.STATIC, result.night)
                 Toast.makeText(
                     context,
-                    if (result.night) "已设为夜间静态壁纸：${entry.name}" else "已设为日间静态壁纸：${entry.name}",
+                    "已设为桌面壁纸：${entry.name}",
                     Toast.LENGTH_SHORT,
                 ).show()
             }
             is WallpaperStore.ApplyResult.VideoApplied -> {
-                statusText.text = if (result.night) "已设为夜间动态壁纸" else "已应用为动态壁纸"
+                statusText.text = "已应用为动态壁纸"
                 resultText.text = result.warning ?: "「${entry.name}」已导入并启用。"
                 setPercent("100%")
                 bar.progress = 100

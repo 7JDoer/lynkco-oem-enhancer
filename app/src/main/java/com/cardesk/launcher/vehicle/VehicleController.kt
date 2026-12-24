@@ -41,14 +41,22 @@ object VehicleController {
     lateinit var logic: HvacLogic
         private set
 
+    fun gatewayOrNull(): VehicleGateway? = if (::gateway.isInitialized) gateway else null
+
+    fun logicOrNull(): HvacLogic? = if (::logic.isInitialized) logic else null
+
     var sourceLabel: String = "未初始化"
         private set
 
+    @Volatile
     var initialized = false
         private set
 
+    @Volatile
+    private var initInProgress = false
+
     val state: HvacState
-        get() = logic.state
+        get() = if (::logic.isInitialized) logic.state else HvacState()
 
     /**
      * 车身状态（车门 / 引擎盖 / 后备箱）变化的回调。
@@ -152,6 +160,7 @@ object VehicleController {
         lastWriteOk = true
         lastWriteError = null
         lastWriteAt = 0L
+        initInProgress = false
         initialized = true
     }
 
@@ -168,46 +177,50 @@ object VehicleController {
         lastWriteOk = true
         lastWriteError = null
         lastWriteAt = 0L
+        initInProgress = false
         initialized = false
         appCtx = null
         startupClock = { SystemClock.elapsedRealtime() }
     }
 
     fun init(context: Context, prefs: Prefs) {
-        if (initialized) return
-        initialized = true
-        // 冷启动计时从这里开始：窗口内车控服务未就绪的写入先排队，避免逐条失败弹 toast。
-        startupGate.reset(startupClock())
-        appCtx = context.applicationContext
-        // `car_signal` 信号变化 → 车身状态变化 → 桌面立刻刷新
-        // （收到变化就 publishBodyState）。
-        EcarxSignals.onSignalChanged = {
-            main.post { onBodyStateChanged?.invoke() }
-        }
-        platformProfile = com.cardesk.launcher.core.Platforms.detect(context, prefs.platformOverride)
-        val profile = platformProfile!!
-        // 纯 E03 实车版：底层固定走真车通道（已移除无用的「车辆数据源」设置切换），
-        // 仅在无车机 HAL 的开发机/测试环境下才兜底 MockVehicleGateway 防止崩溃。
-        val order = com.cardesk.launcher.core.Platforms.gatewayPriority(profile.platform)
-        val candidates = order.mapNotNull { channel ->
-            when (channel) {
-                VehicleGateway.CHANNEL_ADAPTAPI ->
-                    if (AdaptapiGateway.probe()) AdaptapiGateway(context) else null
-                VehicleGateway.CHANNEL_CARLIB ->
-                    if (CarLibGateway.probe()) CarLibGateway(context) else null
-                VehicleGateway.CHANNEL_MOCK -> MockVehicleGateway()
-                else -> null
+        if (initialized || initInProgress) return
+        initInProgress = true
+        try {
+            // 冷启动计时从这里开始：窗口内车控服务未就绪的写入先排队，避免逐条失败弹 toast。
+            startupGate.reset(startupClock())
+            val effectiveAppCtx = context.applicationContext ?: context
+            appCtx = effectiveAppCtx
+            // `car_signal` 信号变化 → 车身状态变化 → 桌面立刻刷新
+            EcarxSignals.onSignalChanged = {
+                main.post { runCatching { onBodyStateChanged?.invoke() } }
             }
+            val profile = com.cardesk.launcher.core.Platforms.detect(effectiveAppCtx, prefs.platformOverride)
+            platformProfile = profile
+            // 纯 E03 实车版：底层固定走真车通道（已移除无用的「车辆数据源」设置切换），
+            // 仅在无车机 HAL 的开发机/测试环境下才兜底 MockVehicleGateway 防止崩溃。
+            val order = com.cardesk.launcher.core.Platforms.gatewayPriority(profile.platform)
+            val candidates = order.mapNotNull { channel ->
+                when (channel) {
+                    VehicleGateway.CHANNEL_ADAPTAPI ->
+                        if (AdaptapiGateway.probe()) AdaptapiGateway(effectiveAppCtx) else null
+                    VehicleGateway.CHANNEL_CARLIB ->
+                        if (CarLibGateway.probe()) CarLibGateway(effectiveAppCtx) else null
+                    VehicleGateway.CHANNEL_MOCK -> MockVehicleGateway()
+                    else -> null
+                }
+            }
+            val list = if (candidates.isEmpty()) listOf(MockVehicleGateway()) else candidates
+            Logx.i(
+                LogTags.VEHICLE,
+                "初始化车控",
+                "platform" to profile.platform.label,
+                "candidates" to list.joinToString(",") { it.id },
+            )
+            tryNext(list, 0)
+        } finally {
+            initInProgress = false
         }
-        val list = if (candidates.isEmpty()) listOf(MockVehicleGateway()) else candidates
-        // 排障场景：要能回答「这台车机上到底选了哪条通道、按什么顺序试的」。
-        Logx.i(
-            LogTags.VEHICLE,
-            "初始化车控",
-            "platform" to profile.platform.label,
-            "candidates" to list.joinToString(",") { it.id },
-        )
-        tryNext(list, 0)
     }
 
     /** 依次尝试通道，全部失败才落到模拟车。 */
@@ -274,6 +287,7 @@ object VehicleController {
                 Logx.w(LogTags.VEHICLE, "断开旧通道异常", t, "channel" to runCatching { gateway.id }.getOrDefault("?"))
             }
         }
+        initInProgress = false
         initialized = false
         isMockFallback = false
         lastWriteError = null
@@ -351,28 +365,34 @@ object VehicleController {
         val gw = gateway
         val mock = gw.id == "mock"
         Thread {
-            val label = DriveMode.fullLabel(value)
-            // 两参优先 + zone 降级（与对标 App DriveModeController.writeDriveModeAdaptApi 一致）。
-            var written = DriveModeSwitch.write(gw, value)
-            var ok = written
-            if (!mock && written) ok = verifyDriveMode(gw, value)
-            val failureReason = runCatching { gw.lastError() }.getOrNull()
-            Logx.i(
-                LogTags.VEHICLE,
-                if (ok) "切换驾驶模式成功" else "切换驾驶模式失败",
-                "value" to value,
-                "label" to label,
-                "written" to written,
-                "channel" to runCatching { gw.id }.getOrDefault("?"),
-                "reason" to failureReason,
-            )
-            main.post {
-                if (ok) {
-                    notifyChanged()
-                    onResult(true, "已切换到 $label")
-                } else {
-                    onResult(false, "切换失败：这台车机不允许桌面直接写驾驶模式（${failureReason ?: "文档口径的写入接口不可用"}）")
+            runCatching {
+                val label = DriveMode.fullLabel(value)
+                val written = DriveModeSwitch.write(gw, value)
+                var ok = written
+                if (!mock && written) ok = verifyDriveMode(gw, value)
+                val failureReason = runCatching { gw.lastError() }.getOrNull()
+                Logx.i(
+                    LogTags.VEHICLE,
+                    if (ok) "切换驾驶模式成功" else "切换驾驶模式失败",
+                    "value" to value,
+                    "label" to label,
+                    "written" to written,
+                    "channel" to runCatching { gw.id }.getOrDefault("?"),
+                    "reason" to failureReason,
+                )
+                main.post {
+                    runCatching {
+                        if (ok) {
+                            notifyChanged()
+                            onResult(true, "已切换到 $label")
+                        } else {
+                            onResult(false, "切换失败：这台车机不允许桌面直接写驾驶模式（${failureReason ?: "文档口径的写入接口不可用"}）")
+                        }
+                    }
                 }
+            }.onFailure { t ->
+                Logx.w(LogTags.VEHICLE, "切换驾驶模式线程异常", t, "value" to value)
+                main.post { runCatching { onResult(false, "切换驾驶模式异常：${t.message ?: t.javaClass.simpleName}") } }
             }
         }.start()
     }
@@ -489,61 +509,68 @@ object VehicleController {
         val gw = gateway
         val mock = gw.id == "mock"
         Thread {
-            val before = runCatching { TripSignals.readTrip2() }.getOrNull()
-            val attempts = listOf<Pair<String, () -> Boolean>>(
-                "功能号 0x24800200=1" to {
-                    gw.writeFunction(TripSignals.FUNCTION_TRIP_RESET, 1)
-                },
-                "属性 Trip2(0x21603022)=1" to {
-                    CarProperties.writeInt(TripSignals.PROP_TRIP2_RESET, 0, 1)
-                },
-                "属性 手动复位回调(0x21402057)=1" to {
-                    CarProperties.writeInt(TripSignals.PROP_MANUAL_RESET_CALLBACK, 0, 1)
-                },
-            )
-            var written = false
-            var applied = false
-            var attempted = 0
-            for ((name, write) in attempts) {
-                attempted++
-                val ok = runCatching { write() }.getOrDefault(false)
+            runCatching {
+                val before = runCatching { TripSignals.readTrip2() }.getOrNull()
+                val attempts = listOf<Pair<String, () -> Boolean>>(
+                    "功能号 0x24800200=1" to {
+                        gw.writeFunction(TripSignals.FUNCTION_TRIP_RESET, 1)
+                    },
+                    "属性 Trip2(0x21603022)=1" to {
+                        CarProperties.writeInt(TripSignals.PROP_TRIP2_RESET, 0, 1)
+                    },
+                    "属性 手动复位回调(0x21402057)=1" to {
+                        CarProperties.writeInt(TripSignals.PROP_MANUAL_RESET_CALLBACK, 0, 1)
+                    },
+                )
+                var written = false
+                var applied = false
+                var attempted = 0
+                for ((name, write) in attempts) {
+                    attempted++
+                    val ok = runCatching { write() }.getOrDefault(false)
+                    Logx.i(
+                        LogTags.VEHICLE,
+                        "行程2复位尝试",
+                        "attempt" to name,
+                        "written" to ok,
+                        "channel" to runCatching { gw.id }.getOrDefault("?"),
+                    )
+                    if (!ok && !mock) continue
+                    written = true
+                    if (mock) {
+                        applied = true
+                        break
+                    }
+                    Thread.sleep(300)
+                    val after = runCatching { TripSignals.readTrip2() }.getOrNull()
+                    if (resetApplied(before, after)) {
+                        applied = true
+                        break
+                    }
+                }
+                val ok = applied
                 Logx.i(
                     LogTags.VEHICLE,
-                    "行程2复位尝试",
-                    "attempt" to name,
-                    "written" to ok,
+                    if (ok) "复位行程2成功" else "复位行程2失败",
+                    "attempts" to attempted,
+                    "written" to written,
                     "channel" to runCatching { gw.id }.getOrDefault("?"),
                 )
-                if (!ok && !mock) continue
-                written = true
-                if (mock) {
-                    applied = true
-                    break
+                main.post {
+                    runCatching {
+                        if (ok) {
+                            notifyChanged()
+                            onResult(true, "已复位行程2")
+                        } else if (written) {
+                            onResult(false, "已下发复位指令，但这台车机回读不到行程2，无法确认是否生效")
+                        } else {
+                            onResult(false, "这台车机不支持桌面复位行程2（文档里的 3 种复位入口都不可写）")
+                        }
+                    }
                 }
-                Thread.sleep(300)
-                val after = runCatching { TripSignals.readTrip2() }.getOrNull()
-                if (resetApplied(before, after)) {
-                    applied = true
-                    break
-                }
-            }
-            val ok = applied
-            Logx.i(
-                LogTags.VEHICLE,
-                if (ok) "复位行程2成功" else "复位行程2失败",
-                "attempts" to attempted,
-                "written" to written,
-                "channel" to runCatching { gw.id }.getOrDefault("?"),
-            )
-            main.post {
-                if (ok) {
-                    notifyChanged()
-                    onResult(true, "已复位行程2")
-                } else if (written) {
-                    onResult(false, "已下发复位指令，但这台车机回读不到行程2，无法确认是否生效")
-                } else {
-                    onResult(false, "这台车机不支持桌面复位行程2（文档里的 3 种复位入口都不可写）")
-                }
+            }.onFailure { t ->
+                Logx.w(LogTags.VEHICLE, "复位行程2线程异常", t)
+                main.post { runCatching { onResult(false, "复位行程2异常：${t.message ?: t.javaClass.simpleName}") } }
             }
         }.start()
     }
@@ -1023,16 +1050,20 @@ object VehicleController {
         )
         val listener: (Int, Int, Int) -> Unit = { func, zone, value ->
             main.post {
-                // 车身状态变化：立刻刷新桌面（是事件驱动的 publishBodyState）
-                if (func == AdaptapiBody.BCM_DOOR_POS) {
-                    Logx.i(LogTags.SIGNAL, "车门位置回调", "zone" to zone, "value" to value)
-                    onBodyStateChanged?.invoke()
+                runCatching {
+                    if (func == AdaptapiBody.BCM_DOOR_POS) {
+                        Logx.i(LogTags.SIGNAL, "车门位置回调", "zone" to zone, "value" to value)
+                        onBodyStateChanged?.invoke()
+                    }
+                    if (logic.onRemote(func, zone, value)) notifyChanged()
+                }.onFailure {
+                    Logx.w(LogTags.VEHICLE, "处理车控属性变化回调异常", it, "func" to func)
                 }
-                if (logic.onRemote(func, zone, value)) notifyChanged()
             }
         }
         valueListener = listener
-        gw.registerListener(listener)
+        initialized = true
+        runCatching { gw.registerListener(listener) }
     }
 
     private fun fallbackToMock() {

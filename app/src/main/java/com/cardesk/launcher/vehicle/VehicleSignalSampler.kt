@@ -196,14 +196,6 @@ object VehicleSignalSampler {
         if (prev == null || !info.sameContentAs(prev)) {
             runCatching { onSnapshotUpdated?.invoke(info) }
         }
-        appContext?.let { ctx ->
-            val prefs = Prefs(ctx)
-            // 仅在开启日夜切换时于后台线程刷新车机光感与日间模式缓存，
-            // 主线程 1Hz refresh() 只读快照，不再触发同步 Binder IPC 或固件异常堆栈刷屏。
-            if (prefs.dayNightEnabled) {
-                runCatching { com.cardesk.launcher.core.NightResolver.refreshBackgroundSignals() }
-            }
-        }
     }
 
     /** 最近一份快照（可能为 null = 还没采到）。 */

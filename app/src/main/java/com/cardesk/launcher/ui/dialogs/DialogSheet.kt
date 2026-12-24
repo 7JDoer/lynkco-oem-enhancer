@@ -28,7 +28,6 @@ import com.cardesk.launcher.oem.widgets.oemSurfaceBg
 import com.cardesk.launcher.ui.Ui
 import com.cardesk.launcher.ui.anim.Motion
 import com.cardesk.launcher.ui.anim.MotionSpec
-import com.cardesk.launcher.ui.pressFeedback
 import com.cardesk.launcher.ui.widget.OverlayBackdrop
 
 /**

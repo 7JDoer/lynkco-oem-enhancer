@@ -27,7 +27,6 @@ TARGET="e03"
 OEM_APK_ARG=""
 CARDESK_APK=""
 OUT_APK=""
-CHANNEL="stable"
 SKIP_BUILD=0
 
 while [[ $# -gt 0 ]]; do
@@ -36,9 +35,6 @@ while [[ $# -gt 0 ]]; do
     --oem-apk) OEM_APK_ARG="$2"; shift 2 ;;
     --cardesk-apk) CARDESK_APK="$2"; SKIP_BUILD=1; shift 2 ;;
     --out) OUT_APK="$2"; shift 2 ;;
-    --channel) CHANNEL="$2"; shift 2 ;;
-    --preview) CHANNEL="preview"; shift ;;
-    --stable) CHANNEL="stable"; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
@@ -121,11 +117,7 @@ if [[ "$SKIP_BUILD" -eq 1 ]]; then
   fi
 fi
 
-if [[ "$CHANNEL" == "preview" ]]; then
-  ENHANCED_VER_NAME="${VER_NAME:-2.0.5}-preview"
-else
-  ENHANCED_VER_NAME="${VER_NAME:-2.0.5}-oem"
-fi
+ENHANCED_VER_NAME="${VER_NAME:-2.2.0}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/oem-enhanced.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -155,67 +147,11 @@ fi
 cp "$CARDESK_DIR/app/src/main/res/drawable/ic_cardesk.xml" "$WORK/oem/res/drawable/ic_cardesk.xml"
 cp "$CARDESK_DIR/app/src/main/res/drawable/launch_background.xml" "$WORK/oem/res/drawable/launch_background.xml"
 cp "$CARDESK_DIR/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" "$WORK/oem/res/drawable-nodpi/ic_cardesk_launcher.png"
-cp "$CARDESK_DIR/app/src/main/res/drawable-nodpi"/oem_widget_preview_*.webp "$WORK/oem/res/drawable-nodpi/"
-
-cat > "$WORK/oem/res/layout/oem_card_widget_placeholder.xml" <<'EOF'
-<?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent" />
-EOF
 
 OEM_TARGET="$OEM_TARGET" OEM_DOCK_HEIGHT_DP="$OEM_DOCK_HEIGHT_DP" python3 - "$WORK/oem/res" <<'PYEOF'
 import os, re, sys
 
 res_dir = sys.argv[1]
-w_re = re.compile(r'name="workspace_cell_width">\s*([0-9.]+)dp\s*</dimen>')
-h_re = re.compile(r'name="workspace_cell_height">\s*([0-9.]+)dp\s*</dimen>')
-
-generated = 0
-for entry in sorted(os.listdir(res_dir)):
-    if not (entry == "values" or entry.startswith("values-")):
-        continue
-    dimens = os.path.join(res_dir, entry, "dimens.xml")
-    if not os.path.isfile(dimens):
-        continue
-    txt = open(dimens, encoding="utf-8").read()
-    mw = w_re.search(txt)
-    mh = h_re.search(txt)
-    if not (mw and mh):
-        continue
-    w = float(mw.group(1))
-    h = float(mh.group(1))
-    # +2dp / +4dp 余量防止 1.5x/2x 密度取整后整数除法掉 1 格
-    w1 = int(round(w)) + 2
-    h1 = int(round(h)) + 2
-    w2 = int(round(w * 2)) + 4
-    h2 = int(round(h * 2)) + 4
-    out = os.path.join(res_dir, entry, "oem_widget_dimens.xml")
-    with open(out, "w", encoding="utf-8") as f:
-        f.write(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<resources>\n'
-            f'    <dimen name="oem_widget_1x_w">{w1}dp</dimen>\n'
-            f'    <dimen name="oem_widget_1y_h">{h1}dp</dimen>\n'
-            f'    <dimen name="oem_widget_2x_w">{w2}dp</dimen>\n'
-            f'    <dimen name="oem_widget_2y_h">{h2}dp</dimen>\n'
-            '</resources>\n'
-        )
-    print(f"  [widget-dimens] {entry}: cell={w}x{h}dp -> 1x1={w1}x{h1}dp, 1x2={w1}x{h2}dp, 2x2={w2}x{h2}dp")
-    generated += 1
-
-if generated == 0:
-    out = os.path.join(res_dir, "values", "oem_widget_dimens.xml")
-    with open(out, "w", encoding="utf-8") as f:
-        f.write(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<resources>\n'
-            '    <dimen name="oem_widget_1x_w">182dp</dimen>\n'
-            '    <dimen name="oem_widget_1y_h">122dp</dimen>\n'
-            '    <dimen name="oem_widget_2x_w">364dp</dimen>\n'
-            '    <dimen name="oem_widget_2y_h">244dp</dimen>\n'
-            '</resources>\n'
-        )
 
 # E03 原厂页面指示器 sw720dp 为 96dp，指示点位于 y=914..924px 与卡片底边（y=913px）紧贴叠加，
 # 下移 6dp（9px@240dpi）至 y=923..933px，精准居中于卡片底边（913px）与实心 Dock 顶边（943px）正中央（上下各 10px 呼吸距）。
@@ -240,49 +176,6 @@ if abs(delta) > 1e-6:
         print(f"  [page-indicator] {entry}: margin_bottom 下移 {delta:g}dp (dock={dock_dp:g}dp)")
 PYEOF
 
-for key in quick_control music_lyric vehicle_status climate quick_apps clock_weather trip_energy; do
-  cat > "$WORK/oem/res/xml/oem_widget_${key}_1x2.xml" <<EOF
-<?xml version="1.0" encoding="utf-8"?>
-<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:initialLayout="@layout/oem_card_widget_placeholder"
-    android:minHeight="@dimen/oem_widget_2y_h"
-    android:minResizeHeight="@dimen/oem_widget_2y_h"
-    android:minResizeWidth="@dimen/oem_widget_1x_w"
-    android:minWidth="@dimen/oem_widget_1x_w"
-    android:previewImage="@drawable/oem_widget_preview_${key}"
-    android:resizeMode="none"
-    android:updatePeriodMillis="0"
-    android:widgetCategory="home_screen" />
-EOF
-  cat > "$WORK/oem/res/xml/oem_widget_${key}_1x1.xml" <<EOF
-<?xml version="1.0" encoding="utf-8"?>
-<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:initialLayout="@layout/oem_card_widget_placeholder"
-    android:minHeight="@dimen/oem_widget_1y_h"
-    android:minResizeHeight="@dimen/oem_widget_1y_h"
-    android:minResizeWidth="@dimen/oem_widget_1x_w"
-    android:minWidth="@dimen/oem_widget_1x_w"
-    android:previewImage="@drawable/oem_widget_preview_${key}"
-    android:resizeMode="none"
-    android:updatePeriodMillis="0"
-    android:widgetCategory="home_screen" />
-EOF
-done
-
-cat > "$WORK/oem/res/xml/oem_widget_amap_pip_1x2.xml" <<EOF
-<?xml version="1.0" encoding="utf-8"?>
-<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:initialLayout="@layout/oem_card_widget_placeholder"
-    android:minHeight="@dimen/oem_widget_2y_h"
-    android:minResizeHeight="@dimen/oem_widget_2y_h"
-    android:minResizeWidth="@dimen/oem_widget_1x_w"
-    android:minWidth="@dimen/oem_widget_1x_w"
-    android:previewImage="@drawable/oem_widget_preview_amap_pip"
-    android:resizeMode="none"
-    android:updatePeriodMillis="0"
-    android:widgetCategory="home_screen" />
-EOF
-
 cat > "$WORK/oem/res/values/cardesk_themes.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
@@ -300,6 +193,7 @@ EOF
 python3 - "$WORK/oem" "$VER_CODE" "$ENHANCED_VER_NAME" "$OEM_HOOK_PROFILE" "$OEM_TARGET" <<'PY'
 import os
 import re
+import shutil
 import sys
 import xml.etree.ElementTree as ET
 
@@ -326,6 +220,8 @@ extra_perms = [
     "android.permission.QUERY_ALL_PACKAGES",
     "android.permission.MEDIA_CONTENT_CONTROL",
     "android.permission.BLUETOOTH",
+    "android.permission.BLUETOOTH_ADMIN",
+    "android.permission.BLUETOOTH_PRIVILEGED",
     "android.permission.ACCESS_COARSE_LOCATION",
     "android.permission.ACCESS_FINE_LOCATION",
     "android.permission.MODIFY_AUDIO_SETTINGS",
@@ -394,11 +290,6 @@ extra_components_xml = """
         </intent-filter>
     </service>
 
-    <service
-        android:name="com.cardesk.launcher.cluster.ClusterLyricsService"
-        android:exported="false"
-        android:label="Neon" />
-
     <provider
         android:name="com.cardesk.launcher.core.media.ArtworkProvider"
         android:authorities="ecarx.launcher3.artwork"
@@ -427,6 +318,7 @@ extra_components_xml = """
         <intent-filter>
             <action android:name="android.intent.action.BOOT_COMPLETED" />
             <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+            <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
         </intent-filter>
     </receiver>
 
@@ -444,168 +336,6 @@ extra_components_xml = """
             <action android:name="ecarx.intent.action.ECARX_KEY_RMULTIFUNCTION_EVENT" />
         </intent-filter>
     </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemQuickControlWidgetProvider1x2"
-        android:exported="true"
-        android:label="快捷车控">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_quick_control_1x2" />
-    </receiver>
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemQuickControlWidgetProvider1x1"
-        android:exported="true"
-        android:label="快捷车控">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_quick_control_1x1" />
-    </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemMusicLyricWidgetProvider1x2"
-        android:exported="true"
-        android:label="音乐歌词">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_music_lyric_1x2" />
-    </receiver>
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemMusicLyricWidgetProvider1x1"
-        android:exported="true"
-        android:label="音乐歌词">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_music_lyric_1x1" />
-    </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemVehicleStatusWidgetProvider1x2"
-        android:exported="true"
-        android:label="车辆状态">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_vehicle_status_1x2" />
-    </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider1x2"
-        android:exported="true"
-        android:label="车内环境与车控">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_climate_1x2" />
-    </receiver>
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemClimateWidgetProvider1x1"
-        android:exported="true"
-        android:label="车内环境与车控">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_climate_1x1" />
-    </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemQuickAppsWidgetProvider1x2"
-        android:exported="true"
-        android:label="快捷应用">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_quick_apps_1x2" />
-    </receiver>
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemQuickAppsWidgetProvider1x1"
-        android:exported="true"
-        android:label="快捷应用">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_quick_apps_1x1" />
-    </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemClockWeatherWidgetProvider1x2"
-        android:exported="true"
-        android:label="时钟天气">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_clock_weather_1x2" />
-    </receiver>
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemClockWeatherWidgetProvider1x1"
-        android:exported="true"
-        android:label="时钟天气">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_clock_weather_1x1" />
-    </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemTripEnergyWidgetProvider1x2"
-        android:exported="true"
-        android:label="续航与能耗">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_trip_energy_1x2" />
-    </receiver>
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemTripEnergyWidgetProvider1x1"
-        android:exported="true"
-        android:label="续航与能耗">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_trip_energy_1x1" />
-    </receiver>
-
-    <receiver
-        android:name="com.cardesk.launcher.oem.widgets.OemAmapPipWidgetProvider1x2"
-        android:exported="true"
-        android:label="高德画中画">
-        <intent-filter>
-            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-        </intent-filter>
-        <meta-data
-            android:name="android.appwidget.provider"
-            android:resource="@xml/oem_widget_amap_pip_1x2" />
-    </receiver>
 </components>
 """
 existing_names = {el.get(A + "name") for el in app_el if el.get(A + "name")}
@@ -613,6 +343,25 @@ comp_root = ET.fromstring(extra_components_xml)
 for child in comp_root:
     if child.get(A + "name") not in existing_names:
         app_el.append(child)
+
+# 纯夜间版桌面：给原厂 Launcher / AppPane 补齐 uiMode configChanges（防止原车光感切高德日夜时销毁重建桌面），
+# 并剥离原厂 APK 内所有 `*-notnight*` 日间白底资源目录，使应用抽屉、图标标题与页码点全天候保持深色夜间质感。
+for act_el in app_el.findall("activity"):
+    cfg = act_el.get(A + "configChanges") or ""
+    parts = [p.strip() for p in cfg.split("|") if p.strip()]
+    if "uiMode" not in parts:
+        parts.append("uiMode")
+        act_el.set(A + "configChanges", "|".join(parts))
+
+oem_res_dir = os.path.join(oem_dir, "res")
+if os.path.isdir(oem_res_dir):
+    removed_notnight = 0
+    for entry in list(os.listdir(oem_res_dir)):
+        if "-notnight" in entry:
+            shutil.rmtree(os.path.join(oem_res_dir, entry), ignore_errors=True)
+            removed_notnight += 1
+    if removed_notnight:
+        print(f"    Removed {removed_notnight} OEM *-notnight* resource dirs (pure Night-only desktop)")
 
 tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
 
@@ -698,50 +447,7 @@ extra_methods = resume_method + stop_method + """
 with open(launcher_smali, "w", encoding="utf-8") as f:
     f.write(l_text.rstrip() + "\n" + extra_methods)
 
-# --- 3. 注入 E03 bindAppWidget 回调 Runnable（如 oO00OOo0.smali） ---
 smali_dir = os.path.join(oem_dir, "smali", "ecarx", "launcher3")
-target_runnable = None
-for fname in os.listdir(smali_dir):
-    if not fname.endswith(".smali"):
-        continue
-    fpath = os.path.join(smali_dir, fname)
-    with open(fpath, "r", encoding="utf-8") as f:
-        txt = f.read()
-    if "add widget id=" not in txt:
-        continue
-    m_item = re.search(r"\.field final synthetic (OooO00o:Lecarx/launcher3/[^;]+;)", txt)
-    m_impl = re.search(r"\.field final synthetic (OooO0Oo:Lecarx/launcher3/[^;]+;)", txt)
-    if m_item and m_impl:
-        target_runnable = (fpath, fname, txt, m_impl.group(1), m_item.group(1))
-        break
-
-assert target_runnable is not None, f"Could not locate bindAppWidget Runnable smali for {hook_profile}"
-r_path, r_name, r_text, impl_field, item_field = target_runnable
-cls_desc = f"Lecarx/launcher3/{r_name[:-6]};"
-
-run_idx = r_text.rfind(".method public run()V")
-assert run_idx != -1, f"run() not found in {r_name}"
-locals_match = re.search(r"\.locals\s+\d+\n", r_text[run_idx:])
-assert locals_match is not None, f".locals not found in {r_name}.run()"
-pre_insert_pos = run_idx + locals_match.end()
-pre_hook = (
-    f"\n    iget-object v0, p0, {cls_desc}->{item_field}\n\n"
-    f"    invoke-static {{v0}}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->prepareWidgetLayout(Ljava/lang/Object;)V\n"
-)
-r_text = r_text[:pre_insert_pos] + pre_hook + r_text[pre_insert_pos:]
-
-run_idx = r_text.rfind(".method public run()V")
-ret_idx = r_text.rfind("return-void", run_idx)
-assert ret_idx != -1, f"return-void not found in {r_name}"
-
-hook_call = (
-    f"    iget-object v0, p0, {cls_desc}->{impl_field}\n\n"
-    f"    iget-object v1, p0, {cls_desc}->{item_field}\n\n"
-    f"    invoke-static {{v0, v1}}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->onBindAppWidget(Ljava/lang/Object;Ljava/lang/Object;)V\n\n    "
-)
-r_text = r_text[:ret_idx] + hook_call + r_text[ret_idx:]
-with open(r_path, "w", encoding="utf-8") as f:
-    f.write(r_text)
 
 # --- 3b. 替换 AppPane.smali 的 moveTaskToBack(true) 为显式回到原车桌面，避免误露后台全屏高德 ---
 apppane_smali = os.path.join(smali_dir, "AppPane.smali")
@@ -806,48 +512,93 @@ ws_text = edit_method_re.sub(
 with open(workspace_smali, "w", encoding="utf-8") as f:
     f.write(ws_text)
 
-# --- 3e. 注入 E03 completeAddAppWidget() 钩子，使从原车「+ 添加卡片」新增的卡片立刻挂载实时视图 ---
-impl_cls_name = impl_field.split(":", 1)[1].removeprefix("Lecarx/launcher3/").removesuffix(";")
-item_cls_desc = item_field.split(":", 1)[1]
-launcher_impl_smali = os.path.join(smali_dir, f"{impl_cls_name}.smali")
-with open(launcher_impl_smali, "r", encoding="utf-8") as f:
-    li_text = f.read()
+# --- 3e. Neon 3.0 固定双屏宿主钩子（bindScreens / bindAppWidget / onLongClick） ---
+impl_cls_name = None
+launcher_impl_smali = None
+li_text = None
+for fname in sorted(os.listdir(smali_dir)):
+    if not fname.endswith(".smali"):
+        continue
+    fpath = os.path.join(smali_dir, fname)
+    with open(fpath, "r", encoding="utf-8") as f:
+        cand_txt = f.read()
+    if '"[JERRY][bindAppWidget] , providerName: "' in cand_txt and '"bindScreens orderedScreenIds = "' in cand_txt:
+        impl_cls_name = fname[:-6]
+        launcher_impl_smali = fpath
+        li_text = cand_txt
+        break
 
-e03_add_re = re.compile(
-    r'(const-string v2, "desktop_widget_module_add_click"[\s\S]*?'
-    r'invoke-virtual \{v2\}, Lecarx/launcher3/Workspace;->o0000O0\(\)V\s+)'
-    rf'(\.line \d+\s+iget-object v1, v1, {re.escape(item_cls_desc)}->OooOo0O:Landroid/appwidget/AppWidgetHostView;)'
-)
-assert e03_add_re.search(li_text), f"completeAddAppWidget anchor not found in E03 {impl_cls_name}.smali"
-li_text = e03_add_re.sub(
-    r"\1invoke-static {v0, v1}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->onBindAppWidget(Ljava/lang/Object;Ljava/lang/Object;)V\n\n    \2",
+if not impl_cls_name or not launcher_impl_smali or li_text is None:
+    sys.exit(f"ERROR: Could not locate LauncherImpl smali in {smali_dir}")
+bind_screens_m = None
+for m_bs in re.finditer(
+    r"\.method public ([A-Za-z0-9_$]+)\(Ljava/util/ArrayList;I\)V([\s\S]*?)\.end method",
     li_text,
+):
+    if '"bindScreens orderedScreenIds = "' in m_bs.group(2):
+        bind_screens_m = m_bs
+        break
+if not bind_screens_m:
+    sys.exit(f"ERROR: bindScreens(ArrayList, int) not found in {impl_cls_name}.smali")
+
+bs_body = bind_screens_m.group(2)
+bs_body = re.sub(
+    r"(\s*\.locals\s+\d+\n)",
+    r"\1\n    invoke-static {p0, p1, p2}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->filterBindScreenIds(Ljava/lang/Object;Ljava/util/ArrayList;I)Ljava/util/ArrayList;\n\n    move-result-object p1\n",
+    bs_body,
     count=1,
 )
+bs_ret_idx = bs_body.rfind("return-void")
+if bs_ret_idx == -1:
+    sys.exit(f"ERROR: return-void not found in {impl_cls_name}.{bind_screens_m.group(1)}")
+bs_body = (
+    bs_body[:bs_ret_idx]
+    + "invoke-static {p0, p2}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->onDesktopScreensBound(Ljava/lang/Object;I)V\n\n    "
+    + bs_body[bs_ret_idx:]
+)
+li_text = li_text[: bind_screens_m.start(2)] + bs_body + li_text[bind_screens_m.end(2) :]
+print(f"    Hooked {impl_cls_name}.{bind_screens_m.group(1)} (Neon 3.0 Fixed 2-Screen desktop binding)")
+
+bind_widget_m = None
+for m_bw in re.finditer(
+    r"\.method public ([A-Za-z0-9_$]+)\(Lecarx/launcher3/[^;]+;\)V([\s\S]*?)\.end method",
+    li_text,
+):
+    if '"[JERRY][bindAppWidget] , providerName: "' in m_bw.group(2):
+        bind_widget_m = m_bw
+        break
+if not bind_widget_m:
+    sys.exit(f"ERROR: bindAppWidget not found in {impl_cls_name}.smali")
+
+bw_body = re.sub(
+    r"(\s*\.locals\s+\d+\n)",
+    r"\1\n    invoke-static {p1}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->shouldSkipDesktopAppWidget(Ljava/lang/Object;)Z\n\n    move-result v0\n\n    if-eqz v0, :cond_neon_bind_widget\n\n    return-void\n\n    :cond_neon_bind_widget\n",
+    bind_widget_m.group(2),
+    count=1,
+)
+li_text = li_text[: bind_widget_m.start(2)] + bw_body + li_text[bind_widget_m.end(2) :]
+print(f"    Hooked {impl_cls_name}.{bind_widget_m.group(1)} (skip unused stock desktop AppWidgets)")
+
+long_click_m = re.search(
+    r"\.method public onLongClick\(Landroid/view/View;\)Z([\s\S]*?)\.end method",
+    li_text,
+)
+if long_click_m:
+    lc_body = re.sub(
+        r"(\s*\.locals\s+\d+\n)",
+        r"\1\n    invoke-static {p0, p1}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->shouldConsumeDesktopLongClick(Ljava/lang/Object;Landroid/view/View;)Z\n\n    move-result v0\n\n    if-eqz v0, :cond_neon_allow_longclick\n\n    const/4 v0, 0x1\n\n    return v0\n\n    :cond_neon_allow_longclick\n",
+        long_click_m.group(1),
+        count=1,
+    )
+    li_text = li_text[: long_click_m.start(1)] + lc_body + li_text[long_click_m.end(1) :]
+    print(f"    Hooked {impl_cls_name}.onLongClick (disable desktop widget edit mode while keeping AppPane long-press)")
+
 with open(launcher_impl_smali, "w", encoding="utf-8") as f:
     f.write(li_text)
 
-# --- 3f. 若原厂存在 LauncherModel.WIDGET_PACKAGE_WHITE_LIST，则放行 ecarx.launcher3 自研卡片 ---
 launcher_model_smali = os.path.join(smali_dir, "LauncherModel.smali")
 with open(launcher_model_smali, "r", encoding="utf-8") as f:
     lm_text = f.read()
-
-wl_anchor = (
-    '    sget-object v0, Lecarx/launcher3/LauncherModel;->WIDGET_PACKAGE_WHITE_LIST:Ljava/util/HashSet;\n\n'
-    '    const-string v1, "ecarx.autosecure"\n\n'
-    '    invoke-virtual {v0, v1}, Ljava/util/HashSet;->add(Ljava/lang/Object;)Z'
-)
-if wl_anchor in lm_text:
-    lm_text = lm_text.replace(
-        wl_anchor,
-        wl_anchor
-        + '\n\n    sget-object v0, Lecarx/launcher3/LauncherModel;->WIDGET_PACKAGE_WHITE_LIST:Ljava/util/HashSet;\n\n'
-        + '    const-string v1, "ecarx.launcher3"\n\n'
-        + '    invoke-virtual {v0, v1}, Ljava/util/HashSet;->add(Ljava/lang/Object;)Z',
-        1,
-    )
-    with open(launcher_model_smali, "w", encoding="utf-8") as f:
-        f.write(lm_text)
 
 # --- 3g. 注入 updateWorkspaceScreenOrder() 过滤钩子 ---
 # 原车每次写 `workspaceScreens` 表，都会把 `Workspace.mScreenOrder` 原样落库，
@@ -880,7 +631,7 @@ if screen_order_m:
         arr_reg = arr_reg_m.group(1)
         new_body = re.sub(
             r"(\s*\.locals\s+\d+\n)",
-            r"\1\n    invoke-static {"
+            r"\1\n    if-nez p3, :cond_neon_keep_apppane_order\n\n    return-void\n\n    :cond_neon_keep_apppane_order\n\n    invoke-static {"
             + arr_reg
             + r"}, Lcom/cardesk/launcher/oem/OemCardEnhancer;->filterVirtualScreenIdsCopy(Ljava/util/ArrayList;)Ljava/util/ArrayList;\n\n    move-result-object "
             + arr_reg
@@ -891,7 +642,7 @@ if screen_order_m:
         lm_text = lm_text[: screen_order_m.start(body_idx)] + new_body + lm_text[screen_order_m.end(body_idx) :]
         with open(launcher_model_smali, "w", encoding="utf-8") as f:
             f.write(lm_text)
-        print(f"    Hooked LauncherModel.{screen_order_name} (virtual screen ids cloned & filtered, reg={arr_reg})")
+        print(f"    Hooked LauncherModel.{screen_order_name} (read-only desktop DB guard + virtual screen filter, reg={arr_reg})")
     else:
         sys.exit(f"ERROR: {screen_order_name}: ArrayList register not found in LauncherModel.smali, aborting to prevent virtual screen id leak into OEM DB")
 else:
@@ -939,7 +690,7 @@ if app_v is not None:
     md_el.set(f"{{{ANDROID_NS}}}value", oem_target.strip().lower())
 tree_v.write(manifest_path, encoding="utf-8", xml_declaration=True)
 
-print(f"    Hooked Launcher.smali + {r_name}, target={oem_target}, versionCode={ver_code} ({ver_name})")
+print(f"    Hooked Launcher.smali + {impl_cls_name}.smali, target={oem_target}, versionCode={ver_code} ({ver_name})")
 PY
 
 # 体积优化（梯度 1）：
@@ -1010,7 +761,7 @@ mkdir -p "$(dirname "$OUT_APK")"
 "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK" | grep -E "Signer #1 certificate (DN|SHA-1)"
 TARGET_UPPER="$(echo "$OEM_TARGET" | tr '[:lower:]' '[:upper:]')"
 FW_PART="${OEM_FIRMWARE_VER:+-${OEM_FIRMWARE_VER}}"
-RELEASE_APK="$(dirname "$OUT_APK")/LynkScape-OEM-${TARGET_UPPER}${FW_PART}-${VER_CODE}-${CHANNEL}.apk"
+RELEASE_APK="$(dirname "$OUT_APK")/LynkScape-OEM-${TARGET_UPPER}${FW_PART}-${VER_CODE}.apk"
 [[ "$OUT_APK" -ef "$RELEASE_APK" ]] || cp -f "$OUT_APK" "$RELEASE_APK"
 ls -lh "$OUT_APK" "$RELEASE_APK"
 echo "DONE: $OUT_APK"

@@ -45,11 +45,13 @@ object DoorAlert {
         TRUNK,
     }
 
+    val DOOR_LABELS = arrayOf("左前门", "右前门", "左后门", "右后门")
+
     /**
      * 一个未关的部件。
      *
      * @param kind 种类
-     * @param index 门序号（0..3，对应 [CarStatus.DOOR_LABELS]）；非门时为 0
+     * @param index 门序号（0..3，对应 [DOOR_LABELS]）；非门时为 0
      * @param label 展示名（左前门 / 引擎盖 / 后备箱…）
      */
     data class Item(val kind: Kind, val index: Int, val label: String)
@@ -71,7 +73,7 @@ object DoorAlert {
         for (i in 0 until 4) {
             // 读不到（null）→ 跳过，不当成「关」，也不当成「开」。
             val closed = doorsClosed?.getOrNull(i) ?: continue
-            if (!closed) out.add(Item(Kind.DOOR, i, CarStatus.DOOR_LABELS[i]))
+            if (!closed) out.add(Item(Kind.DOOR, i, DOOR_LABELS[i]))
         }
         if (hoodClosed == false) out.add(Item(Kind.HOOD, 0, HOOD_LABEL))
         if (trunkClosed == false) out.add(Item(Kind.TRUNK, 0, TRUNK_LABEL))

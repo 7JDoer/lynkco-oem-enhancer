@@ -399,6 +399,17 @@ object CarSignalMath {
     }
 
     /**
+     * E03 `CarSignalManager.getVehSpdLgtSafe()`（`0x744B` = `29771`）原始整型值 → **km/h**。
+     *
+     * 实车行驶日志核验（E03 512）：`VehSpdLgtSafe = 0x9cc (2508)` 时，`ISensor(1048832)` 同帧输出
+     * `2508 * 0.00391 = 9.80628 m/s`（即 `35.3 km/h` → `35 km/h`）；`> 18500`（如 `0x7FFF` 占位）判为无效。
+     */
+    fun speedKmhFromVehSpdRaw(raw: Int): Int? {
+        if (raw < 0 || raw > 18_500) return null
+        return Math.round(raw * 0.00391f * 3.6f)
+    }
+
+    /**
      * 在车机仅支持离散预设色表（如 E03 `CB_ML_ColorSetting` 的 7 个 ARGB 常量）时，
      * 将目标 RGB 映射到 RGB 欧氏距离最近的预设 ARGB 值。
      *
@@ -594,7 +605,7 @@ object CarSignalMath {
     )
 
     /** 城市/混合路况行驶态参考均速（km/h）：高于该均速视为畅通巡航（零怠速补偿），低于该均速按驻车时长补算红绿灯怠速燃油。 */
-    private const val CLUSTER_FUEL_ROLLING_REF_KMH = 36.5
+    private const val CLUSTER_FUEL_ROLLING_REF_KMH = 35.0
 
     /** 领克 03（CMA 2.0TD/1.5TD）热车驻车怠速瞬时油耗（L/h，与实车仪表 P 挡表显 `0.6 l/h` 一致）。 */
     private const val CLUSTER_FUEL_IDLE_L_PER_HOUR = 0.60

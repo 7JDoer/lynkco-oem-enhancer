@@ -1,57 +1,57 @@
-# `lynkco-oem-enhancer` 项目开发与运维约定（纯 E03 分支）
+# `lynkco-oem-enhancer` 项目开发与运维约定（纯 E03 分支 · `v2.2.1`）
 
-本项目当前为 **领克 E03（`e03_high_arm64`，Android 10 / API 29，固件 `512` · `20.01.01.233740.240512`）专属分支**，基于 [Bigcaibird/lynkco-oem-enhancer](https://github.com/Bigcaibird/lynkco-oem-enhancer) 二次开发，已移除 820A 平台支持与旧独立桌面死代码，采用单一 **Neon** 视觉设计体系，对外名称为 **Neon**，包名保持 `ecarx.launcher3`（AOSP `platform` 证书签名覆盖原厂桌面）。
+本项目为 **领克 03 · E03（`e03_high_arm64`，Android 10 / API 29，固件 `512` · `20.01.01.233740.240512`，`1920×1080 @ 240dpi`）专属分支**，基于 [Bigcaibird/lynkco-oem-enhancer](https://github.com/Bigcaibird/lynkco-oem-enhancer) 二次开发，对外应用名称为 **Neon**，包名保持 `ecarx.launcher3`（AOSP `platform` 证书签名覆盖原厂桌面）。
+
+当前架构基线：**`v2.2.1`（`versionCode = 4447`）纯夜固定双屏座舱架构**（已移除 820A 分支、日间模式、旧四屏与旧桌面 AppWidget 卡片、动态视频壁纸、后台 FFT 频谱、云端应用/插件中心、小咔 AI 联动及 `preview` 预览版通道）。
 
 ---
 
-## 1. 本地编译与发版环境
+## 1. 本地编译与单通道 OTA 环境
 
 - **独立工具链**：`../toolchain/`（Temurin JDK 17、Gradle 8.7、Android SDK API 29、`build-tools 34.0.0`、`apktool 3.0.3`），通过 `source ../env.sh` 激活，不污染系统全局 JDK。
 - **原厂桌面底座**：`oem-apks/e03/base.apk`（从实车提取的 E03 512 原厂 `ecarx.launcher3`，已加入 `.gitignore`）。
-- **内置底栏覆盖层资产**：`app/src/main/assets/oem-dock-cockpit-overlay.apk`（`com.cardesk.dockcockpit.rro`，由 `tools/build-dock-cockpit-overlay.sh` 构建的 `8 KB` 纯实心座舱融合底栏 RRO，支持在设置页一键切换与无损卸载还原原厂底栏）。
-- **HTTPS 云端源**（默认域配置于 `targets/e03.env` 的 `OEM_UPDATE_HOST`，已关闭第三方外部应用源，所有 APK 下载强制校验 `https://` 与 64 位 `SHA-256`）：
-  - 正式版：`https://<OEM_UPDATE_HOST>/oem-enhancer/e03/latest.json`
-  - 预览版：`https://<OEM_UPDATE_HOST>/oem-enhancer/e03/preview/latest.json`
-  - 云端壁纸：`https://<OEM_UPDATE_HOST>/cardesk/wallpapers.json`
-  - 云端应用（含纯 E03 小咔 AI 语音增强 `GKAIServiceUI_e03_ai_v2.1.4.apk`）：`https://<OEM_UPDATE_HOST>/apks/apks.json`
+- **内置底栏覆盖层资产**：`app/src/main/assets/oem-dock-cockpit-overlay.apk`（`com.cardesk.dockcockpit.rro`，由 `tools/build-dock-cockpit-overlay.sh` 构建的 `8 KB` 纯夜座舱深空融合底栏 RRO，支持在设置页一键切换与无损卸载还原原厂默认底栏）。
+- **单通道正式版 HTTPS OTA 源**（配置于 `targets/e03.env` 的 `OEM_UPDATE_HOST`，已舍弃 `preview` 预览版通道并关闭第三方外部源，所有下载强制校验 `https://` 与 64 位 `SHA-256`）：
+  - 桌面正式版唯一清单：`https://<OEM_UPDATE_HOST>/oem-enhancer/e03/latest.json`
+  - 云端静态壁纸库：`https://<OEM_UPDATE_HOST>/cardesk/wallpapers.json`
+- **注意 CDN 不可变缓存**：`ota.jdoer.com` 对 APK 响应携带 `cache-control: public, max-age=31536000, immutable`，每次构建发布必须单调递增 `version.properties` 中的 `versionCode` 以生成唯一文件名 `LynkScape-OEM-E03-512-<versionCode>.apk`。
 
 ## 2. 常用命令
 
 ```bash
 source ../env.sh
 
-# 构建正式版 & 复打包预览版
-bash tools/build-oem-enhanced-launcher.sh --target e03 --stable
-bash tools/build-oem-enhanced-launcher.sh --target e03 --preview --skip-build
+# 运行全量 JVM 单元测试
+"$CARDESK_GRADLE" :app:testSystemUnitTest
 
-# 发布桌面 OTA（若切换 WiFi 后 SSH 复用卡住，先清理 ~/.ssh/cm-* 复用套接字）
-bash tools/publish_self_hosted.sh --target e03 --channel stable --apk dist/LynkScape-OEM-E03-512-<code>-stable.apk --notes "..."
-bash tools/publish_self_hosted.sh --target e03 --channel preview --apk dist/LynkScape-OEM-E03-512-<code>-preview.apk --notes "..."
+# 构建 E03 正式版 APK
+bash tools/build-oem-enhanced-launcher.sh --target e03
 
-# 发布/更新云端应用清单（自动按 packageName 去重并清理旧包）
-bash tools/publish_self_apks.sh --apk ../lynkco-xiaoka-ai/dist/GKAIServiceUI_e03_ai_v2.1.4.apk --name "小咔 AI 语音增强（E03 Neon 专属版 v2.1.4）"
+# 发布至单通道正式版 HTTPS OTA（自动清理旧 preview 目录并校验 HTTP/2 200）
+bash tools/publish_self_hosted.sh \
+  --apk dist/LynkScape-OEM-E03-512-<versionCode>.apk \
+  --notes "更新说明..."
 
-# ADB 覆盖安装（务必在驻车 P 档执行）
-adb install -r -d -g dist/LynkScape-OEM-E03-512-<code>-stable.apk
+# ADB 覆盖安装（务必在驻车 P 挡执行）
+adb install -r -d -g dist/LynkScape-OEM-E03-512-<versionCode>.apk
 
-# 拉取车机上报的诊断日志
+# 拉取车机一键上报的诊断日志包
 bash tools/pull_diag_logs.sh
 ```
 
 ## 3. 硬性开发约束
 
-1. **行车安全第一**：严禁在用户行驶中执行 `adb install`、`kill`、`input` 等变更车机状态的命令；行驶中仅允许只读采集。
-2. **严禁修改 `CellLayout` 子 View 的 String `tag`**：原厂 `Workspace.mapOverItems()` 会强转子 View 的 `tag` 为 `ItemInfo`，自定义宿主严禁设置 String tag。
-3. **E03 信号口径约束**：
-   - 车身六门/盖走 `car_signal` 通道 `DoorSts2` 枚举（`0=Ukwn, 1=Opend, 2=Clsd`）+ `PA_McuLog_Panic (0x21708302)`，严禁读取会导致 VHAL `SIGSEGV` 的 AOSP `DOOR_POS` / `WINDOW_POS`；
-   - 标准 VHAL `0x11400400 (GEAR_SELECTION)` 在 E03 上常年为 `status=2 (UNAVAILABLE)` 死值，车况屏已精简去掉 `N` 挡，仅保留 `P / R / D` 三挡显示（走 `EcarxSignals` + `CarSignalMath.resolveE03Gear` 读取 `GearIndcn + DrvrDesDir`）；
-   - 车外环境温度走 `CarSignalManager.getAmbTIndcd() (0x7351..0x7353)` / `VHAL 0x21407351`（屏蔽恒返 `25.0°C` 的模拟 `ENV_OUTSIDE_TEMPERATURE`）；
-   - 平均油耗优先读有效 DIM `FuCnsAvg (0x7356)`，并融合 `PA_TS_fuelStats100 + PA_TS_fuelStats10` 分段桶与驻车怠速燃油还原仪表盘 `行程2` 同口径全程油耗。
-4. **纯净删除与原厂 100% 还原铁律**：
-   - 桌面、底栏 RRO（`com.cardesk.dockcockpit.rro`）与配套云应用（`lynkco-xiaoka-ai` / `com.ecarx.xiaokagui`）的一切持久化修改必须支持零残留回退；
-   - 执行「一键卸载并恢复原厂桌面」时，必须联动触发小咔 AI 自毁私有加密数据与 Keystore 密钥并卸载小咔 AI 与底栏 RRO 覆盖包，同时还原原厂自动日夜策略、方控/系统栏与 `launcher.db.oem.bak` 备份，保证卸载后与安装前系统一模一样。
-5. **跨组件控音与 IPC 安全边界**：
-   - 方控桥接遵循四级音源路由（真实混音器出声态优先并同步记忆当前音源 → CarPlay `isRelayOnly` 按键中继 → 最近暂停会话 → 无音源仅播放键冷拉起 QQ 音乐）；
-   - 小咔 AI 语音控音唯一走 `com.cardesk.media.VOICE_CMD` 定向广播，双端控制广播（`VOICE_CMD` / `AI_CMD`）均须挂载 `android.permission.WRITE_SECURE_SETTINGS` 权限保护。
-6. **敏感凭据不入库**：`../diag-upload.secret`、`oem-apks/`、`dist/` 及任何服务器公网 IP / 私钥严禁提交或打印到日志。
-7. **分支管理与许可**：`upstream-main` 跟踪上游原仓库，本地 E03 定制开发在 `main` 分支进行；须完整保留根目录 [LICENSE](LICENSE) 与原作者署名声明。
+1. **行车安全第一**：严禁在行驶中执行 `adb install`、`kill`、`input` 等变更车机状态的命令；行驶中仅允许只读采集。
+2. **零 `!!` 与全链路异常隔离**：`app/src/main/java` 全仓严格保持 **`0` 处 `!!` 非空断言**；所有跨进程 Binder、反射（AdaptAPI / CarService / BluetoothHeadsetClient / Harman / MediaCenter）与 UI 回调均须使用 `runCatching` 安全包裹。
+3. **固定双屏与零写库保护**：
+   - `OemCardEnhancer.filterBindScreenIds` 仅对桌面主 Workspace（`container == -100`）返回固定双屏 `[9001L, 9002L]`，完整放行 `:appsvr` 应用抽屉（`container == -102`）；
+   - `LauncherModel.o00000O` 钩子过滤虚拟屏 ID，严禁向磁盘原厂 `launcher.db` 写入虚拟屏或自定义卡片记录；严禁修改 `CellLayout` 子 View 的 String `tag`。
+4. **E03 信号与硬件边界约束**：
+   - 严禁读取会导致 E03 VHAL `SIGSEGV` 的 AOSP `DOOR_POS (0x16400B00)` / `WINDOW_POS (0x13400BC0)`；
+   - 全车四门与前机盖走 `car_signal` + `PA_McuLog_Panic (0x21708302)` 事件流，后备箱走 `car_signal`，四窗与天窗走 `AdaptapiBody` / `OemWindowController`；
+   - 室外温度优先采用联网实时气温与天气，地库无网时回落 `CarSignalManager.getAmbTIndcd() (0x7351..0x7353)` / `VHAL 0x21407351`（屏蔽恒返 `25.0°C` 的模拟 `0x11600703`）。
+5. **蓝牙路由与媒体联动**：
+   - 「蓝牙语音输入走手机」（`BluetoothVoiceRouteController`）仅控制 `HeadsetClient (profile=16)` 的连接与自动重连优先级，严禁触碰 `A2dpSink (11)` 与 `AvrcpController`，关闭开关时必须完整恢复 `PRIORITY_AUTO_CONNECT (1000)` 并主动重连车载 HFP；
+   - 多行 LRC 命中时采用 `LyricTimeline.alignLiveIndex` 归一化对齐 + 单调前进锁，严禁用蓝牙单句篡改完整 LRC 行文本。
+6. **纯净删除与原厂 100% 还原铁律**：执行「恢复原厂桌面」时必须完整还原底栏 RRO、自动日夜策略、方控/系统栏与 `launcher.db.oem.bak`（若历史存在），卸载后车机与原厂状态 100% 一致。
+7. **敏感信息与开源合规**：`../diag-upload.secret`、`oem-apks/`、`dist/`、个人常去地址/电话及服务器公网 IP/私钥严禁入库；完整保留根目录 [LICENSE](LICENSE) 与 `Bigcaibird` 上游来源声明。

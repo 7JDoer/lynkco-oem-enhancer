@@ -24,11 +24,15 @@ class ApkFileProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
     override fun getType(uri: Uri): String? =
-        if (resolveFile(uri) != null) MIME_APK else null
+        runCatching { if (resolveFile(uri) != null) MIME_APK else null }.getOrNull()
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         if (mode != "r") throw SecurityException("Read-only provider")
-        val file = resolveFile(uri) ?: throw FileNotFoundException("APK not found: $uri")
+        val file = try {
+            resolveFile(uri)
+        } catch (_: Throwable) {
+            null
+        } ?: throw FileNotFoundException("APK not found: $uri")
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
@@ -38,7 +42,7 @@ class ApkFileProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?,
         sortOrder: String?,
-    ): Cursor? {
+    ): Cursor? = runCatching {
         val file = resolveFile(uri) ?: return null
         val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
         val values = cols.map { col ->
@@ -48,8 +52,8 @@ class ApkFileProvider : ContentProvider() {
                 else -> null
             }
         }.toTypedArray()
-        return MatrixCursor(cols, 1).apply { addRow(values) }
-    }
+        MatrixCursor(cols, 1).apply { addRow(values) }
+    }.getOrNull()
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
 

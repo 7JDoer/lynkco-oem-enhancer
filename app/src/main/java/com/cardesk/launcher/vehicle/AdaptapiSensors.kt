@@ -332,7 +332,9 @@ object AdaptapiSensors {
     private var car: Any? = null
     private var sensor: Any? = null
     private var listener: Any? = null
-    private val registeredIds = LinkedHashSet<Int>()
+    @Volatile
+    private var latestValueMethod: Method? = null
+    private val registeredIds = java.util.concurrent.CopyOnWriteArraySet<Int>()
 
     /** 续航探针的调度器（独立低优先级后台线程，避免同步 Binder 调用阻塞主线程）。 */
     private val main: Handler by lazy {
@@ -491,6 +493,7 @@ object AdaptapiSensors {
         car = null
         sensor = null
         listener = null
+        latestValueMethod = null
         registeredIds.clear()
         rangeKm.set(-1)
         odometerKm.set(-1)
@@ -538,7 +541,11 @@ object AdaptapiSensors {
             Logx.w(LogTags.SIGNAL, "ISensor 监听不是接口", "reason" to lastError)
             return
         }
-        val proxy = Proxy.newProxyInstance(listenerIface.classLoader, arrayOf(listenerIface)) { proxyObj, method, args ->
+        val proxy = com.cardesk.launcher.core.SafeProxy.create(
+            iface = listenerIface,
+            tag = LogTags.SIGNAL,
+            label = "CarDeskSensorListener",
+        ) { method, args ->
             when (method.name) {
                 "onSensorValueChanged" -> {
                     val id = args?.getOrNull(0) as? Int ?: 0
@@ -547,7 +554,7 @@ object AdaptapiSensors {
                     null
                 }
                 "onSensorEventChanged" -> {
-                    val id = args?.getOrNull(0) as? Int ?: return@newProxyInstance null
+                    val id = args?.getOrNull(0) as? Int ?: return@create null
                     val ev = args.getOrNull(1) as? Int
                     if (ev != null) {
                         dispatchEvent(id, ev)
@@ -557,9 +564,7 @@ object AdaptapiSensors {
                     null
                 }
                 "onSensorSupportChanged" -> {
-                    // E03 SensorListener 每次 20Hz 车速推送也会反复带 FunctionStatus.active 回调此处；
-                    // 仅在支持状态真正发生变化时才重新拉取，避免每秒额外 20 次跨进程 Binder 读取与刷屏。
-                    val id = args?.getOrNull(0) as? Int ?: return@newProxyInstance null
+                    val id = args?.getOrNull(0) as? Int ?: return@create null
                     val statusKey = args.getOrNull(1)?.toString().orEmpty()
                     val prevStatus = lastSupportBySensor.put(id, statusKey)
                     if (prevStatus != statusKey) {
@@ -567,9 +572,6 @@ object AdaptapiSensors {
                     }
                     null
                 }
-                "hashCode" -> System.identityHashCode(proxyObj)
-                "equals" -> (args?.firstOrNull() === proxyObj)
-                "toString" -> "CarDeskSensorListener"
                 else -> null
             }
         }
@@ -691,11 +693,16 @@ object AdaptapiSensors {
         }
     }
 
-    /** 读一个传感器的最新值（读不到返回 null）。 */
+    /** 读一个传感器的最新值（优先走 public 接口方法避免 package-private 实现类反射受限，读不到返回 null）。 */
     private fun readLatest(s: Any, id: Int): Float? = runCatching {
-        s.javaClass.methods.firstOrNull {
+        val m = latestValueMethod ?: findAccessibleMethod(s, "getSensorLatestValue", INT_CLASS)?.also {
+            latestValueMethod = it
+        } ?: s.javaClass.methods.firstOrNull {
             it.name == "getSensorLatestValue" && it.parameterCount == 1
-        }?.invoke(s, id) as? Float
+        }?.also {
+            latestValueMethod = it
+        }
+        (m?.invoke(s, id) as? Number)?.toFloat()
     }.getOrNull()
 
     /** 读一个事件型传感器的当前事件值（读不到返回 null）。 */
@@ -1076,6 +1083,18 @@ object AdaptapiSensors {
 
     /** 车速（km/h）；-1 = 不可读。 */
     fun carSpeedKmh(): Int = speedKmh.get()
+
+    /**
+     * 按需同步读取一次 `ISensor.SENSOR_TYPE_CAR_SPEED`（1048832，m/s → km/h），
+     * 无需注册 20Hz 高频监听即可获取实时车速。
+     */
+    fun pollCarSpeedKmh(): Int? {
+        val s = sensor ?: return speedKmh.get().takeIf { it >= 0 }
+        val raw = readLatest(s, SENSOR_CAR_SPEED) ?: return speedKmh.get().takeIf { it >= 0 }
+        val kmh = CarSignalMath.speedKmhFromSensorMs(raw) ?: return speedKmh.get().takeIf { it >= 0 }
+        speedKmh.set(kmh)
+        return kmh
+    }
 
     /** 车内 PM2.5（0..1023）；-1 = 不可读。 */
     fun pm25Indoor(): Int = pm25Indoor.get()

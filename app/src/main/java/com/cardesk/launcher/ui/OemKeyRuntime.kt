@@ -166,7 +166,11 @@ object OemKeyRuntime {
         val executor = attached ?: headless(app, prefs)
         val action = if (down) android.view.KeyEvent.ACTION_DOWN else android.view.KeyEvent.ACTION_UP
         mainHandler.post {
-            executor.onKeyEvent(android.view.KeyEvent(action, keyCode), now)
+            runCatching {
+                executor.onKeyEvent(android.view.KeyEvent(action, keyCode), now)
+            }.onFailure {
+                Logx.w(LogTags.KEYS, "OemKeyRuntime 分发按键事件异常", it)
+            }
         }
     }
 

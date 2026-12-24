@@ -66,7 +66,7 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
             videoView,
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
-        dockTopSeamView.setBackgroundColor(initialPal.border)
+        dockTopSeamView.setBackgroundColor(0x0AFFFFFF)
         addView(
             dockTopSeamView,
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM).apply {
@@ -157,7 +157,7 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
         OemThemeConfig.ensureLoaded(context)
         val glassPal = OemGlassPalette.of(night)
         setBackgroundColor(glassPal.canvasBg)
-        dockTopSeamView.setBackgroundColor(glassPal.border)
+        dockTopSeamView.setBackgroundColor(0x0AFFFFFF)
         val pal = glassPal.toCorePalette()
         val cardPal = CardStyle.apply(
             base = pal,
@@ -178,10 +178,9 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
         if (prefs.wallpaperCustom && CustomWallpaper.has(context)) {
             val activeId = prefs.wallpaperCustomActiveId
             val cached = CustomWallpaper.cachedForMode(context, night, activeId)
-            val usesNightAsset = activeId.isBlank() && CustomWallpaper.usesDedicatedNight(context, night)
             if (cached != null) {
                 bgView.custom = true
-                bgView.customUsesNightAsset = usesNightAsset
+                bgView.customUsesNightAsset = true
                 bgView.customBitmap = cached
             } else {
                 // 冷启动未命中内存缓存时，先以主题画布色瞬时首帧出图，再后台解码自定义壁纸，消除主线程 1.2s 卡顿
@@ -198,7 +197,7 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
                         if (gen != wallpaperLoadGen || !isAttachedToWindow) return@post
                         if (bmp != null && !bmp.isRecycled) {
                             bgView.defaultDayNight = false
-                            bgView.customUsesNightAsset = usesNightAsset
+                            bgView.customUsesNightAsset = true
                             bgView.customBitmap = bmp
                             bgView.custom = true
                             bgView.invalidate()
@@ -273,10 +272,14 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
                 setSurface(videoSurface)
                 isLooping = true
                 setVolume(0f, 0f)
-                setOnVideoSizeChangedListener { _, _, _ -> applyCenterCropTransform() }
+                setOnVideoSizeChangedListener { _, _, _ ->
+                    runCatching { applyCenterCropTransform() }
+                }
                 setOnPreparedListener { player ->
-                    applyCenterCropTransform()
-                    if (hostResumed) player.start()
+                    runCatching {
+                        applyCenterCropTransform()
+                        if (hostResumed) player.start()
+                    }
                 }
                 setOnErrorListener { _, what, extra ->
                     Log.w(TAG, "video wallpaper error: what=$what extra=$extra")
@@ -334,9 +337,7 @@ class OemWallpaperHost(context: Context) : FrameLayout(context) {
         return fallback.takeIf { it.exists() && it.length() > 0L }
     }
 
-    private fun isNightMode(): Boolean =
-        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
+    private fun isNightMode(): Boolean = true
 
     companion object {
         private const val TAG = "OemWallpaperHost"

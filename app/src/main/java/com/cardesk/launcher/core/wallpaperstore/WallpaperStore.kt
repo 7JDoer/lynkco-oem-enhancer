@@ -9,7 +9,6 @@ import com.cardesk.launcher.core.VideoLibrary
 import com.cardesk.launcher.core.VideoProbe
 import com.cardesk.launcher.core.VideoSpec
 import com.cardesk.launcher.core.VideoWallpaper
-import com.cardesk.launcher.core.apkstore.ApkStore
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.net.FileDownload

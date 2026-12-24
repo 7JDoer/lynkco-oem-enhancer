@@ -14,7 +14,6 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import com.cardesk.launcher.cluster.ClusterLyricsService
 import com.cardesk.launcher.core.OemRecentsSuppressor
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SystemOps
@@ -25,6 +24,7 @@ import com.cardesk.launcher.core.media.OfficialMediaBridge
 import com.cardesk.launcher.core.media.VoiceMediaBridge
 import com.cardesk.launcher.ui.OemKeyRegistry
 import com.cardesk.launcher.ui.SettingsOverlay
+import com.cardesk.launcher.vehicle.HarmanAudioController
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -157,11 +157,12 @@ object OemMaintenance {
         }
         runCatching { OemDayNightController.restoreOemDefaultAndStop(appCtx) }
             .onFailure { Logx.w(LogTags.THEME, "复原原厂自动日夜策略失败", it) }
+        runCatching { HarmanAudioController.restoreMusicProfileForUninstall(appCtx) }
+            .onFailure { Logx.w(LogTags.MEDIA, "复原哈曼声学默认状态失败", it) }
         runCatching { OfficialMediaBridge.stop() }
         runCatching { VoiceMediaBridge.stop() }
         runCatching { SystemOps.applyPolicyControl(appCtx, "null") }
         runCatching { SystemOps.setStatusBarDisabled(appCtx, 0) }
-        runCatching { appCtx.stopService(Intent(appCtx, ClusterLyricsService::class.java)) }
         runCatching { appCtx.stopService(Intent(appCtx, OemKeepAliveService::class.java)) }
         runCatching { OemCardEnhancer.releaseOverlaysForUninstall() }
         runCatching { removeNotificationListener(appCtx) }
@@ -201,7 +202,7 @@ object OemMaintenance {
                 report("正在还原原厂桌面布局数据库…")
                 restoreStockLauncherDb(appCtx, seededVehicleScreenId)
 
-                uninstallPluginsInternal(appCtx, ::report)
+                cleanupResidualOverlaysAndLegacyPackages(appCtx, ::report)
 
                 report("正在卸载增强桌面并恢复原厂默认版本…")
                 val selfPkg = appCtx.packageName
@@ -231,41 +232,9 @@ object OemMaintenance {
         }, "cardesk-oem-uninstall").start()
     }
 
-    /**
-     * 仅卸载 E03 增强插件（RRO 透明底栏、修改版 `ecarx.xsf.mediacenter`、修改版 `com.ecarx.xiaokagui`），
-     * 保留增强桌面本身与现有配置。
-     */
-    fun uninstallPluginsOnly(
-        context: Context,
-        onProgress: (String) -> Unit,
-        onFinished: (Boolean, String) -> Unit,
-    ) {
-        val appCtx = context.applicationContext
-        Thread({
-            fun report(msg: String) {
-                Logx.i(LogTags.SYS, "仅卸载插件进度", "step" to msg)
-                mainHandler.post { onProgress(msg) }
-            }
-            try {
-                val removed = uninstallPluginsInternal(appCtx, ::report)
-                val msg = if (removed == 0) {
-                    "未检测到已安装的增强插件"
-                } else {
-                    "已卸载 $removed 个增强插件并恢复原厂组件，增强桌面已保留"
-                }
-                mainHandler.post { onFinished(true, msg) }
-            } catch (t: Throwable) {
-                Logx.e(LogTags.SYS, "仅卸载插件执行异常", t)
-                mainHandler.post {
-                    onFinished(false, "卸载插件异常：${t.message ?: "未知错误"}")
-                }
-            }
-        }, "cardesk-oem-uninstall-plugins").start()
-    }
-
-    private fun uninstallPluginsInternal(appCtx: Context, report: (String) -> Unit): Int {
+    private fun cleanupResidualOverlaysAndLegacyPackages(appCtx: Context, report: (String) -> Unit): Int {
         var removed = 0
-        report("正在卸载底栏覆盖插件（Dock RRO）并恢复原厂底栏…")
+        report("正在还原原厂底栏…")
         val rroPkgs = (KNOWN_RRO_PKGS + OemTargetProfile.dockRroPkg)
             .filter { it.isNotBlank() }
             .distinct()
@@ -282,7 +251,7 @@ object OemMaintenance {
         if (rroRemoved) {
             Thread.sleep(500L)
             OemCardEnhancer.refreshDockOverlayState(appCtx)
-            OemPluginInstaller.reloadProcessSafely(appCtx, "com.android.systemui")
+            SystemOps.reloadProcessSafely(appCtx, "com.android.systemui")
         }
 
         if (isUpdatedSystemApp(appCtx, MEDIACENTER_PKG)) {
@@ -290,20 +259,20 @@ object OemMaintenance {
             if (SystemOps.uninstallPackage(appCtx, MEDIACENTER_PKG)) {
                 removed++
                 Thread.sleep(600L)
-                OemPluginInstaller.reloadProcessSafely(appCtx, MEDIACENTER_PKG)
+                SystemOps.reloadProcessSafely(appCtx, MEDIACENTER_PKG)
             }
         }
 
         if (isUpdatedSystemApp(appCtx, XIAOKAGUI_PKG)) {
-            report("正在清理小咔 AI 增强数据并恢复原厂语音助手（$XIAOKAGUI_PKG）…")
+            report("正在恢复原厂语音助手（$XIAOKAGUI_PKG）…")
             prepareXiaokaAiForUninstall(appCtx, report)
             if (SystemOps.uninstallPackage(appCtx, XIAOKAGUI_PKG)) {
                 removed++
                 Thread.sleep(600L)
-                OemPluginInstaller.reloadProcessSafely(appCtx, XIAOKAGUI_PKG)
+                SystemOps.reloadProcessSafely(appCtx, XIAOKAGUI_PKG)
             }
         }
-        // 即便未检测到覆盖包，一键卸载时也顺带清理旧版可能遗留的 /sdcard/xiaoka_ai 目录
+        // 即便未检测到覆盖包，一键卸载时也顺带清理旧版可能遗留的外部目录
         cleanupLegacyXiaokaExternalResidue()
         return removed
     }
@@ -372,25 +341,6 @@ object OemMaintenance {
         val info = context.packageManager.getApplicationInfo(pkg, 0)
         (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
     }.getOrDefault(false)
-
-    fun installedPluginSummary(context: Context): String {
-        val found = mutableListOf<String>()
-        val rroPkgs = (KNOWN_RRO_PKGS + OemTargetProfile.dockRroPkg)
-            .filter { it.isNotBlank() }
-            .distinct()
-        for (rro in rroPkgs) {
-            if (isPackageInstalled(context, rro)) {
-                found += "透明 Dock 插件（$rro）"
-            }
-        }
-        if (isUpdatedSystemApp(context, MEDIACENTER_PKG)) {
-            found += "修改版媒体中心（$MEDIACENTER_PKG）"
-        }
-        if (isUpdatedSystemApp(context, XIAOKAGUI_PKG)) {
-            found += "修改版小咔语音助手（$XIAOKAGUI_PKG）"
-        }
-        return if (found.isEmpty()) "未检测到额外增强插件" else found.joinToString("、")
-    }
 
     private fun isPackageInstalled(context: Context, pkg: String): Boolean = runCatching {
         context.packageManager.getPackageInfo(pkg, 0)

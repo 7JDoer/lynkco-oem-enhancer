@@ -286,7 +286,11 @@ object TripDataReader {
 
     /** 造一个 `ITripListener` 代理。 */
     private fun newListener(iface: Class<*>): Any =
-        Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { proxyObj, method, args ->
+        com.cardesk.launcher.core.SafeProxy.create(
+            iface = iface,
+            tag = LogTags.SIGNAL,
+            label = "CarDeskTripListener",
+        ) { method, args ->
             when (method.name) {
                 "onAvgEnergyInfoUpdate" -> {
                     val avg = args?.getOrNull(0)
@@ -316,9 +320,6 @@ object TripDataReader {
                     }
                     null
                 }
-                "hashCode" -> System.identityHashCode(proxyObj)
-                "equals" -> (args?.firstOrNull() === proxyObj)
-                "toString" -> "CarDeskTripListener"
                 else -> null
             }
         }

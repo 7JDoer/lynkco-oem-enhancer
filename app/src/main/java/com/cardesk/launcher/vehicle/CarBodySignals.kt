@@ -288,13 +288,16 @@ object CarBodySignals {
     }
 
     private fun ensureE03McuDoorSubscribed() {
+        // E03 真实 PA_McuLog_Panic 位于 ECarXCar 服务（0x8302），已由 EcarxSignals 优先直连订阅；
+        // 当 EcarxSignals 已就绪时跳过 AOSP CarPropertyManager 的 0x21708302 无效探测。
+        if (EcarxSignals.isMcuLogSubscribed()) return
         val gen = CarProperties.managerAGeneration()
         if (e03McuSubscribedGen == gen) return
         if (!CarProperties.hasManagerA()) return
         val now = System.currentTimeMillis()
         if (now < e03McuNextTryAt) return
         val ok = CarProperties.registerPropertyCallback(PROP_E03_MCU_LOG_PANIC, 0f) { raw ->
-            parseE03McuLogPayload(raw)
+            onE03McuLogPayload(raw)
         }
         if (ok) {
             e03McuSubscribedGen = gen
@@ -303,14 +306,18 @@ object CarBodySignals {
         }
     }
 
-    private fun parseE03McuLogPayload(raw: Any?) {
+    /**
+     * 解析 E03 `PA_McuLog_Panic`（`ECarXCar` `0x8302` / VHAL `0x21708302`）字节载荷中的四门与前机盖实时开闭信号。
+     * 返回本次是否有任一门/机盖状态发生翻转。
+     */
+    fun onE03McuLogPayload(raw: Any?): Boolean {
         val text = when (raw) {
             is ByteArray -> String(raw, Charsets.ISO_8859_1)
             is String -> raw
-            else -> return
+            else -> return false
         }
         // 快速过滤：99% 的 MCU 心跳日志不含门/机盖关键字，避免正则开销
-        if (!text.contains("VPAVM_Byte") && !text.contains("HoodSts:")) return
+        if (!text.contains("VPAVM_Byte") && !text.contains("HoodSts:")) return false
         var changed = false
         for (match in MCU_DOOR_PATTERN.findAll(text)) {
             val byteNum = match.groupValues[1]
@@ -347,6 +354,7 @@ object CarBodySignals {
         if (changed) {
             VehicleSignalSampler.requestImmediateRefresh()
         }
+        return changed
     }
 
     /**

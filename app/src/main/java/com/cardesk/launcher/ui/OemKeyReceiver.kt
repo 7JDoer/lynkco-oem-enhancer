@@ -54,31 +54,35 @@ class OemKeyReceiver(
 
     override fun onReceive(context: Context?, intent: Intent?) {
         if (context == null || intent == null) return
-        val action = intent.action ?: return
+        try {
+            val action = intent.action ?: return
 
-        // 旋钮/方控的「播放暂停」广播（85）：只接管这一个码。
-        // 放在 parse 之前 —— parse 的 MEDIA_BUTTON 分支只认语音键，85 会被直接放行。
-        if (action == OemKeyProtocol.ACTION_MEDIA_BUTTON && handleMediaKeyBroadcast(intent, action)) return
+            // 旋钮/方控的「播放暂停」广播（85）：只接管这一个码。
+            // 放在 parse 之前 —— parse 的 MEDIA_BUTTON 分支只认语音键，85 会被直接放行。
+            if (action == OemKeyProtocol.ACTION_MEDIA_BUTTON && handleMediaKeyBroadcast(intent, action)) return
 
-        val event = parse(intent, action) ?: return
-        val handled = OemKeyRuntime.dispatch(
-            context = context.applicationContext ?: context,
-            event = event,
-            path = if (dynamic) OemKeyRuntime.PATH_DYNAMIC else OemKeyRuntime.PATH_MANIFEST,
-        )
-        if (!handled) return
+            val event = parse(intent, action) ?: return
+            val handled = OemKeyRuntime.dispatch(
+                context = context.applicationContext ?: context,
+                event = event,
+                path = if (dynamic) OemKeyRuntime.PATH_DYNAMIC else OemKeyRuntime.PATH_MANIFEST,
+            )
+            if (!handled) return
 
-        // 只有有序广播能中止；普通广播会抛异常 ⇒ 吞掉。
-        runCatching { abortBroadcast() }.onFailure {
-            Logx.d(LogTags.KEYS, "按键增强：不是有序广播，无法中止", "action" to action)
+            // 只有有序广播能中止；普通广播会抛异常 ⇒ 吞掉。
+            runCatching { abortBroadcast() }.onFailure {
+                Logx.d(LogTags.KEYS, "按键增强：不是有序广播，无法中止", "action" to action)
+            }
+            Logx.i(
+                LogTags.KEYS,
+                "按键增强：方控广播已处理",
+                "action" to action,
+                "keyCode" to event.keyCode,
+                "press" to event.press.name,
+            )
+        } catch (t: Throwable) {
+            Logx.w(LogTags.KEYS, "按键增强：方控广播处理异常已拦截", t)
         }
-        Logx.i(
-            LogTags.KEYS,
-            "按键增强：方控广播已处理",
-            "action" to action,
-            "keyCode" to event.keyCode,
-            "press" to event.press.name,
-        )
     }
 
     /**
@@ -143,8 +147,8 @@ class OemKeyReceiver(
         val actionType = intent.getIntExtra(OemKeyProtocol.EXTRA_KEY_ACTION, 0)
         val parsed = OemKeyProtocol.parse(action, keyCode, actionType)
         if (parsed == null) {
-            // 键码为 0 / 不在协议里：记一笔，实车排障就靠它看真实码。
-            Logx.i(
+            // 键码为 0 / 不在协议里（或仅按下未松手）：降级为 debug，避免未开启按键增强时刷写磁盘日志。
+            Logx.d(
                 LogTags.KEYS,
                 "按键增强：方控广播解析为空",
                 "action" to action,

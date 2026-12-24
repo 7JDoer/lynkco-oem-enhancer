@@ -105,6 +105,8 @@ object CoverLoader {
         durationMs: Long,
         mediaId: String?,
         artworkUri: String,
+        album: String = "",
+        pkg: String = "",
         onCover: (Bitmap?, String) -> Unit,
     ) {
         val app = context.applicationContext
@@ -122,12 +124,12 @@ object CoverLoader {
                 }
                 // URI 拿不到 → 落到网络搜索（此时只会显示占位图，这里是补强）
                 Logx.i(LogTags.MEDIA, "封面 URI 加载失败，改走网络搜索", "uri" to artworkUri)
-                search(app, title, artist, durationMs, songKey, onCover)
+                search(app, title, artist, durationMs, album, pkg, songKey, onCover)
             }
             return
         }
         // ② 网络搜索
-        search(app, title, artist, durationMs, songKey, onCover)
+        search(app, title, artist, durationMs, album, pkg, songKey, onCover)
     }
 
     /** 网络搜索并加载封面（后台线程）。 */
@@ -136,19 +138,34 @@ object CoverLoader {
         title: String,
         artist: String,
         durationMs: Long,
+        album: String,
+        pkg: String,
         songKey: String,
         onCover: (Bitmap?, String) -> Unit,
     ) {
+        val isPodcast = PodcastDetector.isPodcastOrSpoken(
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = durationMs,
+            pkg = pkg,
+        )
+        val memoKey = if (isPodcast) {
+            val show = artist.trim().ifEmpty { album.trim() }
+            if (show.isNotEmpty()) "podcast:${show.lowercase()}" else songKey
+        } else {
+            songKey
+        }
         synchronized(urlMemo) {
-            val memo = urlMemo[songKey]
+            val memo = urlMemo[memoKey]
             if (!memo.isNullOrEmpty()) {
-                Logx.d(LogTags.MEDIA, "封面 URL 记忆命中", "key" to songKey, "url" to memo)
+                Logx.d(LogTags.MEDIA, "封面 URL 记忆命中", "key" to memoKey, "url" to memo)
                 load(context, memo) { bmp ->
                     if (bmp != null) {
                         onCover(bmp, "SEARCH")
                     } else {
                         // 记忆里的 URL 失效了 → 清掉记忆，允许下次重新搜
-                        synchronized(urlMemo) { urlMemo.remove(songKey) }
+                        synchronized(urlMemo) { urlMemo.remove(memoKey) }
                         onCover(null, "")
                     }
                 }
@@ -157,7 +174,7 @@ object CoverLoader {
         }
         pool.execute {
             val url = try {
-                CoverArtSearch.find(title, artist, durationMs)
+                CoverArtSearch.find(title, artist, durationMs, album, pkg)
             } catch (t: Throwable) {
                 Logx.w(LogTags.MEDIA, "封面搜索异常", t, "title" to title)
                 ""
@@ -170,7 +187,7 @@ object CoverLoader {
                 main.post { onCover(null, "") }
                 return@execute
             }
-            synchronized(urlMemo) { urlMemo[songKey] = url }
+            synchronized(urlMemo) { urlMemo[memoKey] = url }
             load(context, url) { bmp ->
                 if (bmp != null) {
                     Logx.i(

@@ -26,8 +26,6 @@ import kotlin.math.sin
 object Car3dPainter {
 
     private val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-    private val opaqueCache = java.util.WeakHashMap<Bitmap, RectF>()
-    private val EMPTY_BOUNDS = RectF(0f, 0f, -1f, -1f)
 
     // —— 实测 `lynk03_clean_darkgray.png`（360×480）车身归一化几何 ——
     private const val FLANK_LEFT = 0.256f
@@ -46,39 +44,6 @@ object Car3dPainter {
     private const val ALERT_FILL_END = 0x10FF6B2B
     private const val WINDOW_VENT_LINE = 0xD8F59E0B.toInt()
     private const val WINDOW_VENT_HALO = 0x44F59E0B
-
-    private fun pixelBounds(bmp: Bitmap): RectF? {
-        synchronized(opaqueCache) {
-            opaqueCache[bmp]?.let { return if (it.isEmpty) null else it }
-        }
-        val bw = bmp.width
-        val bh = bmp.height
-        if (bw <= 0 || bh <= 0) return null
-        val px = IntArray(bw * bh)
-        bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
-        var minX = bw
-        var minY = bh
-        var maxX = -1
-        var maxY = -1
-        for (y in 0 until bh) {
-            val row = y * bw
-            for (x in 0 until bw) {
-                if (((px[row + x] ushr 24) and 0xFF) >= 200) {
-                    if (x < minX) minX = x
-                    if (y < minY) minY = y
-                    if (x > maxX) maxX = x
-                    if (y > maxY) maxY = y
-                }
-            }
-        }
-        val rect = if (maxX < 0) {
-            EMPTY_BOUNDS
-        } else {
-            RectF(minX.toFloat(), minY.toFloat(), (maxX + 1).toFloat(), (maxY + 1).toFloat())
-        }
-        synchronized(opaqueCache) { opaqueCache[bmp] = rect }
-        return if (maxX < 0) null else rect
-    }
 
     /** 单个槽位（卡片 / 弹窗 / 车辆详情页）的绘制实例。 */
     class Scene(private val host: View) {
@@ -128,7 +93,13 @@ object Car3dPainter {
             fit: Boolean = false,
         ): Boolean {
             if (rect.width() <= 0f || rect.height() <= 0f) return false
-            val bmp = Car3dAssets.baseBitmap(context) ?: return false
+            val reqH = kotlin.math.ceil(rect.height().toDouble()).toInt().coerceAtLeast(120)
+            val bmp = Car3dAssets.peekBitmap(reqH) ?: run {
+                Car3dAssets.prewarmAsync(context, reqH) {
+                    host.postInvalidateOnAnimation()
+                }
+                return false
+            }
 
             val bw = bmp.width.toFloat()
             val bh = bmp.height.toFloat()
@@ -144,7 +115,7 @@ object Car3dPainter {
             }
 
             canvas.drawBitmap(bmp, null, dst, filterPaint)
-            lastCarBounds = opaqueBounds(bmp, dst)
+            lastCarBounds = projectClosedBounds(dst)
 
             val currentPose = pose ?: return true
             drawDigitalTwinOverlay(canvas, dst, currentPose)
@@ -156,11 +127,14 @@ object Car3dPainter {
             val h = dst.height()
             val unit = (w / 180f).coerceIn(0.6f, 2.2f)
 
-            // 1. 车窗微开提示（仅当该侧车门关闭且车窗打开时，避免与开门红警混叠）
+            // 1. 车窗与天窗微开提示（仅当对应车门关闭且处于熄火提示态时绘制琥珀黄光带）
             for (i in 0 until CarPose.DOOR_COUNT) {
                 if (p.windows.getOrNull(i) == true && p.doors.getOrNull(i) != true) {
                     drawWindowVent(canvas, dst, i, unit)
                 }
+            }
+            if (p.sunroof) {
+                drawSunroofVent(canvas, dst, unit)
             }
 
             // 2. 四门开启：Tesla 扇形门翼光晕 + 高亮门刃 + 门缝光条
@@ -356,18 +330,34 @@ object Car3dPainter {
             canvas.drawLine(wx, topY, wx, botY, linePaint)
         }
 
-        private fun opaqueBounds(bmp: Bitmap, dst: RectF): RectF? {
-            val px = pixelBounds(bmp) ?: return null
-            val bw = bmp.width
-            val bh = bmp.height
-            if (bw <= 0 || bh <= 0) return null
-            val sx = dst.width() / bw
-            val sy = dst.height() / bh
+        private fun drawSunroofVent(canvas: Canvas, dst: RectF, unit: Float) {
+            val w = dst.width()
+            val h = dst.height()
+            val r = RectF(
+                dst.left + w * 0.365f,
+                dst.top + h * 0.455f,
+                dst.left + w * 0.635f,
+                dst.top + h * 0.595f,
+            )
+            val rad = 4.2f * unit
+            haloPaint.color = WINDOW_VENT_HALO
+            haloPaint.strokeWidth = 4.6f * unit
+            canvas.drawRoundRect(r, rad, rad, haloPaint)
+
+            linePaint.color = WINDOW_VENT_LINE
+            linePaint.strokeWidth = 1.9f * unit
+            canvas.drawRoundRect(r, rad, rad, linePaint)
+        }
+
+        private fun projectClosedBounds(dst: RectF): RectF {
+            val n = Car3dAssets.CLOSED_BOUNDS_NORM
+            val w = dst.width()
+            val h = dst.height()
             return RectF(
-                dst.left + px.left * sx,
-                dst.top + px.top * sy,
-                dst.left + px.right * sx,
-                dst.top + px.bottom * sy,
+                dst.left + n.left * w,
+                dst.top + n.top * h,
+                dst.left + n.right * w,
+                dst.top + n.bottom * h,
             )
         }
 

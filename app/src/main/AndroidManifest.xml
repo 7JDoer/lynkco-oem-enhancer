@@ -37,6 +37,8 @@
       车机是 Android 9，用不上，也不白要授权。
     -->
     <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+    <uses-permission android:name="android.permission.BLUETOOTH_PRIVILEGED" />
     <!-- 天气子系统（WeatherDesk）：需要定位权限才能取到设备位置做天气查询-->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -113,20 +115,6 @@
             </intent-filter>
         </service>
 
-        <!-- 仪表歌词投射（仅开启副屏歌词开关时按需启动） -->
-        <service
-            android:name=".cluster.ClusterLyricsService"
-            android:exported="false"
-            android:label="@string/app_name" />
-
-        <!-- 仪表封面（第134轮）：把我们自己的封面位图暴露成仪表读得到的
-             content:// Uri（`content://<applicationId>.artwork/cover/<key>`）。
-
-             exported=true 且**不设任何读写权限** ——
-             仪表是别的进程（未必与我们同 uid），走 provider 才能保证读得到；
-             `file://` 指向我们私有目录的话对方多半读不了。
-
-             暴露的只是一张封面图：路径只认我们自己生成的 key，其它一律 404。 -->
         <provider
             android:name=".core.media.ArtworkProvider"
             android:authorities="${applicationId}.artwork"
@@ -155,6 +143,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

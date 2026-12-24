@@ -33,6 +33,8 @@ data class CarPose(
     val trunk: Boolean = false,
     /** 引擎盖：`true` = 开。**不参与状态 key**（没有资产）。 */
     val hood: Boolean = false,
+    /** 天窗：`true` = 开或翘起。 */
+    val sunroof: Boolean = false,
     /** 是否有部件「读不到」（图例显示 --）。只影响角标，不影响挑选状态。 */
     val unknown: Boolean = false,
 ) {
@@ -40,8 +42,8 @@ data class CarPose(
     /** 任一扇门开着。 */
     val anyDoorOpen: Boolean get() = doors.any { it }
 
-    /** 任一扇窗开着。 */
-    val anyWindowOpen: Boolean get() = windows.any { it }
+    /** 任一扇窗或天窗开着。 */
+    val anyWindowOpen: Boolean get() = windows.any { it } || sunroof
 
     /** 与 [other] 姿态相同（[BooleanArray] 不能直接用 data class 的 equals）。 */
     fun sameAs(other: CarPose?): Boolean {
@@ -49,7 +51,8 @@ data class CarPose(
         return doors.contentEquals(other.doors) &&
             windows.contentEquals(other.windows) &&
             trunk == other.trunk &&
-            hood == other.hood
+            hood == other.hood &&
+            sunroof == other.sunroof
     }
 
     override fun toString(): String =

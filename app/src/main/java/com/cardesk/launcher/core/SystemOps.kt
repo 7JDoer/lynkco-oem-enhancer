@@ -199,6 +199,24 @@ object SystemOps {
         return shellOk
     }
 
+    /** 通过 AMS `killApplicationProcess` 安全通知系统守护进程重载（如底栏 RRO 切换后重载 `com.android.systemui`）。 */
+    fun reloadProcessSafely(context: Context, packageName: String): Boolean = runCatching {
+        if (packageName.isBlank()) return false
+        val appCtx = context.applicationContext ?: context
+        val uid = appCtx.packageManager.getApplicationInfo(packageName, 0).uid
+        val amCls = Class.forName("android.app.ActivityManager")
+        val iam = amCls.getMethod("getService").invoke(null) ?: return@runCatching false
+        iam.javaClass.getMethod(
+            "killApplicationProcess",
+            String::class.java,
+            Int::class.javaPrimitiveType,
+        ).invoke(iam, packageName, uid)
+        Logx.i(LogTags.SYS, "已安全重载系统进程", "pkg" to packageName, "uid" to uid)
+        true
+    }.onFailure {
+        Logx.w(LogTags.SYS, "安全重载系统进程失败（重启车机后生效）", it, "pkg" to packageName)
+    }.getOrDefault(false)
+
     /** 下载并安装（更新链）。 */
     fun downloadAndInstall(context: Context, url: String): Boolean {
         if (url.isBlank()) {
@@ -408,7 +426,7 @@ object SystemOps {
     fun reboot(context: Context): Boolean {
         runCatching { Logx.flush(400L) }
         val direct = runCatching {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return@runCatching false
             pm.reboot(null)
             true
         }.getOrDefault(false)
@@ -473,7 +491,7 @@ object SystemOps {
             }.getOrDefault(false)
         }
         val ok = runCatching {
-            if (splitOk) context.startActivity(intent, options!!.toBundle())
+            if (splitOk && options != null) context.startActivity(intent, options.toBundle())
             else context.startActivity(intent)
             true
         }.getOrDefault(false)
@@ -535,29 +553,50 @@ object SystemOps {
 
     /** 安装结果回执。 */
     class InstallResultReceiver : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != ACTION_INSTALL_COMMIT) return
-            val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
-            val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
-            if (status < 0) {
-                // 没有状态码 ≠ 失败：老版本的 PendingIntent 用了 FLAG_IMMUTABLE，
-                // 系统塞进来的 fill-in 被丢掉，回执就只剩一个空壳（见 installApk 的注释）。
-                // 装没装成以「包是否被替换」为准，这里只记日志、不弹失败框。
-                Logx.w(LogTags.SYS, "安装回执：没有状态码（按已提交处理，不提示失败）")
-                return
+        override fun onReceive(context: Context?, intent: Intent?) {
+            runCatching {
+                val ctx = context ?: return
+                val i = intent ?: return
+                if (i.action != ACTION_INSTALL_COMMIT) return
+                val status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+                val message = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
+                if (status < 0) {
+                    Logx.w(LogTags.SYS, "安装回执：没有状态码（按已提交处理，不提示失败）")
+                    return
+                }
+                val ok = status == PackageInstaller.STATUS_SUCCESS
+                val installedPkg = i.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME).orEmpty()
+                val isSelfUpdate = installedPkg == ctx.packageName
+                if (ok) {
+                    Logx.i(LogTags.SYS, "安装回执：成功", "status" to status, "pkg" to installedPkg, "self" to isSelfUpdate)
+                    if (isSelfUpdate) {
+                        runCatching { com.cardesk.launcher.core.update.AppUpdate.purgeStaleUpdateCache(ctx) }
+                        runCatching {
+                            val home = Intent(Intent.ACTION_MAIN).apply {
+                                addCategory(Intent.CATEGORY_HOME)
+                                setPackage(ctx.packageName)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                            ctx.startActivity(home)
+                        }
+                    }
+                } else {
+                    Logx.w(LogTags.SYS, "安装回执：失败", "status" to status, "pkg" to installedPkg, "message" to message)
+                }
+                runCatching {
+                    android.widget.Toast.makeText(
+                        ctx,
+                        if (ok) {
+                            if (isSelfUpdate) "Neon 更新完成" else "安装完成"
+                        } else {
+                            "安装失败：$message"
+                        },
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }.onFailure {
+                Logx.w(LogTags.SYS, "处理安装回执广播异常", it)
             }
-            val ok = status == PackageInstaller.STATUS_SUCCESS
-            // 排障场景：静默安装到底成没成，回执状态码在这里
-            if (ok) {
-                Logx.i(LogTags.SYS, "安装回执：成功", "status" to status)
-            } else {
-                Logx.w(LogTags.SYS, "安装回执：失败", "status" to status, "message" to message)
-            }
-            android.widget.Toast.makeText(
-                context,
-                if (ok) "安装完成" else "安装失败：$message",
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
         }
     }
 }

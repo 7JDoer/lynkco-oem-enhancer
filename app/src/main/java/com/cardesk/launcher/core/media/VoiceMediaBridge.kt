@@ -245,35 +245,46 @@ object VoiceMediaBridge {
     /** 观察者回调（mediacenter Binder 线程）：解析 → 回包 → 投递主线程。 */
     private val observer = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-            return when (code) {
-                1, 2 -> {
-                    data.enforceInterface(DESC_OBS)
-                    val present = data.readInt()
-                    val query = if (present != 0) readQuery(data, code) else null
-                    runCatching {
-                        reply?.writeNoException()
-                        reply?.writeInt(1)
-                    }
-                    if (query != null) {
-                        val isSearch = code == 1
-                        main.post {
-                            val s = sink
-                            if (isSearch) s?.onSearch(query) else s?.onPlay(query)
+            return try {
+                if (code == INTERFACE_TRANSACTION) {
+                    reply?.writeString(DESC_OBS)
+                    return true
+                }
+                when (code) {
+                    1, 2 -> {
+                        data.enforceInterface(DESC_OBS)
+                        val present = data.readInt()
+                        val query = if (present != 0) readQuery(data, code) else null
+                        runCatching {
+                            reply?.writeNoException()
+                            reply?.writeInt(1)
                         }
+                        if (query != null) {
+                            val isSearch = code == 1
+                            main.post {
+                                runCatching {
+                                    val s = sink
+                                    if (isSearch) s?.onSearch(query) else s?.onPlay(query)
+                                }
+                            }
+                        }
+                        true
                     }
-                    true
-                }
-                3 -> {
-                    data.enforceInterface(DESC_OBS)
-                    val cmd = data.readInt()
-                    runCatching {
-                        reply?.writeNoException()
-                        reply?.writeInt(1)
+                    3 -> {
+                        data.enforceInterface(DESC_OBS)
+                        val cmd = data.readInt()
+                        runCatching {
+                            reply?.writeNoException()
+                            reply?.writeInt(1)
+                        }
+                        main.post { runCatching { sink?.onCtrl(cmd) } }
+                        true
                     }
-                    main.post { sink?.onCtrl(cmd) }
-                    true
+                    else -> super.onTransact(code, data, reply, flags)
                 }
-                else -> super.onTransact(code, data, reply, flags)
+            } catch (t: Throwable) {
+                Logx.w(LogTags.MEDIA, "语音媒体桥 observer.onTransact 异常已拦截", t, "code" to code)
+                true
             }
         }
     }
@@ -289,30 +300,40 @@ object VoiceMediaBridge {
      */
     private val collectClient = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-            data.enforceInterface(DESC_CLIENT)
-            if (code == 15) { // onCollect(int type, boolean z)
-                val type = data.readInt()
-                val favorited = data.readInt() != 0
-                runCatching {
-                    reply?.writeNoException()
-                    reply?.writeInt(1)
+            return try {
+                if (code == INTERFACE_TRANSACTION) {
+                    reply?.writeString(DESC_CLIENT)
+                    return true
                 }
-                Logx.i(LogTags.MEDIA, "语音媒体桥：收到收藏回调",
-                    "type" to type, "favorited" to favorited)
-                main.post { sink?.onCollect(favorited) }
-                return true
+                if (code !in 1..26) return super.onTransact(code, data, reply, flags)
+                data.enforceInterface(DESC_CLIENT)
+                if (code == 15) { // onCollect(int type, boolean z)
+                    val type = data.readInt()
+                    val favorited = data.readInt() != 0
+                    runCatching {
+                        reply?.writeNoException()
+                        reply?.writeInt(1)
+                    }
+                    Logx.i(LogTags.MEDIA, "语音媒体桥：收到收藏回调",
+                        "type" to type, "favorited" to favorited)
+                    main.post { runCatching { sink?.onCollect(favorited) } }
+                    return true
+                }
+                runCatching { reply?.writeNoException() }
+                when (code) {
+                    10 -> runCatching { reply?.writeStrongBinder(null) } // getMusicPlaybackInfo
+                    11 -> runCatching { reply?.writeIntArray(IntArray(0)) } // getMediaSourceTypeList
+                    12 -> runCatching { reply?.writeInt(0) } // getCurrentSourceType
+                    13 -> runCatching { reply?.writeLong(0L) } // getCurrentProgress
+                    14 -> runCatching { reply?.writeTypedList(ArrayList<Parcelable>()) } // getPlaylist
+                    25 -> Unit // onMediaCenterFocusChanged(void)
+                    else -> runCatching { reply?.writeInt(0) } // 其余 boolean 型回调回 false
+                }
+                true
+            } catch (t: Throwable) {
+                Logx.w(LogTags.MEDIA, "语音媒体桥 collectClient.onTransact 异常已拦截", t, "code" to code)
+                true
             }
-            runCatching { reply?.writeNoException() }
-            when (code) {
-                10 -> runCatching { reply?.writeStrongBinder(null) } // getMusicPlaybackInfo
-                11 -> runCatching { reply?.writeIntArray(IntArray(0)) } // getMediaSourceTypeList
-                12 -> runCatching { reply?.writeInt(0) } // getCurrentSourceType
-                13 -> runCatching { reply?.writeLong(0L) } // getCurrentProgress
-                14 -> runCatching { reply?.writeTypedList(ArrayList<Parcelable>()) } // getPlaylist
-                25 -> Unit // onMediaCenterFocusChanged(void)
-                else -> runCatching { reply?.writeInt(0) } // 其余 boolean 型回调回 false
-            }
-            return true
         }
     }
 

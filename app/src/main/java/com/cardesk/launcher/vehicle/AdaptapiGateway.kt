@@ -975,11 +975,14 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
     private fun registerConnectWatcher(instance: Any) {
         try {
             val watcherClass = Class.forName(CLS_CONNECT_WATCHER)
-            val handler = java.lang.reflect.InvocationHandler { proxyObj, method, args ->
+            val watcher = com.cardesk.launcher.core.SafeProxy.create(
+                iface = watcherClass,
+                tag = LogTags.VEHICLE,
+                label = "CarDeskConnectWatcher",
+            ) { method, _ ->
                 when (method.name) {
                     "onConnected" -> {
                         carServiceConnected = true
-                        // 服务连上后句柄才可能拿得到，这时再解析一次
                         if (ensureFunction() == null) {
                             lastError = "车机服务已连上，但 getICarFunction() 仍拿不到句柄"
                             Logx.w(LogTags.VEHICLE, "车机服务已连接但拿不到句柄", "channel" to id, "reason" to lastError)
@@ -992,21 +995,13 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
                         Logx.w(LogTags.VEHICLE, "车机服务断开", "channel" to id)
                         null
                     }
-                    "hashCode" -> System.identityHashCode(proxyObj)
-                    "equals" -> (args?.firstOrNull() === proxyObj)
-                    "toString" -> "CarDeskConnectWatcher"
                     else -> null
                 }
             }
-            val watcher = Proxy.newProxyInstance(watcherClass.classLoader, arrayOf(watcherClass), handler)
             instance.javaClass.getMethod("registerConnectWatcher", watcherClass).invoke(instance, watcher)
             Logx.d(LogTags.VEHICLE, "注册连接监听成功", "channel" to id)
         } catch (t: Throwable) {
-            // 里，若 Car.create() 返回的对象不是 IConnectable，直接当作已连接
-            // ——这里同样处理，
-            // 否则连接状态会永远停在「未连接」，让用户误以为车控没生效。
             carServiceConnected = true
-            // 排障场景：这条降级会让「服务到底连上没有」变得不可知，必须留痕。
             Logx.w(
                 LogTags.VEHICLE,
                 "注册连接监听失败（按已连接处理）",
@@ -1023,13 +1018,16 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
         if (watcherRegistered) return
         try {
             val watcherClass = Class.forName(CLS_WATCHER)
-            val handler = java.lang.reflect.InvocationHandler { proxyObj, method, args ->
+            val watcher = com.cardesk.launcher.core.SafeProxy.create(
+                iface = watcherClass,
+                tag = LogTags.VEHICLE,
+                label = "CarDeskFunctionValueWatcher",
+            ) { method, args ->
                 when (method.name) {
                     "onFunctionValueChanged" -> {
                         val func = args?.getOrNull(0) as? Int ?: -1
                         val zone = args?.getOrNull(1) as? Int ?: 0
                         val value = args?.getOrNull(2) as? Int ?: 0
-                        // **落盘按功能号节流**（Logcat 仍然全量）。
                         Logx.dThrottled(
                             LogTags.VEHICLE,
                             "vehicle-cb-$func",
@@ -1040,7 +1038,7 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
                             "zone" to zone,
                             "value" to value,
                         )
-                        listeners.forEach { it(func, zone, value) }
+                        listeners.forEach { l -> runCatching { l(func, zone, value) } }
                         null
                     }
                     "onCustomizeFunctionValueChanged" -> {
@@ -1048,25 +1046,22 @@ class AdaptapiGateway(private val context: Context) : VehicleGateway {
                         val zone = args?.getOrNull(1) as? Int ?: 0
                         val value = args?.getOrNull(2) as? Float ?: 0f
                         if (func == HvacIds.TEMP) {
+                            val raw = HvacCodec.tempRaw(value)
                             Logx.d(
                                 LogTags.VEHICLE,
                                 "属性变化回调（温度）",
                                 "func" to VehicleLog.hex(HvacIds.TEMP),
                                 "zone" to zone,
                                 "celsius" to value,
-                                "raw" to HvacCodec.tempRaw(value),
+                                "raw" to raw,
                             )
-                            listeners.forEach { it(HvacIds.TEMP, zone, HvacCodec.tempRaw(value)) }
+                            listeners.forEach { l -> runCatching { l(HvacIds.TEMP, zone, raw) } }
                         }
                         null
                     }
-                    "hashCode" -> System.identityHashCode(proxyObj)
-                    "equals" -> (args?.firstOrNull() === proxyObj)
-                    "toString" -> "CarDeskFunctionValueWatcher"
                     else -> null
                 }
             }
-            val watcher = Proxy.newProxyInstance(watcherClass.classLoader, arrayOf(watcherClass), handler)
             f.javaClass.getMethod("registerFunctionValueWatcher", watcherClass).invoke(f, watcher)
             watcherRegistered = true
             // 排障场景：注册失败时车机侧变化永远回不来（表现为 UI 不刷新），

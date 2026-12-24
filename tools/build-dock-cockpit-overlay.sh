@@ -9,7 +9,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$REPO_DIR/.." && pwd)"
 
 TOOLCHAIN="${CARDESK_TOOLCHAIN:-$ROOT_DIR/toolchain}"
-export JAVA_HOME="${JAVA_HOME:-$TOOLCHAIN/jdk-17.0.20.1+1/Contents/Home}"
+export JAVA_HOME="${JAVA_HOME:-$TOOLCHAIN/jdk-17/Contents/Home}"
 ANDROID_JAR="${ANDROID_HOME:-$TOOLCHAIN/sdk}/platforms/android-29/android.jar"
 BUILD_TOOLS="${ANDROID_HOME:-$TOOLCHAIN/sdk}/build-tools/34.0.0"
 

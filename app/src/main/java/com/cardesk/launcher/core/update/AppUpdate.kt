@@ -45,50 +45,11 @@ object AppUpdate {
     /** 更新源域名（由 `targets/<target>.env` 的 `OEM_UPDATE_HOST` 注入，默认 `ota.jdoer.com`）。 */
     val R2_HOST: String = BuildConfig.OEM_UPDATE_HOST.trim().ifEmpty { "ota.jdoer.com" }
 
-    /** 更新清单的路径（R2 对象 key，按车型 target 隔离，默认 `oem-enhancer/latest.json`）。 */
+    /** 唯一正式版更新清单路径（按车型 target 隔离，默认 `oem-enhancer/e03/latest.json`）。 */
     val MANIFEST_PATH: String = "${BuildConfig.OEM_UPDATE_PREFIX.trim('/').ifEmpty { "oem-enhancer" }}/latest.json"
 
-    /** 正式版更新清单的完整地址（App 每次「检查更新」就拉这一个文件）。 */
+    /** 唯一正式版更新清单完整 HTTPS 地址。 */
     val MANIFEST_URL: String = "https://$R2_HOST/$MANIFEST_PATH"
-
-    // ------------------------------------------------------------------ 更新通道
-
-    /**
-     * 更新通道：**正式版**（`stable`）。
-     *
-     * 更新分两条通道，用户可以在「设置 → 在线更新 → 更新渠道」里选：
-     * - 正式版：只发**验证过的稳定包**（`cardesk/latest.json`）；
-     * - 开发版：`-preview` 包，功能更新更早、可能不稳（`cardesk/preview/latest.json`）。
-     *
-     * 两条通道各自一份清单、各自一套安装包，互不干扰 ——
-     * 选正式版的用户不会被开发版弹窗打扰，反之亦然。
-     */
-    const val CHANNEL_STABLE = "stable"
-
-    /** 更新通道：**开发版**（`preview`）。 */
-    const val CHANNEL_PREVIEW = "preview"
-
-    /** 开发版更新清单的路径（R2 对象 key，按车型 target 隔离，默认 `oem-enhancer/preview/latest.json`）。 */
-    val MANIFEST_PATH_PREVIEW: String = "${BuildConfig.OEM_UPDATE_PREFIX.trim('/').ifEmpty { "oem-enhancer" }}/preview/latest.json"
-
-    /** 把任意输入归一成已知通道（空/未知一律当正式版，别让脏数据把用户带到开发版）。 */
-    fun normalizeChannel(raw: String?): String =
-        if (raw?.trim()?.equals(CHANNEL_PREVIEW, ignoreCase = true) == true) {
-            CHANNEL_PREVIEW
-        } else {
-            CHANNEL_STABLE
-        }
-
-    /** 通道的中文名（设置页 / 更新弹窗展示用）。 */
-    fun channelLabel(raw: String?): String =
-        if (normalizeChannel(raw) == CHANNEL_PREVIEW) "开发版" else "正式版"
-
-    /** 通道对应的清单路径（R2 对象 key）。 */
-    fun manifestPath(raw: String?): String =
-        if (normalizeChannel(raw) == CHANNEL_PREVIEW) MANIFEST_PATH_PREVIEW else MANIFEST_PATH
-
-    /** 通道对应的清单完整地址。 */
-    fun manifestUrl(raw: String?): String = "https://$R2_HOST/${manifestPath(raw)}"
 
     /** 域名根（清单里写相对地址时按它拼开）。 */
     val R2_ROOT_URL: String = "https://$R2_HOST/"
@@ -110,17 +71,10 @@ object AppUpdate {
         /** 已是最新。 */
         data class UpToDate(val current: String, val latestVersion: String) : CheckResult
 
-        /**
-         * 可以更新。
-         *
-         * @param branchSwitch true = 这次不是「比版本号更大」，而是**跨通道**换包
-         *   （装着开发版、选的正式版，或反过来）。两条通道各自递增版本号，
-         *   互相之间的大小关系没有意义，所以这种情形直接给可更新，不比较。
-         */
+        /** 可以更新。 */
         data class Available(
             val release: R2Release,
             val current: String,
-            val branchSwitch: Boolean = false,
         ) : CheckResult
 
         /** 没查到（网络不通 / 清单取不到 / 返回体看不懂）。 */
@@ -156,44 +110,7 @@ object AppUpdate {
         if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
     }.getOrDefault(0L)
 
-    /**
-     * 从一个包的 `versionName` 判断它属于哪条通道（纯函数，便于单测）。
-     *
-     * 约定：开发版包的版本号带 `-preview` 后缀（`1.0.1230-preview`），
-     * 正式版是 `1.0.1219-system` 这种（没有 `-preview`）。后缀由打包脚本写死，
-     * 所以判定**只看后缀**，不猜别的。
-     *
-     * @param name `versionName`；读不到时传 `?` 之类也没关系 —— 一律当正式版。
-     */
-    fun channelOfVersionName(name: String): String =
-        if (name.contains("-preview", ignoreCase = true)) CHANNEL_PREVIEW else CHANNEL_STABLE
-
-    /** 当前装着的包属于哪条通道。 */
-    fun installedChannel(context: Context): String = channelOfVersionName(currentVersionName(context))
-
-    /**
-     * 选中的通道和已装包的通道是不是**跨分支**（纯函数）。
-     *
-     * 跨分支时不能拿版本号比大小：开发版可能已经到 4326，正式版还停在 4315，
-     * 「4326 > 4315」只说明开发版发得早，不说明正式版是旧的。
-     */
-    fun isBranchSwitch(targetChannel: String, installed: String): Boolean =
-        normalizeChannel(targetChannel) != normalizeChannel(installed)
-
-    /**
-     * 这个远端版本要不要摆到用户面前（纯函数，单测直接覆盖决策本身）。
-     *
-     * - 跨分支：**直接可更新**（用户明确切换了更新源，要的就是「换上那一支的包」）；
-     * - 同分支：按 [isNewer] 的常规规则比版本号。
-     */
-    fun shouldOffer(
-        remote: R2Release,
-        localName: String,
-        localCode: Long,
-        branchSwitch: Boolean,
-    ): Boolean = branchSwitch || isNewer(remote, localName, localCode)
-
-    /** 版本展示串：`2.0.6-preview（4392 · 820A）`。 */
+    /** 版本展示串：`2.2.0（4440 · E03）`。 */
     fun versionLabel(context: Context): String {
         val name = currentVersionName(context)
         val code = currentVersionCode(context)
@@ -221,17 +138,15 @@ object AppUpdate {
     // ------------------------------------------------------------------ 查询
 
     /**
-     * 拉 R2 上的最新版本清单（阻塞）。
+     * 拉取唯一正式版更新清单（阻塞）。
      *
      * @return 解析好的清单；**网络失败抛 IOException**，清单结构不对返回 null。
      */
     fun fetchRelease(
         context: Context,
-        channel: String = CHANNEL_STABLE,
         timeoutMs: Int = 10_000,
     ): R2Release? {
-        val url = manifestUrl(channel)
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = URL(MANIFEST_URL).openConnection() as HttpURLConnection
         conn.connectTimeout = timeoutMs
         conn.readTimeout = timeoutMs
         conn.instanceFollowRedirects = true
@@ -248,64 +163,46 @@ object AppUpdate {
     }
 
     /**
-     * 检查有没有新版本（阻塞）。
-     *
-     * 清单里只放**一个**最新版本，所以这里不需要「挑最新」那一步；
-     * 跟本地比的时候优先比 `versionCode`，清单没给才退回比版本号字符串。
-     *
-     * @param allowBranchSwitch 是否把「跨通道」也算作可更新。用户手动检查更新时为 true：
-     *   刚在设置里把更新源从开发版切到正式版，此时 4326-preview → 4315-system 的
-     *   versionCode 是**变小**的，按常规规则会判成「已是最新」，用户就切不过去。
-     *   启动自动检测保持 false（否则每次开机都提示「可切换到另一条通道」）。
+     * 检查单通道正式版是否有新版本（阻塞，优先比较单调递增的 `versionCode`）。
      */
-    fun check(
-        context: Context,
-        channel: String = CHANNEL_STABLE,
-        allowBranchSwitch: Boolean = false,
-    ): CheckResult {
-        val ch = normalizeChannel(channel)
-        val url = manifestUrl(ch)
-        val label = channelLabel(ch)
+    fun check(context: Context): CheckResult {
+        val url = MANIFEST_URL
         val current = currentVersionName(context)
         val currentCode = currentVersionCode(context)
-        val installed = installedChannel(context)
-        val branchSwitch = allowBranchSwitch && isBranchSwitch(ch, installed)
         return try {
-            val release = fetchRelease(context, ch)
+            val release = fetchRelease(context)
             if (release == null) {
-                Logx.w(LogTags.SETTING, "检查更新：清单读不懂", "url" to url, "channel" to ch)
+                Logx.w(LogTags.SETTING, "检查更新：清单读不懂", "url" to url)
                 return CheckResult.Failed("更新清单读不懂（格式不对）")
             }
             val targetReject = manifestTargetRejection(release.target, currentTarget())
             if (targetReject != null) {
                 Logx.w(
                     LogTags.SETTING, "检查更新拦截：机型不匹配",
-                    "url" to url, "channel" to ch,
+                    "url" to url,
                     "ownTarget" to currentTarget(), "remoteTarget" to release.target.ifEmpty { "<missing>" },
                 )
                 return CheckResult.Failed(targetReject)
             }
-            if (shouldOffer(release, current, currentCode, branchSwitch)) {
+            if (isNewer(release, current, currentCode)) {
                 Logx.i(
                     LogTags.SETTING,
-                    if (branchSwitch) "检查更新：跨通道，可直接切换" else "检查更新：有新版本",
-                    "channel" to label, "installed" to channelLabel(installed),
+                    "检查更新：有新版本",
                     "current" to current, "latest" to release.version,
                     "latestCode" to release.versionCode,
                     "apk" to (release.apk?.name ?: ""),
                 )
-                CheckResult.Available(release, current, branchSwitch)
+                CheckResult.Available(release, current)
             } else {
                 Logx.i(
                     LogTags.SETTING, "检查更新：已是最新",
-                    "channel" to label, "installed" to channelLabel(installed),
                     "current" to current, "latest" to release.version,
                     "latestCode" to release.versionCode,
                 )
                 CheckResult.UpToDate(current, release.version)
             }
         } catch (t: Throwable) {
-            Logx.w(LogTags.SETTING, "检查更新失败", t, "url" to url, "channel" to ch)
+            Logx.w(LogTags.SETTING, "检查更新失败", t, "url" to url)
             CheckResult.Failed(t.message ?: "网络异常")
         }
     }
@@ -357,10 +254,11 @@ object AppUpdate {
             return null
         }
         val sha = apk.sha256.trim().lowercase(java.util.Locale.ROOT)
-        if (!com.cardesk.launcher.core.apkstore.ApkStore.isValidSha256Hex(sha)) {
+        if (!isValidSha256Hex(sha)) {
             Logx.w(LogTags.SETTING, "更新下载失败：清单缺少有效的 64 位十六进制 SHA-256 摘要", "version" to release.version)
             return null
         }
+        purgeStaleUpdateCache(context)
         val file = File(context.cacheDir, "cardesk-update-${release.version}.apk")
         val result = FileDownload.download(
             url = rawUrl,
@@ -387,15 +285,18 @@ object AppUpdate {
 
     // ------------------------------------------------------------------ 安装
 
+    internal fun isValidSha256Hex(raw: String): Boolean {
+        val s = raw.trim()
+        return s.length == 64 && s.all { ch ->
+            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+        }
+    }
+
     /**
-     * 安装**本项目的更新包**。
+     * 安装**本项目的更新包**（强制校验包名必须与本机一致，仅允许自更新）。
      *
      * 先走**静默安装**（system 变体有 `INSTALL_PACKAGES`，装完直接生效）；
-     * 静默不行就退到**系统安装器**（普通安装包唯一能走的路）。
-     *
-     * 这条路**只装 CarDesk 自己**：清单是外部数据，被它带偏就会拿别的包
-     * 去覆盖本应用，所以这里强制「包名必须是本机包名」。
-     * 装**别人**的包请用 [installExternal] —— 云端应用库走那条。
+     * 静默不行就退到**系统安装器**。
      *
      * @param allowDowngrade 允许装版本号更小的包。只在**跨更新通道切换**时为 true：
      *   两条通道各自递增版本号，切到另一条时目标包的 versionCode 可能更小，
@@ -403,28 +304,6 @@ object AppUpdate {
      */
     fun install(context: Context, apk: File, allowDowngrade: Boolean = false): InstallResult =
         install(context, apk, allowDowngrade, requireOwnPackage = true)
-
-    /**
-     * 安装**任意一个 APK**（云端应用库用）。
-     *
-     * 与 [install] 的唯一区别：**不做「包名必须是本机包名」这道判断**。
-     *
-     * ## 为什么必须分开
-     *
-     * 云端应用装的是导航、音乐这类**别的 App**，包名当然不是 CarDesk。
-     * 早先 [com.cardesk.launcher.core.apkstore.ApkStore] 图省事直接复用了
-     * [install]，这道为「自更新」加上的包名判断就被一起继承了 ——
-     * 结果是下载 100%、长度和 SHA-256 全对，却在安装这一步被拦下，
-     * 弹窗统一报「安装包签名或包名校验失败」：看着像下载坏了，其实是装错门。
-     *
-     * 通用链路该管的是「怎么装」（静默 → 系统安装器），
-     * 「这个包该不该装」是业务判断，留在各自的调用方。
-     *
-     * 仍然保留一道**文件本身**的检查：解不出包名说明不是有效 APK（残包 / 下成了网页），
-     * 这种情况直接给「无法解析」，不要拿它去试装。
-     */
-    fun installExternal(context: Context, apk: File, allowDowngrade: Boolean = false): InstallResult =
-        install(context, apk, allowDowngrade, requireOwnPackage = false)
 
     private fun install(
         context: Context,
@@ -454,6 +333,9 @@ object AppUpdate {
                 "path" to apk.absolutePath,
             )
             return InstallResult.Fail(rejection)
+        }
+        if (requireOwnPackage) {
+            runCatching { com.cardesk.launcher.oem.OemCardEnhancer.prepareForSelfUpdate() }
         }
         if (SystemOps.installApk(context, apk, allowDowngrade)) return InstallResult.Silent
         // —— 回退：把 APK 放进公共目录，再叫系统安装器 ——
@@ -584,6 +466,24 @@ object AppUpdate {
         }.getOrElse {
             Logx.w(LogTags.SETTING, "拉起系统安装器失败", it, "location" to published.location)
             false
+        }
+    }
+
+    /** 清理 `cacheDir` 内已下载/已安装完毕的历史 OTA 临时包（`cardesk-update*.apk` 及 `.part`），防止长期升级堆积占用缓存分区。 */
+    fun purgeStaleUpdateCache(context: Context) {
+        runCatching {
+            val dir = context.cacheDir ?: return
+            var freed = 0L
+            dir.listFiles()?.forEach { f ->
+                val name = f.name
+                if (name.startsWith("cardesk-update") && (name.endsWith(".apk") || name.endsWith(".part"))) {
+                    val len = f.length()
+                    if (f.delete()) freed += len
+                }
+            }
+            if (freed > 0L) {
+                Logx.i(LogTags.SETTING, "已清理历史 OTA 更新缓存包", "freedBytes" to freed)
+            }
         }
     }
 

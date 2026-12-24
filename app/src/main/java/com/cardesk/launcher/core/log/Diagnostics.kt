@@ -277,16 +277,7 @@ object Diagnostics {
             null
         }
         val logcatXiaoka = if (includeLogcat) {
-            captureLogcatBounded(
-                listOf(
-                    "logcat", "-d", "-v", "threadtime", "-s",
-                    "XiaokaAI.Hub:V", "XiaokaAI.LLM:V", "XiaokaAI.TTS:V", "XiaokaAI.Bridge:V",
-                    "XiaokaAI.ASR:V", "XiaokaAI.Config:V", "XiaokaAI.Panel:V", "XiaokaAI.WebCfg:V",
-                    "XiaokaAI.Vault:V", "XKTtsPlay:I", "XKTtsHandler:I", "XKFlowWindowManager:I",
-                    "EasServiceManager:I",
-                ),
-                LOGCAT_XIAOKA_MAX_BYTES,
-            )
+            captureXiaokaDiagnostics(app)
         } else {
             null
         }
@@ -330,6 +321,69 @@ object Diagnostics {
             bytes = cacheZip.length(),
             includedLogcat = hasLogcat,
         )
+    }
+
+    /**
+     * 采集小咔 AI 专项诊断日志：
+     * 1. 优先通过受 `WRITE_SECURE_SETTINGS` 保护的有序广播向 `com.ecarx.xiaokagui` 拉取其私有持久化飞行日志
+     *    （`voice-trace.log`，避免 E03 系统 logcat 主缓冲区 60 秒被高频车控信号冲刷覆盖）；
+     * 2. 同时拼接当前系统 logcat 中的 `XiaokaAI.*` 与原厂语音关键标签快照。
+     */
+    private fun captureXiaokaDiagnostics(app: Context): ByteArray? {
+        val sb = StringBuilder()
+        val flightTrace = queryXiaokaFlightTrace(app)
+        if (!flightTrace.isNullOrBlank()) {
+            sb.append("==== XiaoKa AI Persistent Flight Recorder (voice-trace.log) ====\n")
+            sb.append(flightTrace.trimEnd()).append("\n\n")
+        }
+        val liveLogcat = captureLogcatBounded(
+            listOf(
+                "logcat", "-d", "-v", "threadtime", "-s",
+                "XiaokaAI.Hub:V", "XiaokaAI.LLM:V", "XiaokaAI.TTS:V", "XiaokaAI.Bridge:V",
+                "XiaokaAI.ASR:V", "XiaokaAI.Config:V", "XiaokaAI.Panel:V", "XiaokaAI.WebCfg:V",
+                "XiaokaAI.Vault:V", "XKTtsPlay:I", "XKTtsHandler:I", "XKFlowWindowManager:I",
+                "EasServiceManager:I",
+            ),
+            LOGCAT_XIAOKA_MAX_BYTES,
+        )
+        if (liveLogcat != null && liveLogcat.isNotEmpty()) {
+            sb.append("==== Live System Logcat (XiaokaAI / VR) ====\n")
+            sb.append(String(liveLogcat, Charsets.UTF_8))
+        }
+        return if (sb.isEmpty()) null else sb.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    private fun queryXiaokaFlightTrace(app: Context): String? {
+        return runCatching {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val holder = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val intent = android.content.Intent("com.cardesk.xiaoka.AI_CMD").apply {
+                setPackage("com.ecarx.xiaokagui")
+                putExtra("op", "dump_log")
+            }
+            val bgThread = android.os.HandlerThread("xiaoka-diag-dump").apply { start() }
+            try {
+                val bgHandler = android.os.Handler(bgThread.looper)
+                app.sendOrderedBroadcast(
+                    intent,
+                    "android.permission.WRITE_SECURE_SETTINGS",
+                    object : android.content.BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: android.content.Intent?) {
+                            holder.set(resultData)
+                            latch.countDown()
+                        }
+                    },
+                    bgHandler,
+                    android.app.Activity.RESULT_CANCELED,
+                    null,
+                    null,
+                )
+                latch.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } finally {
+                bgThread.quitSafely()
+            }
+            holder.get()
+        }.getOrNull()
     }
 
     /**
@@ -737,26 +791,6 @@ object Diagnostics {
         sb.append("\n---- 通知使用权 ----\n")
         runCatching { sb.append(StatusSnapshot.notificationLine(app)).append('\n') }
             .onFailure { sb.append("通知使用权读取失败: ").append(it.message).append('\n') }
-
-        // 全局 Dock 与底部遮挡：
-        // 「网易云/汽水音乐打开后底部被 Dock 盖住」这件事以前说不清 ——
-        // 覆盖包 enabled 不等于 framework-res 真改了导航栏高度（假阳性），
-        // 诊断页也没有任何 Dock 占位信息。这一段把两件事都测出来：
-        // ① 系统导航栏**实测**高度（预留区通没通的真值）；
-        // ② dumpsys window 的窗口帧（前台 App 是不是铺满到了底）。
-        sb.append("\n---- 全局 Dock 与底部遮挡（第159轮）----\n")
-        runCatching {
-            sb.append(com.cardesk.launcher.core.dock.DockBottomProbe.diagnosticsText(app)).append('\n')
-        }.onFailure { sb.append("底部遮挡探测失败: ").append(it.message).append('\n') }
-
-        // 定位状态：真机上「天气一直获取中」的原因有好几种
-        // （AppOps 没打开 / 全局位置开关关着 / provider 没数据 / 不是 system app），
-        // 之前只能翻几百行日志猜。这里直接给一行结论。
-        // 导航数据源：巡航红绿灯收不到时，先分清「高德没发」还是「我们没解」。
-        sb.append("\n---- 导航数据源 ----\n")
-        runCatching {
-            sb.append(com.cardesk.launcher.core.nav.AmapGuideStats.describe(app)).append('\n')
-        }.onFailure { sb.append("导航数据源状态读取失败: ").append(it.message).append('\n') }
 
         sb.append("\n---- 定位状态 ----\n")
         runCatching { sb.append(com.cardesk.launcher.core.Permissions.describeLocationState(app)).append('\n') }

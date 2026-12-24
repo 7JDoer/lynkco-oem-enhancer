@@ -443,7 +443,12 @@ private fun isHanCodePoint(cp: Int): Boolean = when {
  * -用 MMKV 存缓存，我们用 SharedPreferences（项目不引入第三方库）。
  * - `deliver` 的陈旧判定发生在后台线程；我们在投递到主线程前再校验一次代次。
  */
-class WeatherDesk(context: Context, listener: Listener) {
+class WeatherDesk(
+    context: Context,
+    listener: Listener,
+    /** 极简温度+天气模式：跳过空气质量与海外城市/区县反查请求，仅获取温度与天气现象。 */
+    private val lightweightSkyOnly: Boolean = false,
+) {
 
     /** 天气回调（`WeatherDesk.Listener`）。 */
     interface Listener {
@@ -511,6 +516,9 @@ class WeatherDesk(context: Context, listener: Listener) {
 
     /** 正在等待的单次定位监听（避免重复订阅）。 */
     private var fixListener: LocationListener? = null
+
+    /** 单次定位等待超时任务（独立引用，避免上一轮残留定时器误杀新一轮订阅）。 */
+    private val fixTimeoutRunnable = Runnable { stopFixRequest() }
 
     /**
      * 4 秒兜底定时器（`WeatherDesk.networkFallback` +）。
@@ -652,12 +660,14 @@ class WeatherDesk(context: Context, listener: Listener) {
             "providers" to subscribed.joinToString(","),
             "all" to providers.joinToString(","),
         )
-        // 兜底：30 秒还没等到 fix 就退订，等下一轮 30 分钟刷新再说
-        main.postDelayed({ stopFixRequest() }, FIX_TIMEOUT_MS)
+        // 兜底：30 秒还没等到 fix 就退订，交由前台重试或下一轮刷新继续探测
+        main.removeCallbacks(fixTimeoutRunnable)
+        main.postDelayed(fixTimeoutRunnable, FIX_TIMEOUT_MS)
     }
 
     /** 退订一次性的定位监听。 */
     private fun stopFixRequest() {
+        main.removeCallbacks(fixTimeoutRunnable)
         val listener = fixListener ?: return
         fixListener = null
         runCatching {
@@ -1160,6 +1170,10 @@ class WeatherDesk(context: Context, listener: Listener) {
         }
         val gen = generation.get()
         for (raw in raws) {
+            if (lightweightSkyOnly) {
+                deliver(gen, raw.city ?: knownCityOrNull().orEmpty(), "", raw.sky, raw.temp, "car")
+                continue
+            }
             var city = raw.city
             // 区县先看高德给的（不联网、最快）
             var district = knownDistrictOrNull().orEmpty()
@@ -1192,6 +1206,10 @@ class WeatherDesk(context: Context, listener: Listener) {
     private fun startNetworkFallback() {
         if (!fallbackStarted.compareAndSet(false, true)) return
         val delivered = deliveredGen.get() == generation.get()
+        if (lightweightSkyOnly && delivered) {
+            Logx.d(LogTags.WEATHER, "车机天气已就绪（极简模式），跳过网络回落")
+            return
+        }
         val cachedCity = sp.getString(WEATHER_KEY_CITY, "") ?: ""
         if (delivered && !isWeakCity(cachedCity)) {
             Logx.d(LogTags.WEATHER, "已有可用天气缓存，跳过网络回落")
@@ -1230,6 +1248,15 @@ class WeatherDesk(context: Context, listener: Listener) {
             //
             // 反查要联网，车机上公网可能不通；这时**已知城市**（高德给的）顶上，
             // 免得天气出来了城市名却是空的。
+            if (lightweightSkyOnly) {
+                val now = parseCurrentWeather(http(forecastUrl(lat, lon)))
+                if (now == null) {
+                    Logx.w(LogTags.WEATHER, "网络天气解析失败")
+                    return
+                }
+                deliver(generation.get(), knownCityOrNull().orEmpty(), "", now.sky, now.temp, "network")
+                return
+            }
             val place = reversePlaceWithRetry(lat, lon)
             val city = if (!isWeakCity(place.city)) {
                 place.city
@@ -1646,10 +1673,10 @@ class WeatherDesk(context: Context, listener: Listener) {
         /**
          * **持久化定位**的最长复用时长（毫秒）。
          *
-         * 天气是城市级的：一次旧位置（哪怕是几小时前的）也比完全查不到天气强。
-         * 6 小时 —— 覆盖「停车过夜 / 长时间地库」这类场景。
+         * 天气是城市级的：地库过夜或周末停放（12~168 小时）尚未收到卫星信号时，
+         * 复用上次驻车经纬度可在冷启动首秒立刻拉取当前城市实时气温与天气；驶出地库拿到新 GPS 后自动覆盖。
          */
-        const val PERSISTED_FIX_MAX_AGE_MS = 6 * 60 * 60 * 1000L
+        const val PERSISTED_FIX_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000L
 
         /** 伪 provider 名（持久化的上次定位不是系统 provider，标出来便于日志区分）。 */
         const val PERSISTED_FIX_PROVIDER = "persisted-fix"

@@ -83,16 +83,27 @@ class ArtworkProvider : ContentProvider() {
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         if (mode != "r") throw FileNotFoundException("只读: $uri")
         val ctx = context ?: throw FileNotFoundException("没有上下文")
-        val file = fileFor(ctx, keyOf(uri)) ?: throw FileNotFoundException("路径不对: $uri")
+        val file = try {
+            fileFor(ctx, keyOf(uri))
+        } catch (_: Throwable) {
+            null
+        } ?: throw FileNotFoundException("路径不对: $uri")
         if (!file.exists()) throw FileNotFoundException("封面还没写出来: $uri")
-        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        return try {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        } catch (e: FileNotFoundException) {
+            throw e
+        } catch (t: Throwable) {
+            throw FileNotFoundException("读取封面失败: ${t.message}")
+        }
     }
 
     override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor? {
+        if (mode != "r") return null
         val ctx = context ?: return null
-        val file = fileFor(ctx, keyOf(uri)) ?: return null
-        if (!file.exists()) return null
         return runCatching {
+            val file = fileFor(ctx, keyOf(uri)) ?: return null
+            if (!file.exists()) return null
             AssetFileDescriptor(
                 ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
                 0,
@@ -101,9 +112,6 @@ class ArtworkProvider : ContentProvider() {
         }.getOrNull()
     }
 
-    /** 文件还没写出来时的标准答复（调用方按「这张图暂时没有」处理）。 */
-    private fun missing(uri: Uri): FileNotFoundException = FileNotFoundException("封面不存在: $uri")
-
     /** 有些图片加载器会先 `query` 一下尺寸；给它一个带 SIZE 的游标，省得对方报错。 */
     override fun query(
         uri: Uri,
@@ -111,7 +119,7 @@ class ArtworkProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?,
         sortOrder: String?,
-    ): Cursor? {
+    ): Cursor? = runCatching {
         val ctx = context ?: return null
         val file = fileFor(ctx, keyOf(uri)) ?: return null
         if (!file.exists()) return null
@@ -123,10 +131,8 @@ class ArtworkProvider : ContentProvider() {
                 else -> null
             }
         }.toTypedArray()
-        val cursor = MatrixCursor(cols, 1)
-        cursor.addRow(values)
-        return cursor
-    }
+        MatrixCursor(cols, 1).apply { addRow(values) }
+    }.getOrNull()
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
 

@@ -97,4 +97,38 @@ class E03ClusterSignalsTest {
         assertNotNull(shortRes)
         assertEquals(10.0, shortRes!!.avgL100, 0.05)
     }
+
+    @Test
+    fun `reconstructE03ClusterTripFuel reproduces 8_0 L per 100km on 28_1km 62_8min evening commute`() {
+        // 2026-12-23 20:11 实车全程数据：tripKm = 28.1, duration = 62.8 min (3768s), ITripData 行驶燃油 = 1.91 L, 仪表盘表显 ø 8.0 l/100km
+        // 28.0km 已入桶行驶燃油 ≈ 2.08 L (7.43 L/100km)，叠加 62.8 分钟低均速驻车怠速补偿后应精确对齐 8.0 L/100km
+        val stats100 = FloatArray(20).apply {
+            this[0] = 8.90f
+            this[1] = 7.80f
+            this[2] = 6.60f
+            this[3] = 6.90f
+            this[4] = 7.10f
+        }
+        val stats10 = FloatArray(20).apply {
+            for (i in 0 until 14) this[i] = 7.0f
+            // 尾部 6 个余数桶 (25.0 -> 28.0 km)
+            this[14] = 7.20f
+            this[15] = 7.40f
+            this[16] = 7.30f
+            this[17] = 7.10f
+            this[18] = 7.20f
+            this[19] = 7.20f
+        }
+        val res = CarSignalMath.reconstructE03ClusterTripFuel(
+            tripKm = 28.1,
+            tripDurationSec = 3768,
+            stats10Buckets = stats10,
+            stats10Count = 56,
+            stats100Buckets = stats100,
+            stats100Count = 5,
+            fallbackTripAvgL100 = 7.15,
+        )
+        assertNotNull(res)
+        assertEquals(8.0, Math.round(res!!.avgL100 * 10.0) / 10.0, 0.01)
+    }
 }

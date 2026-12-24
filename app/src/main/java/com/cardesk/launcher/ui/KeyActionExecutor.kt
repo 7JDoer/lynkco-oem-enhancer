@@ -81,45 +81,48 @@ class KeyActionExecutor(
      * 同一时刻只有一个键会被按住 ⇒ 一个定时器够用。
      */
     private val longRunnable = Runnable {
-        val code = pendingLongKey
-        pendingLongKey = 0
-        if (code == 0) return@Runnable
-        val detector = detectorOf(code) ?: return@Runnable
-        if (detector.onLongTimeout(SystemClock.uptimeMillis()) == KeyGesture.Gesture.LONG) {
-            onLong(code)
+        runCatching {
+            val code = pendingLongKey
+            pendingLongKey = 0
+            if (code == 0) return@Runnable
+            val detector = detectorOf(code) ?: return@Runnable
+            if (detector.onLongTimeout(SystemClock.uptimeMillis()) == KeyGesture.Gesture.LONG) {
+                onLong(code)
+            }
+        }.onFailure {
+            Logx.w(LogTags.KEYS, "按键增强：长按定时器执行异常", it)
         }
     }
 
     /** 单击定时器（双击窗口到期后触发）。 */
     private val singleRunnable = Runnable {
-        if (voiceDetector.onSingleTimeout() == KeyGesture.Gesture.SINGLE) {
-            executeOrOemVoice(KeyActionResolver.voice(prefs, KeyActionResolver.VoiceSlot.CLICK), "语音键单击")
+        runCatching {
+            if (voiceDetector.onSingleTimeout() == KeyGesture.Gesture.SINGLE) {
+                executeOrOemVoice(KeyActionResolver.voice(prefs, KeyActionResolver.VoiceSlot.CLICK), "语音键单击")
+            }
+        }.onFailure {
+            Logx.w(LogTags.KEYS, "按键增强：单击定时器执行异常", it)
         }
     }
 
     private fun detectorOf(keyCode: Int): KeyGesture.Detector? =
         if (KeyActionResolver.isVoiceKey(keyCode)) voiceDetector else null
 
-    // ------------------------------------------------------------ 方控广播通路
-    //
-    // 车机把方向盘按键做成**有序广播**，而不是 KeyEvent
-    // （协议见 `core/OemKeyProtocol`）。车上用户在导航/音乐里按方控时，
-    // 桌面收不到 KeyEvent，只有这条广播通路能拿到键。
-    //
-    // 广播只给「单击 / 长按」两种事件（没有按下/抬起），所以双击要在这条
-    // 通路上自己合成 —— 由 [oemDetector] 负责。
-
     /** 方控广播的手势机。 */
     private val oemDetector = OemKeyGesture.Detector()
 
     /** 方控广播上「挂起的单击」结算定时器。 */
     private val oemSingleRunnable = Runnable {
-        val result = oemDetector.expire(SystemClock.uptimeMillis())
-        if (result.gesture == OemKeyGesture.Gesture.SINGLE) {
-            executeOrOemVoice(
-                KeyActionResolver.voice(prefs, KeyActionResolver.VoiceSlot.CLICK),
-                "方控语音键单击",
-            )
+        runCatching {
+            val result = oemDetector.expire(SystemClock.uptimeMillis())
+            if (result.gesture == OemKeyGesture.Gesture.SINGLE) {
+                executeOrOemVoice(
+                    KeyActionResolver.voice(prefs, KeyActionResolver.VoiceSlot.CLICK),
+                    "方控语音键单击",
+                )
+            }
+        }.onFailure {
+            Logx.w(LogTags.KEYS, "按键增强：方控单击结算异常", it)
         }
     }
 
@@ -472,11 +475,11 @@ class KeyActionExecutor(
         Logx.i(LogTags.KEYS, "按键增强：打开 360", "source" to source)
         val custom = onToggle360
         if (custom != null) {
-            custom.invoke()
+            runCatching { custom.invoke() }
             return
         }
-        val gw = VehicleController.gateway
-        if (gw.isConnected() && gw.id != "mock") {
+        val gw = VehicleController.gatewayOrNull()
+        if (gw != null && gw.isConnected() && gw.id != "mock") {
             val cur = runCatching { gw.readFunction(com.cardesk.launcher.vehicle.HvacIds.FUNC_360) }.getOrNull()
             val target = if (cur == 1) 0 else 1
             val ok = runCatching {

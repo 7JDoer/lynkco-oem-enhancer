@@ -132,19 +132,24 @@ object SessionChooser {
         //
         // 现在：锁定包**选不出可用会话**时，**继续走下面的正常选择** ——
         // 锁定仍然是「优先用这个源」，但它不再有「一票否决」把界面清空的权力。
+        // 多音源同时存活闭环优先级规则：
+        // 1. 显式锁定的音源若正在活跃播放（c.active），100% 优先选中；
+        // 2. 若锁定的音源处于暂停/待机态，而另一路非 mediacenter 真实音源正在出声（c.audible），
+        //    允许「后出声音源自动抢占」并按最新 updatedAt 选出最新起播者（解决锁在暂停的 QQ 音乐时手机点播蓝牙播客界面不跟随，反之亦然）；
+        // 3. 若当前所有音源均处于暂停/待机态（无人出声），则严格坚守锁定音源的暂停快照（蓝牙重连静默待命不抢台）。
+        var pausedLockedFallback: SessionCandidate? = null
         if (!lockedPkg.isNullOrEmpty()) {
-            var fallback: SessionCandidate? = null
             for (c in candidates) {
                 if (c.pkg != lockedPkg) continue
-                // 用户显式选定的源：活跃就选它（即便位置没推进，这也是用户的选择）
                 if (c.active) return c
-                if (fallback == null && c.hasMetadata) fallback = c
+                if (pausedLockedFallback == null && c.hasMetadata) pausedLockedFallback = c
             }
-            if (fallback != null) return fallback
         }
 
         var activeNormal: SessionCandidate? = null
+        var activeNormalTouch = Long.MIN_VALUE
         var activeMedia: SessionCandidate? = null
+        var activeMediaTouch = Long.MIN_VALUE
         var metaNormal: SessionCandidate? = null
         var metaNormalTouch = Long.MIN_VALUE
         var metaMedia: SessionCandidate? = null
@@ -154,20 +159,25 @@ object SessionChooser {
 
         for (c in candidates) {
             val isLast = c.pkg == lastMusicPkg
-            // 241-243 —— 上次记住的包正在活跃，直接选它
-            //
-            // 「活跃」必须是**真的在放**（位置在推进），
-            // 僵尸会话不许靠「活跃」抢占已经在显示的会话。
-            if (c.audible && isLast) return c
-            if (c.audible && !c.mediaCenter && activeNormal == null) activeNormal = c
-            if (c.audible && c.mediaCenter && activeMedia == null) activeMedia = c
+            val touch = touchOf(c, isLast)
+            if (c.audible && !c.mediaCenter) {
+                if (activeNormal == null || touch > activeNormalTouch) {
+                    activeNormal = c
+                    activeNormalTouch = touch
+                }
+            }
+            if (c.audible && c.mediaCenter) {
+                if (activeMedia == null || touch > activeMediaTouch) {
+                    activeMedia = c
+                    activeMediaTouch = touch
+                }
+            }
             // 251-254 —— 已选中的会话按 **token** 认定（不是包名）
             if (selectedTokenKey != null && selectedTokenKey == c.tokenKey) {
                 selected = c
                 selectedTouch = c.updatedAt
             }
             if (c.hasMetadata) {
-                val touch = touchOf(c, isLast)
                 if (c.mediaCenter) {
                     if (touch > metaMediaTouch) {
                         metaMediaTouch = touch
@@ -182,8 +192,9 @@ object SessionChooser {
             }
         }
 
-        // 279-284 —— 活跃会话直接胜出
+        // 279-284 —— 真实出声的非 mediacenter 会话胜出（多路同时出声时取最近起播/touch 的那一路）
         if (activeNormal != null) return activeNormal
+        if (pausedLockedFallback != null) return pausedLockedFallback
         if (activeMedia != null) return activeMedia
 
         // 285-291 —— 已选中的会话要稳定 80ms 才让位

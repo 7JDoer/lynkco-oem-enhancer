@@ -140,11 +140,14 @@ object CarWeatherApi {
      * 代理收到任何方法调用都会把参数交给 [onArgs]。
      */
     fun callbackProxy(iface: Class<*>, onArgs: (Array<out Any?>?) -> Unit): Any {
-        val handler = InvocationHandler { _, _, args ->
+        return SafeProxy.create(
+            iface,
+            tag = com.cardesk.launcher.core.log.LogTags.WEATHER,
+            label = "WeatherCallback",
+        ) { _, args ->
             onArgs(args)
             null
         }
-        return Proxy.newProxyInstance(iface.classLoader, arrayOf(iface), handler)
     }
 
     /**

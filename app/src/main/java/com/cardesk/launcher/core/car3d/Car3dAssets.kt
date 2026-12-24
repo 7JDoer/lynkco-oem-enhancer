@@ -3,54 +3,21 @@ package com.cardesk.launcher.core.car3d
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import com.cardesk.launcher.core.Prefs
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 车模运行时设置（纯 E03 精简版）：
- * 已内置无拉花纯深灰领克 03 俯视高清车模，移除「写实车模开关 / 车漆颜色 / 车况卡视角 / 远端资源包」，
- * 仅保留只读常量以兼容现有绘制调用方与 debug 姿态注入。
- */
-object Car3dSettings {
-
-    const val KEY = "car3d_enabled"
-    const val KEY_PAINT = "car3d_paint"
-    const val KEY_CARD_VIEW = "car3d_card_view"
-
-    const val CARD_VIEW_HERO = Car3dAssets.VIEW_HERO
-    const val CARD_VIEW_CARDTOP = Car3dAssets.VIEW_CARDTOP
-    const val CARD_VIEW_FRONT = Car3dAssets.VIEW_CARD
-
-    const val PAINT_DARK = "dark"
-
-    /** 内置纯深灰 03 车模始终启用。 */
-    val enabled: Boolean = true
-
-    /** 固定纯深灰金属漆。 */
-    val paint: String = PAINT_DARK
-
-    /** 固定俯视视角。 */
-    val cardView: String = CARD_VIEW_CARDTOP
-
-    /** 保留与旧调用方的签名兼容（仅在 debug 包安装姿态注入）。 */
-    fun load(prefs: Prefs) {
-        // 无偏好项需读取
-    }
-
-    fun load(context: Context, prefs: Prefs) {
-        Car3dDebugPose.install(context)
-    }
-}
-
-/**
  * 纯 E03 内置车模资产仓库：
  *
- * - 直接从 APK 内置 `assets/car3d/lynk03_clean_darkgray.png`（`360×480` 透明 PNG）懒加载唯一底图；
- * - 零联网下载、零远端资源包同步；
- * - 门 / 窗 / 前机盖 / 后备箱开闭状态由 [Car3dPainter] 在底图上精准叠加 Tesla 数字孪生动态高亮层；
+ * - 从 APK 内置 `assets/car3d/lynk03_clean_darkgray.png`（`360×480` 透明 PNG）按实际显示尺寸降采样加载唯一底图：
+ *   第 1 屏车况微画布实际槽位为 `174×232 px`，按 `inSampleSize = 2` 直接解码为 `180×240` `ARGB_8888`（常驻内存仅 `~172.8 KB`，较原图省 75%，解码耗时降至 ~1/4）；
+ * - 提供 [prewarmAsync] 后台异步预热与 [peekBitmap] 非阻塞快取，彻底消除冷启动首帧 `onDraw` 主线程同步解码 I/O；
+ * - 门 / 窗 / 前机盖 / 后备箱开闭状态由 [Car3dPainter] 在底图上精准叠加数字孪生动态高亮层；
  * - 启动时通过 [purgeLegacyCacheAsync] 自动静默清理旧版本已下载到车机本地的 `filesDir/car3d-models/` 等历史缓存。
  */
 object Car3dAssets {
@@ -61,14 +28,18 @@ object Car3dAssets {
     const val VIEW_DIALOG = "dialog"
     const val VIEW_CARDTOP = "cardtop"
 
-    const val FALLBACK_DIR = "lynk03"
-
     /** 内置无拉花纯深灰领克 03 俯视图路径。 */
     const val BUNDLED_ASSET_PATH = "car3d/lynk03_clean_darkgray.png"
 
     /** 内置图原始槽位宽高（3:4 比例）。 */
     const val SLOT_W = 360
     const val SLOT_H = 480
+
+    /** 默认目标最大高度（对应 E03 1920×1080 第 1 屏 232px 车模槽位，`inSampleSize = 2` -> `180×240`）。 */
+    const val DEFAULT_TARGET_MAX_HEIGHT_PX = 232
+
+    /** 关车态车体实心归一化外接框（对应内置 `lynk03_clean_darkgray.png` 车身实测轮廓，免运行时像素扫描）。 */
+    val CLOSED_BOUNDS_NORM: RectF = RectF(0.250f, 0.036f, 0.748f, 0.964f)
 
     private val LEGACY_CACHE_DIRS = listOf(
         "car3d-models",
@@ -86,71 +57,121 @@ object Car3dAssets {
         "car_models_checked_at",
     )
 
-    /** 归一化锚点（对应 `lynk03_clean_darkgray.png` 实测车身与四轮位置）。 */
-    private val BUNDLED_ANCHORS: Map<String, CardSnapshot.NormPoint> = mapOf(
-        "tires.fl" to CardSnapshot.NormPoint(0.254f, 0.245f),
-        "tires.fr" to CardSnapshot.NormPoint(0.744f, 0.245f),
-        "tires.rl" to CardSnapshot.NormPoint(0.254f, 0.765f),
-        "tires.rr" to CardSnapshot.NormPoint(0.744f, 0.765f),
-        "lf" to CardSnapshot.NormPoint(0.256f, 0.475f),
-        "rf" to CardSnapshot.NormPoint(0.744f, 0.475f),
-        "lb" to CardSnapshot.NormPoint(0.256f, 0.680f),
-        "rb" to CardSnapshot.NormPoint(0.744f, 0.680f),
-        "trunk" to CardSnapshot.NormPoint(0.500f, 0.915f),
-        "hood" to CardSnapshot.NormPoint(0.500f, 0.165f),
-    )
-
     private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var cachedBitmap: Bitmap? = null
+    private var cachedSampleSize: Int = Int.MAX_VALUE
     private var decodeFailed = false
+    private var prewarmInFlight = false
+    private val pendingCallbacks = ArrayList<() -> Unit>(2)
     private val legacyPurgeStarted = AtomicBoolean(false)
 
-    /** 永远为纯俯视数字孪生资产。 */
-    fun topDownOnly(context: Context, dir: String?): Boolean = true
+    /**
+     * 按目标显示高度计算 2 的幂次降采样倍率：
+     * - `reqMaxHeightPx <= 240`（如 E03 第 1 屏 `232px`）-> `inSampleSize = 2`（解码输出 `180×240`，无损清晰度且省 75% 内存）；
+     * - `reqMaxHeightPx > 240` -> `inSampleSize = 1`（原尺寸 `360×480`）。
+     */
+    internal fun chooseSampleSize(reqMaxHeightPx: Int): Int {
+        val targetH = reqMaxHeightPx.coerceAtLeast(120)
+        var sample = 1
+        while ((SLOT_H / (sample * 2)) >= targetH) {
+            sample *= 2
+        }
+        return sample
+    }
 
-    /** 统一归一化为俯视视角。 */
-    fun usedView(context: Context, dir: String?, view: String): String = VIEW_CARDTOP
-
-    /** 返回内置纯深灰 03 的 3:4 槽位尺寸。 */
-    fun slotOf(context: Context, dir: String?, view: String): Pair<Int, Int> = SLOT_W to SLOT_H
-
-    /** 返回四轮与六门/盖归一化锚点（供胎压胶囊水平对齐车轮）。 */
-    fun anchors(context: Context, dir: String?, view: String): Map<String, CardSnapshot.NormPoint> =
-        BUNDLED_ANCHORS
-
-    /** 关车态车体实心归一化外接框（对应内置 `lynk03_clean_darkgray.png` 车身实测轮廓）。 */
-    fun closedBoundsNorm(
-        context: Context,
-        dir: String?,
-        view: String,
-        slotW: Int,
-        slotH: Int,
-    ): android.graphics.RectF = android.graphics.RectF(0.250f, 0.036f, 0.748f, 0.964f)
-
-    /** 懒加载并缓存内置纯深灰 03 透明俯视图（360×480，仅约 690KB 内存）。 */
-    fun baseBitmap(context: Context): Bitmap? {
+    /**
+     * 主线程零阻塞快取：若满足当前采样精度的位图已在内存中则立即返回，否则返回 `null`（交由 [prewarmAsync] 后台解码）。
+     */
+    fun peekBitmap(reqMaxHeightPx: Int = DEFAULT_TARGET_MAX_HEIGHT_PX): Bitmap? {
+        val desiredSample = chooseSampleSize(reqMaxHeightPx)
         synchronized(lock) {
-            cachedBitmap?.takeIf { !it.isRecycled }?.let { return it }
+            val bmp = cachedBitmap?.takeIf { !it.isRecycled } ?: return null
+            return if (cachedSampleSize <= desiredSample) bmp else null
+        }
+    }
+
+    /**
+     * 后台线程预热解码车模底图；解码完成后自动切回主线程触发 [onReady] 刷新画布。
+     * 若命中缓存则零线程开销直接同步/主线程回调。
+     */
+    fun prewarmAsync(
+        context: Context,
+        reqMaxHeightPx: Int = DEFAULT_TARGET_MAX_HEIGHT_PX,
+        onReady: (() -> Unit)? = null,
+    ) {
+        val desiredSample = chooseSampleSize(reqMaxHeightPx)
+        synchronized(lock) {
+            val existing = cachedBitmap?.takeIf { !it.isRecycled }
+            if (existing != null && cachedSampleSize <= desiredSample) {
+                if (onReady != null) {
+                    if (Looper.myLooper() == Looper.getMainLooper()) onReady() else mainHandler.post(onReady)
+                }
+                return
+            }
+            if (decodeFailed) return
+            if (onReady != null) pendingCallbacks.add(onReady)
+            if (prewarmInFlight) return
+            prewarmInFlight = true
+        }
+
+        val appCtx = context.applicationContext
+        val t = Thread({
+            val bmp = baseBitmap(appCtx, reqMaxHeightPx)
+            val callbacks: List<() -> Unit>
+            synchronized(lock) {
+                prewarmInFlight = false
+                callbacks = ArrayList(pendingCallbacks)
+                pendingCallbacks.clear()
+            }
+            if (bmp != null && callbacks.isNotEmpty()) {
+                mainHandler.post {
+                    callbacks.forEach { cb -> runCatching { cb() } }
+                }
+            }
+        }, "car3d-prewarm")
+        t.isDaemon = true
+        t.start()
+    }
+
+    /** 同步按需降采样加载并缓存内置纯深灰 03 透明俯视图（默认 `180×240`，约 `172.8 KB` 内存）。 */
+    fun baseBitmap(
+        context: Context,
+        reqMaxHeightPx: Int = DEFAULT_TARGET_MAX_HEIGHT_PX,
+    ): Bitmap? {
+        val desiredSample = chooseSampleSize(reqMaxHeightPx)
+        synchronized(lock) {
+            val existing = cachedBitmap?.takeIf { !it.isRecycled }
+            if (existing != null && cachedSampleSize <= desiredSample) return existing
             if (decodeFailed) return null
         }
+
         val decoded = runCatching {
             context.applicationContext.assets.open(BUNDLED_ASSET_PATH).use { input ->
                 val opts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inSampleSize = desiredSample
+                    inScaled = false
                 }
                 BitmapFactory.decodeStream(input, null, opts)
             }
         }.onFailure {
-            Logx.w(LogTags.CAR3D, "内置纯深灰 03 车模解码失败", it, "asset" to BUNDLED_ASSET_PATH)
+            Logx.w(LogTags.CAR3D, "内置纯深灰 03 车模解码失败", it, "asset" to BUNDLED_ASSET_PATH, "sample" to desiredSample)
         }.getOrNull()
 
         synchronized(lock) {
             if (decoded != null) {
-                cachedBitmap = decoded
-                return decoded
+                val prev = cachedBitmap
+                if (prev == null || prev.isRecycled || desiredSample < cachedSampleSize) {
+                    cachedBitmap = decoded
+                    cachedSampleSize = desiredSample
+                }
+                return cachedBitmap
             }
-            decodeFailed = true
-            return null
+            if (cachedBitmap == null) {
+                decodeFailed = true
+            }
+            return cachedBitmap
         }
     }
 
@@ -158,7 +179,10 @@ object Car3dAssets {
     fun reset() {
         synchronized(lock) {
             cachedBitmap = null
+            cachedSampleSize = Int.MAX_VALUE
             decodeFailed = false
+            prewarmInFlight = false
+            pendingCallbacks.clear()
         }
     }
 
@@ -183,7 +207,6 @@ object Car3dAssets {
                         }
                     }
                 }
-                // 同步清理已退役的车模开关/车漆/视角偏好键
                 runCatching {
                     val sp = appCtx.getSharedPreferences("cardesk_prefs", Context.MODE_PRIVATE)
                     val editor = sp.edit()

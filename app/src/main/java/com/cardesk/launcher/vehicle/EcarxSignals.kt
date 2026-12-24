@@ -51,12 +51,22 @@ object EcarxSignals {
     private val main = Handler(Looper.getMainLooper())
 
     private var car: Any? = null
+    @Volatile
+    private var appContextRef: Context? = null
     private var signalManager: Any? = null
     /** 当前 `signalManager` 是否来自已绑定的 `ECarXCar.getCarManager("car_signal")`。 */
     private var signalManagerFromCar = false
     private var phevManager: Any? = null
+    @Volatile
+    private var mcuLogSubscribed = false
     private var connected = false
     private var lastError: String? = null
+
+    /** E03 `ECarXCarMculogpanicManager.ManagerId_pamculogpanic`（16 位 PA 属性号 `0x8302 = 33538`，`area = 1`）。 */
+    private const val PROP_PA_MCU_LOG_PANIC = 0x8302
+    private const val PA_AREA_GLOBAL = 1
+
+    fun isMcuLogSubscribed(): Boolean = mcuLogSubscribed
 
     /**
      * 车机是否使用 E03/CMA `DoorSts2` 枚举（`0=Ukwn, 1=Opend, 2=Clsd`）。
@@ -103,6 +113,7 @@ object EcarxSignals {
     const val SIG_DOOR_PASS_RE = 29210
     const val SIG_HOOD = 29222
     const val SIG_TRUNK = 29268
+    const val SIG_SUNROOF_POS = 557871695 // 0x2140724F SunRoofPosnSts (area=0x20000000, 0=全关, >0=开启/翘起)
     const val SIG_AMB_T_INDCD = 29521
     const val SIG_AMB_T_INDCD_QF = 29522
     const val SIG_AMB_T_INDCD_UNIT = 29523
@@ -116,10 +127,11 @@ object EcarxSignals {
     private const val VHAL_PROP_AMB_T_INDCD = 0x21407351
     private const val VHAL_PROP_AMB_T_INDCD_QF = 0x21407352
     private const val VHAL_PROP_AMB_T_INDCD_UNIT = 0x21407353
+    private const val VHAL_AREA_CEM = 0x20000000
 
     private val BODY_SIGNAL_IDS = setOf(
         SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
-        SIG_HOOD, SIG_TRUNK,
+        SIG_HOOD, SIG_TRUNK, SIG_SUNROOF_POS,
     )
 
     /** 电瓶电压信号 id = 29386（`car_signal` 通道，单位 V）。 */
@@ -141,6 +153,7 @@ object EcarxSignals {
      */
     const val SIG_GEAR = 29693
     const val SIG_GEAR_INDCN = 29755
+    const val SIG_VEH_SPD_LGT_SAFE = 29771 // 0x744B VehSpdLgtSafe
 
     private val GEAR_SIGNAL_IDS = setOf(
         SIG_GEAR, SIG_GEAR_INDCN,
@@ -283,6 +296,9 @@ object EcarxSignals {
 
     /** 幂等连接；返回是否可用。 */
     fun connect(context: Context): Boolean {
+        if (appContextRef == null) {
+            appContextRef = context.applicationContext ?: context
+        }
         if (connected && signalManager != null) return true
         if (!isAvailable()) {
             logUnavailable("类不存在")
@@ -306,25 +322,30 @@ object EcarxSignals {
             runCatching {
                 val connection = object : ServiceConnection {
                     override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                        // 服务连上后**立刻**取一次 manager（不等延迟）。
-                        Logx.i(LogTags.SIGNAL, "ECarXCar 服务已连接", "pkg" to (name?.packageName ?: ""))
-                        resolveManagers(cls)
+                        runCatching {
+                            Logx.i(LogTags.SIGNAL, "ECarXCar 服务已连接", "pkg" to (name?.packageName ?: ""))
+                            resolveManagers(cls)
+                        }.onFailure {
+                            Logx.w(LogTags.SIGNAL, "ECarXCar onServiceConnected 异常", it)
+                        }
                     }
 
                     override fun onServiceDisconnected(name: ComponentName?) {
-                        Logx.w(LogTags.SIGNAL, "ECarXCar 服务已断开", "pkg" to (name?.packageName ?: ""))
-                        signalManager = null
-                        signalManagerFromCar = false
-                        phevManager = null
-                        connected = false
+                        runCatching {
+                            Logx.w(LogTags.SIGNAL, "ECarXCar 服务已断开", "pkg" to (name?.packageName ?: ""))
+                            signalManager = null
+                            signalManagerFromCar = false
+                            phevManager = null
+                            mcuLogSubscribed = false
+                            connected = false
+                        }
                     }
                 }
                 car = create(cls, context, connection)
                 val instance = car ?: return false
                 instance.javaClass.methods.firstOrNull { it.name == "connect" && it.parameterTypes.isEmpty() }
                     ?.invoke(instance)
-                // connect 之后延迟 1.5 秒再取 manager（服务那会儿还没完全就绪）。
-                main.postDelayed({ resolveManagers(cls) }, MANAGER_DELAY_MS)
+                main.postDelayed({ runCatching { resolveManagers(cls) } }, MANAGER_DELAY_MS)
                 // 立刻先试一次，manager 已经是现成的就不用等。
                 resolveManagers(cls)
                 connected = signalManager != null
@@ -449,7 +470,8 @@ object EcarxSignals {
      */
     private fun resolveManagers(cls: Class<*>) {
         val instance = car ?: return
-        if (signalManager == null || !signalManagerFromCar || !isUsableSignalManager(signalManager!!)) {
+        val curSm = signalManager
+        if (curSm == null || !signalManagerFromCar || !isUsableSignalManager(curSm)) {
             val sm = runCatching {
                 cls.getMethod("getCarManager", String::class.java).invoke(instance, "car_signal")
             }.getOrNull()
@@ -460,23 +482,110 @@ object EcarxSignals {
                 Logx.i(LogTags.SIGNAL, "car_signal 管理器就绪", "class" to sm.javaClass.name, "doorSts2" to hasDoorSts2Enum)
             }
         }
-        if (phevManager == null) {
+        if (phevManager == null || !mcuLogSubscribed) {
             val pubAttr = runCatching {
                 cls.getMethod("getCarManager", String::class.java)
                     .invoke(instance, "car_publicattribute")
             }.getOrNull()
             if (pubAttr != null) {
-                val pm = runCatching {
-                    pubAttr.javaClass.getMethod("getECarXCarPhevManager").invoke(pubAttr)
-                }.getOrNull()
-                if (pm != null) {
-                    phevManager = pm
-                    Logx.i(LogTags.SIGNAL, "phev 管理器就绪")
+                if (phevManager == null) {
+                    val pm = runCatching {
+                        pubAttr.javaClass.getMethod("getECarXCarPhevManager").invoke(pubAttr)
+                    }.getOrNull()
+                    if (pm != null) {
+                        phevManager = pm
+                        Logx.i(LogTags.SIGNAL, "phev 管理器就绪")
+                    }
+                }
+                if (!mcuLogSubscribed) {
+                    registerMcuLogPanicCallback(pubAttr)
                 }
             }
         }
         connected = signalManager != null
     }
+
+    /**
+     * 订阅 E03 `ECarXCar` 真实 `PA_McuLog_Panic (0x8302)` 字节流以补齐副驾、左后、右后车门及前机盖开闭信号：
+     * - E03 MCU 固件只向 `CarSignalManager` 转发主驾门 (`DoorDrvrSts`) 与后备箱 (`TrSts`)，其余三门 (`DoorPassSts` / `DoorDrvrReSts` / `DoorPassReSts`) 恒为 `0 (Ukwn)`；
+     * - `ecarx.car.jar` 字节码核实：`PA_McuLog_Panic` 挂在 `ECarXCarSetManager` (`car_publicattribute`) 共享的
+     *   `ECarXCarPropertyManagerBase` 上，属性号为 `0x8302 (33538)`，`area = 1`；`IECarXCarProperty.registerListener` 按 `SignalFilter` 增量叠加，不会覆盖其他 PA 监听。
+     */
+    private fun registerMcuLogPanicCallback(pubAttr: Any) {
+        runCatching {
+            val panicMgr = runCatching {
+                pubAttr.javaClass.getMethod("getECarXCarMculogpanicManager").invoke(pubAttr)
+            }.getOrNull()
+            val propMgr = readPropertyManagerField(panicMgr ?: pubAttr)
+                ?: readPropertyManagerField(pubAttr)
+                ?: return
+            val cbCls = Class.forName("ecarx.car.hardware.property.ECarXCarPropertyManagerBase\$CarPropertyEventCallback")
+            val filterCls = Class.forName("ecarx.car.hardware.signal.SignalFilter")
+            val filter = filterCls.getConstructor().newInstance()
+            val addMethod = runCatching { filterCls.getMethod("add", Integer::class.javaObjectType) }.getOrNull()
+                ?: filterCls.getMethod("add", Integer.TYPE)
+            addMethod.invoke(filter, PROP_PA_MCU_LOG_PANIC)
+
+            val proxy = com.cardesk.launcher.core.SafeProxy.create(
+                iface = cbCls,
+                tag = LogTags.SIGNAL,
+                label = "CarDeskMcuLogCallback",
+            ) { method, args ->
+                if (method.name == "onChangeEvent") {
+                    val propVal = args?.firstOrNull()
+                    if (propVal != null) {
+                        val propId = extractEventPropertyId(args)
+                        if (propId == null || propId == PROP_PA_MCU_LOG_PANIC) {
+                            val rawBytes = runCatching {
+                                propVal.javaClass.getMethod("getValue").invoke(propVal)
+                            }.getOrNull()
+                            if (CarBodySignals.onE03McuLogPayload(rawBytes)) {
+                                runCatching { onBodySignalChanged?.invoke() }
+                                runCatching { onSignalChanged?.invoke() }
+                            }
+                        }
+                    }
+                }
+                null
+            }
+
+            propMgr.javaClass.getMethod("registerCallback", cbCls).invoke(propMgr, proxy)
+            propMgr.javaClass.getMethod("registerSignals", filterCls).invoke(propMgr, filter)
+            mcuLogSubscribed = true
+            Logx.i(LogTags.SIGNAL, "E03 MCU 四门/机盖事件流(0x8302)已订阅")
+
+            // 建连瞬间顺手拉一次最近一帧字节快照（若刚开门上电可即刻命中）
+            val initBytes = runCatching {
+                propMgr.javaClass
+                    .getMethod("getBytesProperty", Integer.TYPE, Integer.TYPE)
+                    .invoke(propMgr, PROP_PA_MCU_LOG_PANIC, PA_AREA_GLOBAL)
+            }.getOrNull()
+            if (CarBodySignals.onE03McuLogPayload(initBytes)) {
+                runCatching { onBodySignalChanged?.invoke() }
+                runCatching { onSignalChanged?.invoke() }
+            }
+        }.onFailure {
+            Logx.d(
+                LogTags.SIGNAL,
+                "订阅 E03 MCU 事件流(0x8302)未就绪",
+                "reason" to "${it.javaClass.simpleName}: ${it.message}",
+            )
+        }
+    }
+
+    private fun readPropertyManagerField(holder: Any): Any? = runCatching {
+        var c: Class<*>? = holder.javaClass
+        while (c != null) {
+            val cur = c
+            val f = runCatching { cur.getDeclaredField("mMgr") }.getOrNull()
+            if (f != null) {
+                f.isAccessible = true
+                return@runCatching f.get(holder)
+            }
+            c = cur.superclass
+        }
+        null
+    }.getOrNull()
 
     /**
      * 注册信号变化回调。
@@ -493,7 +602,7 @@ object EcarxSignals {
                 ?: filterCls.getMethod("add", Integer.TYPE)
             for (id in intArrayOf(
                 SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
-                SIG_HOOD, SIG_TRUNK, SIG_AMB_T_INDCD, SIG_AMB_T_INDCD_QF,
+                SIG_HOOD, SIG_TRUNK, SIG_SUNROOF_POS, SIG_AMB_T_INDCD, SIG_AMB_T_INDCD_QF,
                 SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY,
                 SIG_FU_CNS_AVG, SIG_FU_CNS_AVG_UNIT,
                 SIG_BATTERY_VOLTAGE, SIG_GEAR, SIG_GEAR_INDCN, SIG_VOICE,
@@ -501,28 +610,26 @@ object EcarxSignals {
                 add.invoke(filter, id)
             }
             val cbCls = Class.forName("ecarx.car.hardware.signal.CarSignalManager\$CarSignalEventCallback")
-            val proxy = Proxy.newProxyInstance(cbCls.classLoader, arrayOf(cbCls)) { proxyObj, method, args ->
+            val proxy = com.cardesk.launcher.core.SafeProxy.create(
+                iface = cbCls,
+                tag = LogTags.SIGNAL,
+                label = "CarDeskSignalEventCallback",
+            ) { method, args ->
                 when (method.name) {
                     "onChangeEvent" -> {
                         val propId = extractEventPropertyId(args)
                         if (propId == null || propId in BODY_SIGNAL_IDS) {
                             Logx.d(LogTags.SIGNAL, "car_signal 车身变化回调", "propId" to propId)
-                            onBodySignalChanged?.invoke()
+                            runCatching { onBodySignalChanged?.invoke() }
                         } else {
                             Logx.dThrottled(LogTags.SIGNAL, "car-sig-cb-$propId", 10_000L, "car_signal 变化回调", "propId" to propId)
                         }
-                        // 收到变化就 publishBodyState()
-                        // 我们桌面据此立刻刷新车况卡，不等下一秒的轮询。
-                        onSignalChanged?.invoke()
-                        // 挡位/EPB 信号本身触发时不节流，避免换挡后 100ms 才跟上的 EpbLampReq 被 250ms 节流吞掉。
+                        runCatching { onSignalChanged?.invoke() }
                         val isGearSignal = propId != null && propId in GEAR_SIGNAL_IDS
                         notifyGearChangedFromCallback(sm, force = isGearSignal)
                         notifyVoiceChangedFromCallback(sm)
                         null
                     }
-                    "hashCode" -> System.identityHashCode(proxyObj)
-                    "equals" -> (args?.firstOrNull() === proxyObj)
-                    "toString" -> "CarDeskSignalEventCallback"
                     else -> null
                 }
             }
@@ -610,6 +717,7 @@ object EcarxSignals {
         signalManager = null
         signalManagerFromCar = false
         phevManager = null
+        mcuLogSubscribed = false
         car = null
         // 通道断开后旧的挡位记忆就失效了：重连后第一次读到的值要能重新通知出去。
         lastGearSignal = null
@@ -690,29 +798,54 @@ object EcarxSignals {
     private var lastAmbTLogAt: Long = 0L
 
     /**
-     * 读取 E03 车外环境温度（`CarSignalManager.getAmbTIndcd()` `0x7351`，辅以 VHAL `0x21407351` 直读兜底，单位 `°C`）。
+     * 读取实时车速（`CarSignalManager.getVehSpdLgtSafe()` / `0x744B`，单位 `km/h`），作为 `ISensor` 的双通道兜底。
+     */
+    fun speedKmh(): Int? {
+        val sm = signalManager ?: return null
+        val raw = invokeNoArgInt(sm, "getVehSpdLgtSafe") ?: readInt(sm, SIG_VEH_SPD_LGT_SAFE) ?: return null
+        return CarSignalMath.speedKmhFromVehSpdRaw(raw)
+    }
+
+    /**
+     * 读取 E03 车外环境温度（`CarSignalManager.getAmbTIndcd()` `0x7351`，若返回未就绪 `0` 则继续下探 VHAL `0x21407351`，单位 `°C`）。
      */
     fun ambientTempC(): Float? {
         val sm = signalManager
-        val raw: Int
-        val qf: Int?
-        val unit: Int?
-        val ch: String
+        var chosenRaw: Int? = null
+        var chosenQf: Int? = null
+        var chosenUnit: Int? = null
+        var chosenCh = "none"
+        var tempC: Float? = null
+
         val smRaw = sm?.let { invokeNoArgInt(it, "getAmbTIndcd") ?: readInt(it, SIG_AMB_T_INDCD) }
         if (smRaw != null) {
-            raw = smRaw
-            qf = invokeNoArgInt(sm, "getAmbTIndcdQf") ?: readInt(sm, SIG_AMB_T_INDCD_QF)
-            unit = invokeNoArgInt(sm, "getAmbTIndcdUnit") ?: readInt(sm, SIG_AMB_T_INDCD_UNIT)
-            ch = "car_signal"
-        } else if (CarProperties.isAvailable()) {
-            raw = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD, 0) ?: return null
-            qf = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD_QF, 0)
-            unit = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD_UNIT, 0)
-            ch = "vhal_0x21407351"
-        } else {
-            return null
+            val qf = invokeNoArgInt(sm, "getAmbTIndcdQf") ?: readInt(sm, SIG_AMB_T_INDCD_QF)
+            val unit = invokeNoArgInt(sm, "getAmbTIndcdUnit") ?: readInt(sm, SIG_AMB_T_INDCD_UNIT)
+            chosenRaw = smRaw
+            chosenQf = qf
+            chosenUnit = unit
+            chosenCh = "car_signal"
+            tempC = CarSignalMath.normalizeAmbTIndcd(smRaw, qf, unit)
         }
-        val tempC = CarSignalMath.normalizeAmbTIndcd(raw, qf, unit)
+        if (tempC == null && CarProperties.isAvailable()) {
+            for (area in intArrayOf(VHAL_AREA_CEM, 0)) {
+                val vRaw = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD, area) ?: continue
+                val vQf = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD_QF, area)
+                val vUnit = CarProperties.readInt(VHAL_PROP_AMB_T_INDCD_UNIT, area)
+                val candidate = CarSignalMath.normalizeAmbTIndcd(vRaw, vQf, vUnit)
+                if (candidate != null || chosenRaw == null) {
+                    chosenRaw = vRaw
+                    chosenQf = vQf
+                    chosenUnit = vUnit
+                    chosenCh = "vhal_0x21407351@$area"
+                }
+                if (candidate != null) {
+                    tempC = candidate
+                    break
+                }
+            }
+        }
+        val raw = chosenRaw ?: return null
         val now = System.currentTimeMillis()
         if (lastLoggedAmbTRaw != raw && (lastLoggedAmbTRaw == null || now - lastAmbTLogAt >= 15_000L)) {
             lastLoggedAmbTRaw = raw
@@ -720,10 +853,10 @@ object EcarxSignals {
             Logx.i(
                 LogTags.SIGNAL,
                 "车外环温信号(AmbTIndcd)",
-                "ch" to ch,
+                "ch" to chosenCh,
                 "ambTRaw" to raw,
-                "qf" to (qf ?: -1),
-                "unit" to (unit ?: -1),
+                "qf" to (chosenQf ?: -1),
+                "unit" to (chosenUnit ?: -1),
                 "tempC" to (tempC?.let { String.format(java.util.Locale.US, "%.1f", it) } ?: "无效"),
             )
         }
@@ -762,7 +895,18 @@ object EcarxSignals {
     private var cachedClusterFuel: CarSignalMath.ClusterFuelReconstruction? = null
     @Volatile
     private var cachedClusterFuelAt: Long = 0L
+    @Volatile
+    private var lastValidClusterFuel: CarSignalMath.ClusterFuelReconstruction? = null
+    @Volatile
+    private var lastPersistedClusterFuelAt: Long = 0L
+    @Volatile
+    private var lastPersistedClusterFuelAvg: Double = Double.NaN
     private const val CLUSTER_FUEL_CACHE_MS = 2_000L
+    private const val PREFS_NAME = "cardesk"
+    private const val KEY_CLUSTER_FUEL_L100 = "cluster_fuel_last_l100"
+    private const val KEY_CLUSTER_FUEL_LITERS = "cluster_fuel_last_liters"
+    private const val KEY_CLUSTER_FUEL_KM = "cluster_fuel_last_km"
+    private const val KEY_CLUSTER_FUEL_MODE = "cluster_fuel_last_mode"
 
     /**
      * 读取 E03 仪表盘（DIM）广播的表显平均油耗（`CarSignalManager.getFuCnsAvg()`，单位换算为 L/100km）。
@@ -799,30 +943,123 @@ object EcarxSignals {
     /**
      * 融合 `PA_TS_fuelStats100`（5km×20 桶）+ `PA_TS_fuelStats10`（0.5km×20 桶）+ 尾段 + 红绿灯驻车怠速补偿，
      * 还原与 E03 仪表盘 `行程2` 表显一致的全行程油耗。
+     *
+     * ## 熄火 / 刚上电保值机制（实车 `20261223-201203` 诊断核实）
+     * E03 熄火瞬间（`电源状态: 行驶中 -> 已熄火`），`ECarXCarPhevManager` 会立即将 `PA_TS_fuelStats100/10`
+     * 及 `PA_TS_TripAverageConsumption` 的 `availability` 置为 `NotActive(2)`；若直接返回 `null`，
+     * 桌面会跌落到不含怠速燃油的 `ITripData` 纯里程反解（如仪表盘表显 `8.0`，熄火 1.3s 后掉到 `6.8`）。
+     * 因此此处对最近有效表显融合值做内存 + SharedPreferences 持久化保值，仅当 `ITripData` 行程里程回退（用户清零行程 2）时才失效。
      */
-    fun phevClusterAlignedFuel(forceRefresh: Boolean = false): CarSignalMath.ClusterFuelReconstruction? {
+    fun phevClusterAlignedFuel(
+        forceRefresh: Boolean = false,
+        context: Context? = null,
+        liveTripKm: Double? = null,
+    ): CarSignalMath.ClusterFuelReconstruction? {
+        val ctx = context?.applicationContext ?: context ?: appContextRef
         val now = System.currentTimeMillis()
         if (!forceRefresh && now - cachedClusterFuelAt < CLUSTER_FUEL_CACHE_MS) {
-            return cachedClusterFuel
+            cachedClusterFuel?.let { return it }
         }
-        val pm = phevManager ?: return null
-        val tripKm = readPaFloatData(pm, "getPA_TS_OdometerTripMeter2")?.toDouble()
-        val tripDurSec = readPaIntData(pm, "getPA_TS_EDT_time2")
-        val stats10 = readPaStatsArray(pm, "getPA_TS_fuelStats10")
-        val stats100 = readPaStatsArray(pm, "getPA_TS_fuelStats100")
-        val tripAvg10 = phevTripAvgFuelL100()
-        val recon = CarSignalMath.reconstructE03ClusterTripFuel(
-            tripKm = tripKm,
-            tripDurationSec = tripDurSec,
-            stats10Buckets = stats10?.first,
-            stats10Count = stats10?.second,
-            stats100Buckets = stats100?.first,
-            stats100Count = stats100?.second,
-            fallbackTripAvgL100 = tripAvg10,
-        )
-        cachedClusterFuel = recon
-        cachedClusterFuelAt = now
-        return recon
+        val pm = phevManager
+        var recon: CarSignalMath.ClusterFuelReconstruction? = null
+        if (pm != null) {
+            val tripKm = readPaFloatData(pm, "getPA_TS_OdometerTripMeter2")?.toDouble() ?: liveTripKm
+            val tripDurSec = readPaIntData(pm, "getPA_TS_EDT_time2")
+            val stats10 = readPaStatsArray(pm, "getPA_TS_fuelStats10")
+            val stats100 = readPaStatsArray(pm, "getPA_TS_fuelStats100")
+            val tripAvg10 = phevTripAvgFuelL100()
+            recon = CarSignalMath.reconstructE03ClusterTripFuel(
+                tripKm = tripKm,
+                tripDurationSec = tripDurSec,
+                stats10Buckets = stats10?.first,
+                stats10Count = stats10?.second,
+                stats100Buckets = stats100?.first,
+                stats100Count = stats100?.second,
+                fallbackTripAvgL100 = tripAvg10,
+            )
+        }
+        if (recon != null) {
+            lastValidClusterFuel = recon
+            cachedClusterFuel = recon
+            cachedClusterFuelAt = now
+            persistClusterFuelIfNeeded(ctx, recon, now)
+            return recon
+        }
+
+        // PA_TS 处于熄火 NotActive 或冷启动首秒尚未就绪时，回退到持久化的同行程有效表显值
+        val saved = lastValidClusterFuel ?: loadPersistedClusterFuel(ctx)?.also { lastValidClusterFuel = it }
+        if (saved != null) {
+            val tripReset = liveTripKm != null && !liveTripKm.isNaN() && saved.effectiveKm > 1.0 && liveTripKm < saved.effectiveKm - 0.8
+            if (tripReset) {
+                lastValidClusterFuel = null
+                cachedClusterFuel = null
+                clearPersistedClusterFuel(ctx)
+                return null
+            }
+            val held = if (saved.mode.endsWith("+hold")) saved else saved.copy(mode = "${saved.mode}+hold")
+            cachedClusterFuel = held
+            cachedClusterFuelAt = now
+            return held
+        }
+        return null
+    }
+
+    private fun persistClusterFuelIfNeeded(
+        ctx: Context?,
+        recon: CarSignalMath.ClusterFuelReconstruction,
+        nowMs: Long,
+    ) {
+        if (ctx == null) return
+        val delta = if (lastPersistedClusterFuelAvg.isNaN()) Double.MAX_VALUE else kotlin.math.abs(recon.avgL100 - lastPersistedClusterFuelAvg)
+        if (delta < 0.05 && nowMs - lastPersistedClusterFuelAt < 30_000L) return
+        lastPersistedClusterFuelAvg = recon.avgL100
+        lastPersistedClusterFuelAt = nowMs
+        runCatching {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putFloat(KEY_CLUSTER_FUEL_L100, recon.avgL100.toFloat())
+                .putFloat(KEY_CLUSTER_FUEL_LITERS, recon.totalLiters.toFloat())
+                .putFloat(KEY_CLUSTER_FUEL_KM, recon.effectiveKm.toFloat())
+                .putString(KEY_CLUSTER_FUEL_MODE, recon.mode.removeSuffix("+hold"))
+                .apply()
+        }
+    }
+
+    private fun loadPersistedClusterFuel(ctx: Context?): CarSignalMath.ClusterFuelReconstruction? {
+        if (ctx == null) return null
+        return runCatching {
+            val sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (!sp.contains(KEY_CLUSTER_FUEL_L100)) return null
+            val avg = sp.getFloat(KEY_CLUSTER_FUEL_L100, Float.NaN).toDouble()
+            if (avg.isNaN() || avg !in 1.0..40.0) return null
+            val liters = sp.getFloat(KEY_CLUSTER_FUEL_LITERS, 0f).toDouble().coerceAtLeast(0.0)
+            val km = sp.getFloat(KEY_CLUSTER_FUEL_KM, 0f).toDouble().coerceAtLeast(0.0)
+            val mode = sp.getString(KEY_CLUSTER_FUEL_MODE, "persisted") ?: "persisted"
+            CarSignalMath.ClusterFuelReconstruction(
+                avgL100 = avg,
+                totalLiters = liters,
+                effectiveKm = km,
+                bucketedKm = km,
+                bucketedLiters = liters,
+                tailKm = 0.0,
+                tailLiters = 0.0,
+                idleHours = 0.0,
+                idleLiters = 0.0,
+                mode = mode,
+            )
+        }.getOrNull()
+    }
+
+    private fun clearPersistedClusterFuel(ctx: Context?) {
+        if (ctx == null) return
+        lastPersistedClusterFuelAvg = Double.NaN
+        runCatching {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .remove(KEY_CLUSTER_FUEL_L100)
+                .remove(KEY_CLUSTER_FUEL_LITERS)
+                .remove(KEY_CLUSTER_FUEL_KM)
+                .remove(KEY_CLUSTER_FUEL_MODE)
+                .apply()
+        }
     }
 
     private fun readPaFloatData(pm: Any, getterName: String): Float? {
@@ -995,6 +1232,34 @@ object EcarxSignals {
     fun hoodClosed(): Boolean? = bodyItems().getOrNull(4)
 
     fun trunkClosed(): Boolean? = bodyItems().getOrNull(5)
+
+    private const val VHAL_AREA_SUNROOF = 0x20000000
+
+    /**
+     * 天窗开闭状态（`true` = 开启或后翘透气，`false` = 完全关闭，`null` = 暂不可读）：
+     * 1. 优先读 `CarSignalManager.getSunRoofPosnSts()`（`SignalId_SunRoofPosnSts = 557871695` = `0x2140724F`）：
+     *    - `0` -> 完全关闭（`false`）；
+     *    - `1..200` -> 滑开或翘起透气（`true`）；
+     * 2. 回落直读 VHAL `CarProperties.readInt(557871695, 0x20000000)`（实车核验必须携带 `areaId = 0x20000000`）。
+     */
+    fun sunroofOpen(): Boolean? {
+        val sm = signalManager
+        if (sm != null) {
+            val raw = invokeNoArgInt(sm, "getSunRoofPosnSts") ?: readInt(sm, SIG_SUNROOF_POS)
+            if (raw != null) {
+                if (raw == 0) return false
+                if (raw in 1..200) return true
+            }
+        }
+        if (CarProperties.isAvailable()) {
+            val vhalRaw = CarProperties.readInt(SIG_SUNROOF_POS, VHAL_AREA_SUNROOF)
+            if (vhalRaw != null) {
+                if (vhalRaw == 0) return false
+                if (vhalRaw in 1..200) return true
+            }
+        }
+        return null
+    }
 
     /**
      * 读一项门位 getter（[DOOR_GETTERS] 的顺序），**兼容两种拼写**。

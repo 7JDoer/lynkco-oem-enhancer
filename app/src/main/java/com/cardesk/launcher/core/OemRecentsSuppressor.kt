@@ -42,57 +42,12 @@ object OemRecentsSuppressor {
     var statusText: String = "未处理"
         private set
 
-    /** 只在「接管生效 + 双击开最近任务」时才压制。 */
-    fun wanted(prefs: Prefs): Boolean =
-        HomeKeyRuntime.enabled(prefs) && HomeKeyRuntime.doubleRecents(prefs)
-
-    /**
-     * 按当前状态同步一次：该压制就压制，不该压制且之前压过就恢复。
-     *
-     * 由 [com.cardesk.launcher.vehicle.HomeKeyInterceptor] 在接管成功/停止时调用，
-     * 以及设置页开关切换后调用。幂等。
-     */
-    fun sync(context: Context, prefs: Prefs) {
-        val suppress = wanted(prefs) && HomeKeyRuntime.interceptorActive
-        if (suppress) suppress(context, prefs) else release(context, prefs)
-    }
-
     /** 启动时兜底：上次记着「压过」，现在不该压了就恢复。 */
     fun restoreIfNeeded(context: Context, prefs: Prefs) {
         if (prefs.flag(KEY_APPLIED, false)) {
             Logx.i(LogTags.HOME, "原车最近任务：上次退出时处于压制状态，先恢复", "pkg" to TARGET_PACKAGE)
             release(context, prefs)
         }
-    }
-
-    fun suppress(context: Context, prefs: Prefs) {
-        val pm = context.packageManager
-        if (!installed(pm)) {
-            statusText = "原车最近任务未安装（无需压制）"
-            prefs.setFlag(KEY_APPLIED, false)
-            Logx.i(LogTags.HOME, "原车最近任务：未安装，跳过压制", "pkg" to TARGET_PACKAGE)
-            return
-        }
-        val ok = runCatching {
-            pm.setApplicationEnabledSetting(
-                TARGET_PACKAGE,
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER,
-                PackageManager.DONT_KILL_APP,
-            )
-            pm.getApplicationEnabledSetting(TARGET_PACKAGE) ==
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER
-        }.getOrElse { error ->
-            Logx.w(LogTags.HOME, "原车最近任务：压制失败（继续用本项目最近任务，车机那个可能还会弹）", error)
-            false
-        }
-        prefs.setFlag(KEY_APPLIED, ok)
-        statusText = if (ok) "已压制（$TARGET_PACKAGE 已禁用）" else "压制失败"
-        Logx.i(
-            LogTags.HOME,
-            if (ok) "原车最近任务：已压制" else "原车最近任务：压制失败",
-            "pkg" to TARGET_PACKAGE,
-            "applied" to ok,
-        )
     }
 
     fun release(context: Context, prefs: Prefs) {

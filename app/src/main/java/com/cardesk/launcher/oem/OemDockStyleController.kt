@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * E03 原厂底栏（`CarNavigationBar` / `com.ecarx.systemui.plugin`）实心座舱融合样式与一键无损还原控制器。
  *
  * - **座舱融合实心（`cockpit`）**：通过静态不透明纯色 RRO（`com.cardesk.oemdock.cockpit.overlay`，100% 不透明，零模糊、零轮询、零额外窗口）
- *   将夜间死黑 `#FF000000` 微调为座舱曜石深灰 `#FF12151B`、日间 `#FFF8F8F8` 微调为柔雾灰白 `#FFF2F4F8`，并柔化图标防眩对比度与分割线；
+ *   将底栏统一为全天候曜石深灰 `#FF12151B`（已移除日间灰白皮肤），柔化防眩图标与分割线，与纯夜间 Neon 桌面浑然一体；
  * - **原厂默认底栏（`stock`）**：一键禁用并彻底卸载全部 Dock RRO 覆盖包，安全重载 `com.android.systemui`，100% 无痕恢复出厂底栏；
  * - **行车安全红线**：处于 `D` / `R` 挡或车速 > 0 时严禁重载 `com.android.systemui`，待挂入 `P` 挡或下次启动自动生效。
  */
@@ -32,7 +32,7 @@ object OemDockStyleController {
 
     const val COCKPIT_RRO_PKG = "com.cardesk.oemdock.cockpit.overlay"
     const val COCKPIT_RRO_ASSET = "oem-dock-cockpit-overlay.apk"
-    const val COCKPIT_RRO_VERSION = 1
+    const val COCKPIT_RRO_VERSION = 4
 
     val LEGACY_GLASS_RRO_PKGS = listOf(
         "com.cardesk.oemdock.glass.overlay",
@@ -130,7 +130,7 @@ object OemDockStyleController {
                     if (changedSystemUi) {
                         Thread.sleep(500L)
                         val reloaded = if (isSafeToReloadSystemUi()) {
-                            OemPluginInstaller.reloadProcessSafely(appCtx, "com.android.systemui")
+                            SystemOps.reloadProcessSafely(appCtx, "com.android.systemui")
                         } else {
                             false
                         }
@@ -178,7 +178,7 @@ object OemDockStyleController {
                     if (changedSystemUi || (!wasEnabled && userTriggered)) {
                         Thread.sleep(450L)
                         val reloaded = if (isSafeToReloadSystemUi()) {
-                            OemPluginInstaller.reloadProcessSafely(appCtx, "com.android.systemui")
+                            SystemOps.reloadProcessSafely(appCtx, "com.android.systemui")
                         } else {
                             false
                         }

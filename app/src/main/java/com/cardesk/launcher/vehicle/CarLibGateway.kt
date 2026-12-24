@@ -325,7 +325,10 @@ class CarLibGateway(private val context: Context) : VehicleGateway {
     }
 
     private fun tryWrite(manager: Any, propId: Int, area: Int, value: Any): Boolean {
-        val valueClass = Class.forName(CLS_PROPERTY_VALUE)
+        val valueClass = runCatching { Class.forName(CLS_PROPERTY_VALUE) }.getOrElse {
+            lastError = "CarPropertyValue 类不存在: ${it.message}"
+            return false
+        }
         // 候选顺序按 AOSP 属性类型排：Float 属性先试 Float，Boolean 属性只试 Boolean
         val candidates: List<Any> = when (value) {
             is Boolean -> listOf(value)

@@ -91,6 +91,9 @@ class MockVehicleGateway(
     @Volatile
     var simTrunkClosed: Boolean = true
 
+    @Volatile
+    var simSunroofOpen: Boolean = false
+
     /**
      * 逐扇模拟开窗（**仅调试用**：`Car3dDebugPose` 的单窗截图需要逐扇值；真车通道不走这里）。
      */

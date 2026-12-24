@@ -235,7 +235,7 @@ object CustomWallpaper {
             val fitted = fitTo(decoded, TARGET_W, TARGET_H)
             if (fitted !== decoded) decoded.recycle()
             fitted
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Logx.w(LogTags.SETTING, "自定义壁纸解码失败", e)
             null
         }
@@ -311,7 +311,7 @@ object CustomWallpaper {
             }
             val bytes = source.inputStream().use { readAllBounded(it) }
             importBytesToGallery(context, bytes, night, updateSlot)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Logx.w(LogTags.SETTING, "自定义壁纸从文件导入失败", e, "path" to source.absolutePath)
             null
         }
@@ -331,7 +331,7 @@ object CustomWallpaper {
                     return null
                 }
             importBytesToGallery(context, bytes, night, updateSlot)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Logx.w(LogTags.SETTING, "自定义壁纸导入失败", e, "uri" to uri.toString())
             null
         }
@@ -517,7 +517,7 @@ object CustomWallpaper {
                 i += 2 + len
             }
             0
-        } catch (e: Exception) {
+        } catch (_: Throwable) {
             0
         }
     }

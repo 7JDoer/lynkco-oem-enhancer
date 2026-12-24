@@ -63,6 +63,8 @@ data class VehicleInfo(
     val windowsOpen: BooleanArray? = null,
     /** 四扇车窗是否**全部关闭**；读不到时为 null。 */
     val windowsAllClosed: Boolean? = null,
+    /** 天窗是否处于开启/翘起状态（`true` = 未关，`false` = 已关，`null` = 暂不可读）。 */
+    val sunroofOpen: Boolean? = null,
     /** 平均油耗（L/100km）；读不到时为 null。 */
     val avgFuelConsumption: Double? = null,
     /** 电瓶电压（V）；读不到时为 null。 */
@@ -142,6 +144,7 @@ data class VehicleInfo(
             trunkClosed == other.trunkClosed &&
             boolArraySame(windowsOpen, other.windowsOpen) &&
             windowsAllClosed == other.windowsAllClosed &&
+            sunroofOpen == other.sunroofOpen &&
             avgFuelConsumption == other.avgFuelConsumption &&
             nullableFloatSame(batteryVoltage, other.batteryVoltage) &&
             batteryEnergyLevel == other.batteryEnergyLevel &&
@@ -215,6 +218,8 @@ private object SignalTrace {
 private const val DRIVE_MODE_FAIL_RETRY_MS = 10_000L
 @Volatile
 private var driveModeFailNextTryAt = 0L
+@Volatile
+private var lastValidDriveModeRaw: Int? = null
 
 /** 当前网关能给出的车辆概览；真车通道暂时只提供温度/续航这类基础项。 */
 fun currentVehicleInfo(): VehicleInfo {
@@ -265,7 +270,8 @@ fun currentVehicleInfo(): VehicleInfo {
             doorsClosed = gw.simDoorsClosed.map { it },
             doorsAllClosed = true,
             windowsOpen = gw.simWindowsOpen.copyOf(),
-            windowsAllClosed = true,
+            windowsAllClosed = gw.simWindowsOpen.none { it },
+            sunroofOpen = gw.simSunroofOpen,
             hoodClosed = gw.simHoodClosed,
             trunkClosed = gw.simTrunkClosed,
             driveModeLabel = driveModeRaw?.let { DriveMode.currentShortLabel(it) },
@@ -292,17 +298,17 @@ fun currentVehicleInfo(): VehicleInfo {
                 trip.dteFuelKm ?: trip.dteEleKm
             } else null
             val range = sensorRange ?: ecarxRange ?: vhalRange ?: tripDteRange ?: -1
-            // 驾驶模式：文档口径先读一参 `getFunctionValue(0x22010100)`，
-            // 读不到再退带 zone 的两参（部分固件只实现后者）。
-            // 读不到时退避 10s，避免每轮连续触发 3 次失败 Binder 调用与 CarFunctionValueImpl 错误日志刷屏。
+            // 驾驶模式：优先读一参 `getFunctionValue(0x22010100)`，再退 E03 实车 zone=1 / 0 / 2；
+            // 过滤 253..255 读失败哨兵，并在熄火/服务瞬断期保持最近一次有效驾驶模式，确保首屏左上角常驻稳定不跳「待命」。
             val nowMs = System.currentTimeMillis()
-            driveModeRaw = if (nowMs < driveModeFailNextTryAt) {
+            val freshModeRaw = if (nowMs < driveModeFailNextTryAt) {
                 null
             } else {
                 val raw = try {
-                    gw.readFunction(DriveMode.FUNCTION_DRIVE_MODE_SELECT)
-                        ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, 0)
-                        ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, DriveMode.ZONE)
+                    gw.readFunction(DriveMode.FUNCTION_DRIVE_MODE_SELECT)?.takeUnless { DriveMode.isReadError(it) }
+                        ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, 1)?.takeUnless { DriveMode.isReadError(it) }
+                        ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, 0)?.takeUnless { DriveMode.isReadError(it) }
+                        ?: gw.readValue(DriveMode.FUNCTION_DRIVE_MODE_SELECT, DriveMode.ZONE)?.takeUnless { DriveMode.isReadError(it) }
                 } catch (e: Throwable) {
                     null
                 }
@@ -310,9 +316,13 @@ fun currentVehicleInfo(): VehicleInfo {
                     driveModeFailNextTryAt = nowMs + DRIVE_MODE_FAIL_RETRY_MS
                 } else {
                     driveModeFailNextTryAt = 0L
+                    if (DriveMode.normalizeModeId(raw) != DriveMode.SELECTION_NONE || raw in 1..11) {
+                        lastValidDriveModeRaw = raw
+                    }
                 }
                 raw
             }
+            driveModeRaw = freshModeRaw ?: lastValidDriveModeRaw
             val driveMode = driveModeRaw?.let { DriveMode.currentShortLabel(it) }
             // 胎压：AdaptAPI 的 TPMS 通道
             val tires = gw.tirePressures()
@@ -357,15 +367,24 @@ fun currentVehicleInfo(): VehicleInfo {
                 ?: battVoltage?.takeIf { it > 0f }?.let { v ->
                     if (v >= 11.8f) BatteryVoltageProbe.ENERGY_LEVEL_HIGH else BatteryVoltageProbe.ENERGY_LEVEL_LOW
                 }
-            val phevClusterFuel = if (signalsReady) EcarxSignals.phevClusterAlignedFuel() else null
+            val resolvedTripKm = trip.tripKm ?: trip2Fallback?.distanceKm
+            val phevClusterFuel = EcarxSignals.phevClusterAlignedFuel(
+                context = ctx,
+                liveTripKm = resolvedTripKm,
+            )
             val resolvedAmbientTemp = EcarxSignals.ambientTempC()
                 ?: gw.ambientTempC()
                 ?: CarBodySignals.readOutsideTempC()
                 ?: Float.NaN
+            val resolvedSpeedKmh = (
+                AdaptapiSensors.pollCarSpeedKmh()
+                    ?: (if (signalsReady) EcarxSignals.speedKmh() else null)
+                    ?: 0
+                ).coerceAtLeast(0)
             VehicleInfo(
                 rangeKm = range,
                 odometerKm = odometer,
-                speedKmh = 0,
+                speedKmh = resolvedSpeedKmh,
                 gear = resolvedGear,
                 ambientTemp = resolvedAmbientTemp,
                 driveModeLabel = driveMode,
@@ -383,6 +402,7 @@ fun currentVehicleInfo(): VehicleInfo {
                 trunkClosed = body.trunk,
                 windowsOpen = windows.open,
                 windowsAllClosed = windows.allClosed,
+                sunroofOpen = WindowState.resolveSunroofOpen(gw, signalsReady),
                 // 平均油耗优先级（E03 实车 27.8km 全程日志与字节码核实）：
                 // 1. 优先读 DIM 仪表盘广播表显平均油耗（CarSignalManager.getFuCnsAvg / 0x7356）；
                 // 2. 次选 PA_TS_fuelStats100(5km桶) + PA_TS_fuelStats10(0.5km桶) + 尾段 + 驻车怠速全程融合（对齐仪表盘行程 2 表显）；
@@ -407,7 +427,7 @@ fun currentVehicleInfo(): VehicleInfo {
                 coolantWarnEvent = AdaptapiSensors.coolantWarnEvent().takeIf { it > 0 },
                 fuelLowWarnEvent = AdaptapiSensors.fuelLowWarnEvent().takeIf { it > 0 },
                 tripFuelConsumption = phevClusterFuel?.totalLiters ?: trip.tripFuelConsumption,
-                tripKm = trip.tripKm ?: trip2Fallback?.distanceKm,
+                tripKm = resolvedTripKm,
                 tripDurationMs = trip.tripDurationMs ?: trip2Fallback?.durationMs?.toDouble(),
                 trip1Km = trip1?.distanceKm,
                 trip1DurationMin = trip1?.durationMinutes,

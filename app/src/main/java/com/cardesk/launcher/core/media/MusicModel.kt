@@ -134,6 +134,69 @@ class LyricTimeline(val lines: List<LyricLine>) {
     }
 
     /**
+     * 将蓝牙 AVRCP / 会话实时上报的当前歌词句 [live] 对齐到多行 LRC 时间轴行号：
+     * 1. 归一化剥除空格、逗号、省略号与标点差异（解决长句歌词 LRC 用空格分句、移动端 AVRCP 用逗号或截断导致失配）；
+     * 2. 在 [rawIndex] ±5 行窗口内优先匹配归一化全等行，其次匹配有效子句（较短串归一化长度 ≥ 4），同级取距 [rawIndex] 最近行（平局偏向 [prevIndex]）；
+     * 3. 连续播放未发生回退拖动（`!seekedBackward`）时启用单调前进锁：蓝牙 `live` 常比 `positionMs` 早到 150~450ms，
+     *    在 `rawIndex` 追上之前绝不倒退回 `prevIndex - 1`，根治长句歌词跨分句或空帧时的上下跳闪。
+     */
+    fun alignLiveIndex(
+        rawIndex: Int,
+        live: String,
+        prevIndex: Int = -1,
+        seekedBackward: Boolean = false,
+    ): Int {
+        if (lines.isEmpty()) return -1
+        if (lines.size == 1) return rawIndex.coerceAtLeast(0)
+        val strippedLive = live.trim().trimEnd('.', '…')
+        val normLive = LyricMatch.normalize(strippedLive)
+        var candidate = rawIndex
+        if (normLive.length >= 2) {
+            val base = if (rawIndex >= 0) rawIndex else 0
+            val lo = (base - 5).coerceAtLeast(0)
+            val hi = (base + 5).coerceAtMost(lines.lastIndex)
+            var bestIdx = -1
+            var bestTier = 0
+            var bestDist = Int.MAX_VALUE
+            for (idx in lo..hi) {
+                val normTxt = LyricMatch.normalize(lines[idx].text)
+                if (normTxt.length < 2) continue
+                val tier = when {
+                    normTxt == normLive -> 2
+                    minOf(normTxt.length, normLive.length) >= 4 &&
+                        (normTxt.contains(normLive) || normLive.contains(normTxt)) -> 1
+                    else -> 0
+                }
+                if (tier <= 0) continue
+                val dist = kotlin.math.abs(idx - base)
+                val better = when {
+                    tier > bestTier -> true
+                    tier < bestTier -> false
+                    dist < bestDist -> true
+                    dist == bestDist && idx == prevIndex -> true
+                    else -> false
+                }
+                if (better) {
+                    bestTier = tier
+                    bestDist = dist
+                    bestIdx = idx
+                }
+            }
+            if (bestIdx >= 0) {
+                candidate = bestIdx
+            }
+        }
+        if (!seekedBackward &&
+            prevIndex in lines.indices &&
+            candidate < prevIndex &&
+            prevIndex - rawIndex.coerceAtLeast(0) <= 2
+        ) {
+            return prevIndex
+        }
+        return candidate
+    }
+
+    /**
      * 当前行擦除比例 0..1。
      *
      * 末行的跨度取**剩余时长**（曲目总长），总长不可用时退化为 +5000ms
@@ -683,6 +746,89 @@ object MediaText {
         return t
     }
 
+    private val CJK_REGEX = Regex("""[\u4e00-\u9fff]""")
+    private val SPACED_DASH_REGEX = Regex("""\s+[-–—]\s+""")
+
+    private fun Char.isAsciiAlnum(): Boolean =
+        (this in 'a'..'z') || (this in 'A'..'Z') || (this in '0'..'9')
+
+    /**
+     * 拆分移动端「车载蓝牙歌词」写入 `METADATA_KEY_ARTIST` 的 `"<真歌名>-<真歌手>"` 组合串：
+     * - 支持紧凑中文组合（如 `"我是如此相信-周杰伦"`、`"遗憾-许美静"`、`"Mojito-周杰伦"`、`"给我一个理由忘记-A-Lin"`）；
+     * - 支持带空白分隔的组合（如 `"Shape of You - Ed Sheeran"`、`"Re-born - 周杰伦"`）；
+     * - 绝不切分中点 `·`（保护 `"长谈·脱不花"`、`"卡尔·萨根"`）与纯英文无空格连字符艺名（保护 `"A-Lin"`、`"G-Dragon"`、`"Jay-Z"`）。
+     */
+    fun splitAvrcpTitleArtistCombo(raw: String?): Pair<String, String>? {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty() || isPlaceholderTrackTitle(s)) return null
+
+        // 1) 优先按带两侧空白的 ` - ` 从右侧切分
+        val spacedMatches = SPACED_DASH_REGEX.findAll(s).toList()
+        if (spacedMatches.isNotEmpty()) {
+            val lastMatch = spacedMatches.last()
+            val left = s.substring(0, lastMatch.range.first).trim()
+            val right = s.substring(lastMatch.range.last + 1).trim()
+            if (left.isNotEmpty() && right.isNotEmpty() &&
+                !isPlaceholderTrackTitle(left) && !isPlaceholderTrackTitle(right)
+            ) {
+                return left to right
+            }
+        }
+
+        // 2) 紧凑无空格连字符：
+        //    a) 含中文字符时，仅在非纯英文/数字词内连字符处从右侧切分（保护 `给我一个理由忘记-A-Lin`）；
+        //    b) 纯英文时（如实车 `Communication-The Cardigans`），仅在总串包含多词空格且非连字符教名前缀时单点切分（保护 `A-Lin` / `G-Dragon` / `Jean-Michel Jarre`）。
+        if (!CJK_REGEX.containsMatchIn(s)) {
+            if (!s.contains(' ')) return null
+            val dashCount = s.count { it == '-' || it == '–' || it == '—' }
+            if (dashCount != 1) return null
+            val idx = s.indexOfFirst { it == '-' || it == '–' || it == '—' }
+            if (idx <= 1 || idx >= s.lastIndex - 1) return null
+            val left = s.substring(0, idx).trim()
+            val right = s.substring(idx + 1).trim()
+            val givenPrefixes = setOf("jean", "anne", "marie", "pierre", "saint", "st")
+            if (!left.contains(' ') && left.lowercase() in givenPrefixes) return null
+            if (left.isNotEmpty() && right.isNotEmpty() &&
+                !isPlaceholderTrackTitle(left) && !isPlaceholderTrackTitle(right)
+            ) {
+                return left to right
+            }
+            return null
+        }
+        var splitIdx = -1
+        for (i in s.lastIndex downTo 1) {
+            val ch = s[i]
+            if (ch == '-' || ch == '–' || ch == '—') {
+                if (i >= s.lastIndex) continue
+                val prev = s[i - 1]
+                val next = s[i + 1]
+                if (!(prev.isAsciiAlnum() && next.isAsciiAlnum())) {
+                    splitIdx = i
+                    break
+                }
+            }
+        }
+        if (splitIdx <= 0 || splitIdx >= s.lastIndex) return null
+        val left = s.substring(0, splitIdx).trim()
+        val right = s.substring(splitIdx + 1).trim()
+        if (left.isEmpty() || right.isEmpty() ||
+            isPlaceholderTrackTitle(left) || isPlaceholderTrackTitle(right)
+        ) {
+            return null
+        }
+        return left to right
+    }
+
+    /**
+     * 当 `DISPLAY_TITLE` 为空（如蓝牙 AVRCP）且 `ARTIST` 携带 `"<真歌名>-<真歌手>"` 时直接提取权威真歌名，
+     * 避免半途接入或切歌首帧就是歌词句时把第一句歌词误锁成歌名。
+     */
+    fun extractAvrcpComboSong(meta: Meta?): String? {
+        if (meta == null || meta.displayTitle.isNotBlank()) return null
+        val raw = meta.artist.ifBlank { meta.albumArtist.ifBlank { meta.subtitle } }
+        return splitAvrcpTitleArtistCombo(raw)?.first
+    }
+
     fun hasTitleArtistSeparator(value: String): Boolean =
         value.contains('-') || value.contains('–') || value.contains('—') ||
             value.contains('·') || value.contains('•') || value.contains('‧')
@@ -695,19 +841,21 @@ object MediaText {
     ): Boolean {
         if (value.isNullOrEmpty()) return false
         val t = value.trim()
+        if (splitAvrcpTitleArtistCombo(t) != null) return true
         if (!hasTitleArtistSeparator(t)) return false
         var titleRef = title
         if (titleRef.isNullOrEmpty()) titleRef = fallback
         if (!titleRef.isNullOrEmpty() && !unstableTitle(titleRef) && t.contains(titleRef.trim())) return true
         val a = artist
-        if (a.isNullOrEmpty() || !t.contains(a.trim()) || t.length <= a.trim().length + 2) {
-            return Regex("""(?s).{1,80}\s*[-–—·•‧]\s*.{1,80}""").matches(t)
+        if (!a.isNullOrEmpty() && t.contains(a.trim()) && t.length > a.trim().length + 2) {
+            return true
         }
-        return true
+        return false
     }
 
     fun unwrapTitleArtistCombo(value: String?, displayTitle: String?, title: String?): String {
         if (value.isNullOrEmpty()) return value.orEmpty()
+        splitAvrcpTitleArtistCombo(value)?.let { return it.second }
         if (!looksLikeTitleArtistCombo(value, null, displayTitle, title)) return value
         val parts = value.trim().split(Regex("""\s*[-–—·•‧]\s*"""), limit = 2)
         return if (parts.size != 2 || parts[1].isEmpty()) value else parts[1].trim()
@@ -722,8 +870,8 @@ object MediaText {
     /**
      *
      * - 普通来源：MediaDescription.title → TITLE（跳过 `Not Provided` 等占位标题）；
-     * - 「歌词型来源」（本地/蓝牙/USB 等）：DISPLAY_TITLE → TITLE（跳过占位标题与不稳定标题），
-     *   并且在允许回退时保留上一首歌名。
+     * - 「歌词型来源」（本地/蓝牙/USB 等）：优先认 `ARTIST` 中的 `"<歌名>-<歌手>"` 蓝牙歌词权威歌名，
+     *   其次 DISPLAY_TITLE → TITLE（跳过占位标题与不稳定标题），并在允许回退时保留上一首歌名。
      */
     fun resolveTrackName(
         meta: Meta?,
@@ -731,7 +879,8 @@ object MediaText {
         lyricTitleSource: Boolean,
         allowFallback: Boolean,
     ): String? {
-        if (meta == null) return if (lastTitle.isNullOrEmpty()) null else lastTitle
+        val cleanLast = lastTitle?.takeUnless { isPlaceholderTrackTitle(it) }
+        if (meta == null) return if (cleanLast.isNullOrEmpty()) null else cleanLast
         if (!lyricTitleSource) {
             if (meta.descriptionTitle.isNotEmpty() && !isPlaceholderTrackTitle(meta.descriptionTitle)) {
                 return meta.descriptionTitle
@@ -741,10 +890,12 @@ object MediaText {
             }
             return meta.descriptionTitle.ifEmpty { meta.title }
         }
-        if (!allowFallback && !lastTitle.isNullOrEmpty() && !isPlaceholderTrackTitle(lastTitle)) return lastTitle
+        val comboSong = extractAvrcpComboSong(meta)
+        if (!comboSong.isNullOrEmpty()) return comboSong
+        if (!allowFallback && !cleanLast.isNullOrEmpty()) return cleanLast
         val first = firstStableSongTitle(meta.displayTitle, meta.title)
         if (!first.isNullOrEmpty()) return first
-        if (lastTitle.isNullOrEmpty() || isPlaceholderTrackTitle(lastTitle)) {
+        if (cleanLast.isNullOrEmpty()) {
             if (meta.displayTitle.isNotEmpty() && !isPlaceholderTrackTitle(meta.displayTitle)) {
                 return meta.displayTitle
             }
@@ -753,7 +904,7 @@ object MediaText {
             }
             return meta.displayTitle.ifEmpty { meta.title }
         }
-        return lastTitle
+        return cleanLast
     }
 
     /**

@@ -325,21 +325,12 @@ object VideoWallpaper {
                 return false
             }
             copyToWallpaper(context, input, night)
-        } catch (e: Exception) {
-            // 失败时**不动**已导入的旧壁纸（原子改名保证了它还在）。
+        } catch (e: Throwable) {
             Logx.w(LogTags.SETTING, "视频壁纸导入失败", e)
             false
         }
     }
 
-    /**
-     * 从**文件**导入视频（应用内视频列表给的是路径）。
-     *
-     * 车机上系统选择器不可靠（见 [VideoLibrary] 的说明），
-     * 我们自己列出存储里的视频文件，用户点哪个就导哪个。
-     *
-     * @param file 视频文件（车机上是共享存储里的绝对路径）。
-     */
     fun importFromFile(context: Context, file: File, night: Boolean = false): Boolean {
         return try {
             Logx.i(
@@ -354,8 +345,7 @@ object VideoWallpaper {
             }
             val input = FileInputStream(file)
             copyToWallpaper(context, input, night)
-        } catch (e: Exception) {
-            // 失败时**不动**已导入的旧壁纸（原子改名保证了它还在）。
+        } catch (e: Throwable) {
             Logx.w(LogTags.SETTING, "视频壁纸导入失败", e)
             false
         }
@@ -415,8 +405,7 @@ object VideoWallpaper {
                 "path" to out.absolutePath,
             )
             true
-        } catch (e: Exception) {
-            // 只清这次的临时文件：目标文件要么还是旧壁纸、要么已经被原子改名换成新的。
+        } catch (e: Throwable) {
             runCatching { tmp.delete() }
             Logx.w(LogTags.SETTING, "视频壁纸导入失败", e)
             false

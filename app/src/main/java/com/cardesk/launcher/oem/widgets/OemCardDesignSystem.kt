@@ -50,7 +50,7 @@ enum class OemUiStyle(
 }
 
 /**
- * 5 套四字统一命名主题色（全套日夜自适应，零刺眼荧光、符合车规防眩光标准）。
+ * Neon 3.0 纯夜座舱精选 3 套激光点缀主题色（严格遵循 ≤ 2% 强调面积纪律，全套纯夜防眩光）。
  */
 enum class OemColorTheme(
     val id: String,
@@ -61,56 +61,42 @@ enum class OemColorTheme(
     val previewBgNight: Int,
     val previewBgDay: Int,
 ) {
-    COBALT(
-        id = "cobalt",
-        label = "石墨钴蓝",
-        subtitle = "理性深灰 · 钴蓝强调",
-        swatchNight = 0xFF3E6AE1.toInt(),
-        swatchDay = 0xFF2D58CC.toInt(),
-        previewBgNight = 0xFF14171D.toInt(),
-        previewBgDay = 0xFFF2F4F7.toInt(),
-    ),
-    EMBER(
-        id = "ember",
-        label = "玄碳炽橙",
-        subtitle = "运动玄碳 · 领克燃橙",
-        swatchNight = 0xFFFF6B2B.toInt(),
-        swatchDay = 0xFFEA580C.toInt(),
-        previewBgNight = 0xFF0E1116.toInt(),
-        previewBgDay = 0xFFECEFF3.toInt(),
-    ),
-    WARM(
-        id = "warm",
-        label = "黑曜暖炭",
-        subtitle = "暖黑曜石 · 琥珀柔光",
-        swatchNight = 0xFFF2B84B.toInt(),
-        swatchDay = 0xFFC27816.toInt(),
-        previewBgNight = 0xFF171614.toInt(),
-        previewBgDay = 0xFFF6F4EE.toInt(),
-    ),
-    MUSE(
-        id = "muse",
-        label = "缪斯霜紫",
-        subtitle = "雾紫暗调 · 霜紫高光",
-        swatchNight = 0xFF9B87F5.toInt(),
-        swatchDay = 0xFF6D54D8.toInt(),
-        previewBgNight = 0xFF16141F.toInt(),
-        previewBgDay = 0xFFF6F5FA.toInt(),
-    ),
     VOLT(
         id = "volt",
         label = "极夜萤绿",
-        subtitle = "矿石深炭 · 萤绿高对比",
-        swatchNight = 0xFF2EF26E.toInt(),
-        swatchDay = 0xFF00B84C.toInt(),
-        previewBgNight = 0xFF111614.toInt(),
-        previewBgDay = 0xFFF3F8F5.toInt(),
+        subtitle = "默认 · 夜视高识别荧光绿",
+        swatchNight = 0xFF2EE66B.toInt(),
+        swatchDay = 0xFF2EE66B.toInt(),
+        previewBgNight = 0xFF0E1414.toInt(),
+        previewBgDay = 0xFF0E1414.toInt(),
+    ),
+    AMBER(
+        id = "amber",
+        label = "琥珀流金",
+        subtitle = "暖色系 · 领克赛道流金黄",
+        swatchNight = 0xFFF5B731.toInt(),
+        swatchDay = 0xFFF5B731.toInt(),
+        previewBgNight = 0xFF141312.toInt(),
+        previewBgDay = 0xFF141312.toInt(),
+    ),
+    GLACIER(
+        id = "glacier",
+        label = "冰川冷青",
+        subtitle = "冷色系 · 北欧极夜冰川青",
+        swatchNight = 0xFF38BDF8.toInt(),
+        swatchDay = 0xFF38BDF8.toInt(),
+        previewBgNight = 0xFF0E131B.toInt(),
+        previewBgDay = 0xFF0E131B.toInt(),
     ),
     ;
 
     companion object {
-        fun fromId(id: String?): OemColorTheme =
-            values().firstOrNull { it.id == id } ?: COBALT
+        fun fromId(id: String?): OemColorTheme = when (id?.trim()?.lowercase()) {
+            "volt" -> VOLT
+            "amber", "warm", "ember" -> AMBER
+            "glacier", "cobalt", "muse", "cyan" -> GLACIER
+            else -> VOLT
+        }
     }
 }
 
@@ -123,7 +109,7 @@ object OemThemeConfig {
         private set
 
     @Volatile
-    var theme: OemColorTheme = OemColorTheme.COBALT
+    var theme: OemColorTheme = OemColorTheme.VOLT
         private set
 
     @Volatile
@@ -225,9 +211,18 @@ data class OemGlassPalette(
     val ok: Int = accent,
     val okSoft: Int = accentSoft,
     val okBorder: Int = accentBorder,
-    val accentInk: Int = 0xFFFFFFFF.toInt(),
+    val accentInk: Int = 0xFF04150B.toInt(),
+    val cardBgEnd: Int = 0xF70D1017.toInt(),
+    val vehicleBg: Int = 0xF711151D.toInt(),
+    val titaniumTop: Int = 0xFF242C3C.toInt(),
+    val titaniumBottom: Int = 0xFF19202D.toInt(),
+    val titaniumRim: Int = 0x2BFFFFFF,
+    val keycapTop: Int = 0xFF161B25.toInt(),
+    val keycapBottom: Int = 0xFF10141C.toInt(),
+    val selectedNeutralBg: Int = 0xFF1D2432.toInt(),
+    val unselectedRowBg: Int = 0xFF12161F.toInt(),
     val uiStyle: OemUiStyle = OemUiStyle.MUSE_FLOW,
-    val colorTheme: OemColorTheme = OemColorTheme.COBALT,
+    val colorTheme: OemColorTheme = OemColorTheme.VOLT,
     val night: Boolean = true,
 ) {
     val isMuse: Boolean get() = true
@@ -269,394 +264,87 @@ data class OemGlassPalette(
 
     companion object {
         val NIGHT: OemGlassPalette get() = of(night = true)
-        val DAY: OemGlassPalette get() = of(night = false)
+        val DAY: OemGlassPalette get() = of(night = true)
 
+        /**
+         * Neon 3.0 方案 D V4 纯夜曜石钛灰调色板：
+         * - 统一 `#080A0F` 深空背景、`#141922 → #0D1017` L1 光学曜石面板、`#11151D` 车况微中枢、
+         *   `#242C3C → #19202D` 拉丝石墨钛灰主琴键、`#1D2432` 无干扰高辨识选中面；
+         * - 切换主题仅切换 ≤ 2% 的激光点缀色（萤绿 `#2EE66B` / 流金 `#F5B731` / 冰青 `#38BDF8`）。
+         */
+        @Suppress("UNUSED_PARAMETER")
         fun of(
-            night: Boolean,
+            night: Boolean = true,
             theme: OemColorTheme = OemThemeConfig.theme,
             style: OemUiStyle = OemThemeConfig.style,
         ): OemGlassPalette {
-            val isMuse = true
-            // 统一 Neon 哑光防眩光矿石实底 + 1px 顶部微高光（零毛玻璃）
-            val cardAlpha = if (night) 0xF2 else 0xF8
-            val softAlpha = if (night) 0xF0 else 0xF6
-            fun a(alpha: Int, rgb: Int): Int = ((alpha and 0xFF) shl 24) or (rgb and 0x00FFFFFF)
-
-            return when (theme) {
-                // ① 石墨钴蓝（默认 · 特斯拉理性冷灰 + 钴蓝）
-                OemColorTheme.COBALT -> if (night) {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0x1A1D23),
-                        softBg = a(softAlpha, 0x232730),
-                        elevatedBg = a(0xF2, 0x2B303B),
-                        canvasBg = 0xFF111317.toInt(),
-                        canvasBgEnd = 0xFF151922.toInt(),
-                        border = if (isMuse) 0x1EFFFFFF else 0x18FFFFFF,
-                        divider = 0x14FFFFFF,
-                        specularRim = if (isMuse) 0x2EFFFFFF else 0,
-                        textMain = 0xFFF3F5F8.toInt(),
-                        textSub = 0xFF9BA3B0.toInt(),
-                        textMuted = 0xFF6F7785.toInt(),
-                        accent = 0xFF3E6AE1.toInt(),
-                        accentSoft = 0x2B3E6AE1,
-                        accentBorder = 0xA83E6AE1.toInt(),
-                        warm = 0xFFF59E0B.toInt(),
-                        warmSoft = 0x26F59E0B,
-                        warmBorder = 0xA6F59E0B.toInt(),
-                        cool = 0xFF38BDF8.toInt(),
-                        coolSoft = 0x2638BDF8,
-                        coolBorder = 0xA638BDF8.toInt(),
-                        danger = 0xFFEF4444.toInt(),
-                        dangerSoft = 0x2AEF4444,
-                        dangerBorder = 0xB8EF4444.toInt(),
-                        ok = 0xFF34D399.toInt(),
-                        okSoft = 0x2434D399,
-                        okBorder = 0x9934D399.toInt(),
-                        carBody = 0xFF2B313C.toInt(),
-                        carGlass = 0xFF13171F.toInt(),
-                        carStroke = 0x33FFFFFF,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = true,
-                    )
-                } else {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0xFFFFFF),
-                        softBg = a(softAlpha, 0xECEFF5),
-                        elevatedBg = 0xFFFFFFFF.toInt(),
-                        canvasBg = 0xFFF2F4F7.toInt(),
-                        canvasBgEnd = 0xFFE6EBF3.toInt(),
-                        border = if (isMuse) 0x180F172A else 0x140F172A,
-                        divider = 0x120F172A,
-                        specularRim = if (isMuse) 0xCCFFFFFF.toInt() else 0,
-                        textMain = 0xFF171A20.toInt(),
-                        textSub = 0xFF5C626E.toInt(),
-                        textMuted = 0xFF88909E.toInt(),
-                        accent = 0xFF2D58CC.toInt(),
-                        accentSoft = 0x1F2D58CC,
-                        accentBorder = 0x992D58CC.toInt(),
-                        warm = 0xFFD97706.toInt(),
-                        warmSoft = 0x1FD97706,
-                        warmBorder = 0x99D97706.toInt(),
-                        cool = 0xFF0284C7.toInt(),
-                        coolSoft = 0x1E0284C7,
-                        coolBorder = 0x960284C7.toInt(),
-                        danger = 0xFFDC2626.toInt(),
-                        dangerSoft = 0x1FDC2626,
-                        dangerBorder = 0xA6DC2626.toInt(),
-                        ok = 0xFF059669.toInt(),
-                        okSoft = 0x1E059669,
-                        okBorder = 0x8C059669.toInt(),
-                        carBody = 0xFFDCE3EC.toInt(),
-                        carGlass = 0xFF64748B.toInt(),
-                        carStroke = 0x300F172A,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = false,
-                    )
+            val accent: Int
+            val accentSoft: Int
+            val accentBorder: Int
+            val accentInk: Int
+            when (theme) {
+                OemColorTheme.VOLT -> {
+                    accent = 0xFF2EE66B.toInt()
+                    accentSoft = 0x242EE66B
+                    accentBorder = 0x8F2EE66B.toInt()
+                    accentInk = 0xFF04160A.toInt()
                 }
-
-                // ② 玄碳炽橙（领克运动玄碳 + 燃橙强调）
-                OemColorTheme.EMBER -> if (night) {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0x13161C),
-                        softBg = a(softAlpha, 0x1B1F27),
-                        elevatedBg = a(0xF2, 0x242A34),
-                        canvasBg = 0xFF090B0E.toInt(),
-                        canvasBgEnd = 0xFF141114.toInt(),
-                        border = if (isMuse) 0x20FFFFFF else 0x18FFFFFF,
-                        divider = 0x14FFFFFF,
-                        specularRim = if (isMuse) 0x2EFFFFFF else 0,
-                        textMain = 0xFFF7F8FA.toInt(),
-                        textSub = 0xFF9AA3B2.toInt(),
-                        textMuted = 0xFF6B7382.toInt(),
-                        accent = 0xFFFF6B2B.toInt(),
-                        accentSoft = 0x2BFF6B2B,
-                        accentBorder = 0xB0FF6B2B.toInt(),
-                        warm = 0xFFF59E0B.toInt(),
-                        warmSoft = 0x26F59E0B,
-                        warmBorder = 0xA6F59E0B.toInt(),
-                        cool = 0xFF38BDF8.toInt(),
-                        coolSoft = 0x2438BDF8,
-                        coolBorder = 0xA038BDF8.toInt(),
-                        danger = 0xFFEF4444.toInt(),
-                        dangerSoft = 0x2AEF4444,
-                        dangerBorder = 0xB8EF4444.toInt(),
-                        ok = 0xFF34D399.toInt(),
-                        okSoft = 0x2434D399,
-                        okBorder = 0x9934D399.toInt(),
-                        carBody = 0xFF282E38.toInt(),
-                        carGlass = 0xFF0F131A.toInt(),
-                        carStroke = 0x33FFFFFF,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = true,
-                    )
-                } else {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0xF9FAFB),
-                        softBg = a(softAlpha, 0xE8EDF3),
-                        elevatedBg = 0xFFFFFFFF.toInt(),
-                        canvasBg = 0xFFECEFF3.toInt(),
-                        canvasBgEnd = 0xFFE8E4E0.toInt(),
-                        border = if (isMuse) 0x18111827 else 0x14111827,
-                        divider = 0x12111827,
-                        specularRim = if (isMuse) 0xCCFFFFFF.toInt() else 0,
-                        textMain = 0xFF111827.toInt(),
-                        textSub = 0xFF566070.toInt(),
-                        textMuted = 0xFF838C9B.toInt(),
-                        accent = 0xFFEA580C.toInt(),
-                        accentSoft = 0x1FEA580C,
-                        accentBorder = 0x9EEA580C.toInt(),
-                        warm = 0xFFD97706.toInt(),
-                        warmSoft = 0x1FD97706,
-                        warmBorder = 0x99D97706.toInt(),
-                        cool = 0xFF0284C7.toInt(),
-                        coolSoft = 0x1E0284C7,
-                        coolBorder = 0x960284C7.toInt(),
-                        danger = 0xFFDC2626.toInt(),
-                        dangerSoft = 0x1FDC2626,
-                        dangerBorder = 0xA6DC2626.toInt(),
-                        ok = 0xFF059669.toInt(),
-                        okSoft = 0x1E059669,
-                        okBorder = 0x8C059669.toInt(),
-                        carBody = 0xFFD8DFE8.toInt(),
-                        carGlass = 0xFF64748B.toInt(),
-                        carStroke = 0x30111827,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = false,
-                    )
+                OemColorTheme.AMBER -> {
+                    accent = 0xFFF5B731.toInt()
+                    accentSoft = 0x24F5B731
+                    accentBorder = 0x94F5B731.toInt()
+                    accentInk = 0xFF1A1102.toInt()
                 }
-
-                // ③ 黑曜暖炭（Obsidian Prism Warm + Alabaster + Amber 灵感）
-                OemColorTheme.WARM -> if (night) {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0x1B1A18),
-                        softBg = a(softAlpha, 0x22201D),
-                        elevatedBg = a(0xF2, 0x2B2824),
-                        canvasBg = 0xFF141413.toInt(),
-                        canvasBgEnd = 0xFF1C1915.toInt(),
-                        border = if (isMuse) 0x20F2EFE9 else 0x16F2EFE9,
-                        divider = 0x14F2EFE9,
-                        specularRim = if (isMuse) 0x2CF5EBD6 else 0,
-                        textMain = 0xFFF2EFE9.toInt(),
-                        textSub = 0xFFA39E93.toInt(),
-                        textMuted = 0xFF787368.toInt(),
-                        accent = 0xFFF2B84B.toInt(),
-                        accentSoft = 0x28F2B84B,
-                        accentBorder = 0xABF2B84B.toInt(),
-                        warm = 0xFFF59E0B.toInt(),
-                        warmSoft = 0x26F59E0B,
-                        warmBorder = 0xA6F59E0B.toInt(),
-                        cool = 0xFF60A5FA.toInt(),
-                        coolSoft = 0x2460A5FA,
-                        coolBorder = 0x9960A5FA.toInt(),
-                        danger = 0xFFEF5350.toInt(),
-                        dangerSoft = 0x2AEF5350,
-                        dangerBorder = 0xB8EF5350.toInt(),
-                        ok = 0xFF4ADE80.toInt(),
-                        okSoft = 0x224ADE80,
-                        okBorder = 0x964ADE80.toInt(),
-                        carBody = 0xFF312E29.toInt(),
-                        carGlass = 0xFF171614.toInt(),
-                        carStroke = 0x33F2EFE9,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = true,
-                    )
-                } else {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0xFFFFFF),
-                        softBg = a(softAlpha, 0xEFECE3),
-                        elevatedBg = 0xFFFFFDF8.toInt(),
-                        canvasBg = 0xFFF6F4EE.toInt(),
-                        canvasBgEnd = 0xFFECE6D9.toInt(),
-                        border = if (isMuse) 0x1A1C1814 else 0x141C1814,
-                        divider = 0x121C1814,
-                        specularRim = if (isMuse) 0xD8FFFFFF.toInt() else 0,
-                        textMain = 0xFF1C1814.toInt(),
-                        textSub = 0xFF574F45.toInt(),
-                        textMuted = 0xFF8A8073.toInt(),
-                        accent = 0xFFC27816.toInt(),
-                        accentSoft = 0x1FC27816,
-                        accentBorder = 0x9EC27816.toInt(),
-                        warm = 0xFFD97706.toInt(),
-                        warmSoft = 0x1FD97706,
-                        warmBorder = 0x99D97706.toInt(),
-                        cool = 0xFF0284C7.toInt(),
-                        coolSoft = 0x1E0284C7,
-                        coolBorder = 0x960284C7.toInt(),
-                        danger = 0xFFDC2626.toInt(),
-                        dangerSoft = 0x1FDC2626,
-                        dangerBorder = 0xA6DC2626.toInt(),
-                        ok = 0xFF15803D.toInt(),
-                        okSoft = 0x1E15803D,
-                        okBorder = 0x8C15803D.toInt(),
-                        carBody = 0xFFE5DFD3.toInt(),
-                        carGlass = 0xFF6B6256.toInt(),
-                        carStroke = 0x301C1814,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = false,
-                    )
-                }
-
-                // ④ 缪斯霜紫（Meta Muse 灵感 · 雾紫玻璃暗调 + 柔薰衣草高光）
-                OemColorTheme.MUSE -> if (night) {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0x1B1924),
-                        softBg = a(softAlpha, 0x252231),
-                        elevatedBg = a(0xF2, 0x2F2B3F),
-                        canvasBg = 0xFF121118.toInt(),
-                        canvasBgEnd = 0xFF1A1626.toInt(),
-                        border = if (isMuse) 0x24F5F3FA else 0x18F5F3FA,
-                        divider = 0x15F5F3FA,
-                        specularRim = if (isMuse) 0x34EAE4FF else 0,
-                        textMain = 0xFFF5F3FA.toInt(),
-                        textSub = 0xFFA7A1BA.toInt(),
-                        textMuted = 0xFF7B7490.toInt(),
-                        accent = 0xFF9B87F5.toInt(),
-                        accentSoft = 0x2D9B87F5,
-                        accentBorder = 0xB29B87F5.toInt(),
-                        warm = 0xFFF5B041.toInt(),
-                        warmSoft = 0x26F5B041,
-                        warmBorder = 0xA6F5B041.toInt(),
-                        cool = 0xFF67C6F7.toInt(),
-                        coolSoft = 0x2467C6F7,
-                        coolBorder = 0xA067C6F7.toInt(),
-                        danger = 0xFFF25F6E.toInt(),
-                        dangerSoft = 0x2AF25F6E,
-                        dangerBorder = 0xB8F25F6E.toInt(),
-                        ok = 0xFF4ADEA8.toInt(),
-                        okSoft = 0x224ADEA8,
-                        okBorder = 0x994ADEA8.toInt(),
-                        carBody = 0xFF2D293B.toInt(),
-                        carGlass = 0xFF161320.toInt(),
-                        carStroke = 0x36F5F3FA,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = true,
-                    )
-                } else {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0xFFFFFF),
-                        softBg = a(softAlpha, 0xECEAF4),
-                        elevatedBg = 0xFFFFFFFF.toInt(),
-                        canvasBg = 0xFFF6F5FA.toInt(),
-                        canvasBgEnd = 0xFFEAE6F7.toInt(),
-                        border = if (isMuse) 0x1A1B1826 else 0x141B1826,
-                        divider = 0x121B1826,
-                        specularRim = if (isMuse) 0xD8FFFFFF.toInt() else 0,
-                        textMain = 0xFF1B1826.toInt(),
-                        textSub = 0xFF5C5670.toInt(),
-                        textMuted = 0xFF8A83A0.toInt(),
-                        accent = 0xFF6D54D8.toInt(),
-                        accentSoft = 0x1E6D54D8,
-                        accentBorder = 0x9E6D54D8.toInt(),
-                        warm = 0xFFD97706.toInt(),
-                        warmSoft = 0x1FD97706,
-                        warmBorder = 0x99D97706.toInt(),
-                        cool = 0xFF0284C7.toInt(),
-                        coolSoft = 0x1E0284C7,
-                        coolBorder = 0x960284C7.toInt(),
-                        danger = 0xFFDC2626.toInt(),
-                        dangerSoft = 0x1FDC2626,
-                        dangerBorder = 0xA6DC2626.toInt(),
-                        ok = 0xFF059669.toInt(),
-                        okSoft = 0x1E059669,
-                        okBorder = 0x8C059669.toInt(),
-                        carBody = 0xFFE1DDF0.toInt(),
-                        carGlass = 0xFF655D7E.toInt(),
-                        carStroke = 0x301B1826,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = false,
-                    )
-                }
-
-                // ⑤ 极夜萤绿（暗矿炭黑哑光底 + 高识别萤绿强调 + 深墨反色字）
-                OemColorTheme.VOLT -> if (night) {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0x111614),
-                        softBg = a(softAlpha, 0x19201D),
-                        elevatedBg = a(0xF2, 0x212B27),
-                        canvasBg = 0xFF0A0E0C.toInt(),
-                        canvasBgEnd = 0xFF111815.toInt(),
-                        border = if (isMuse) 0x20DCFFE8 else 0x17DCFFE8,
-                        divider = 0x14DCFFE8,
-                        specularRim = if (isMuse) 0x2EBEFFD7 else 0,
-                        textMain = 0xFFF2F7F4.toInt(),
-                        textSub = 0xFF98A8A0.toInt(),
-                        textMuted = 0xFF697971.toInt(),
-                        accent = 0xFF2EF26E.toInt(),
-                        accentSoft = 0x292EF26E,
-                        accentBorder = 0xA62EF26E.toInt(),
-                        accentInk = 0xFF05190C.toInt(),
-                        warm = 0xFFF59E0B.toInt(),
-                        warmSoft = 0x26F59E0B,
-                        warmBorder = 0xA6F59E0B.toInt(),
-                        cool = 0xFF38BDF8.toInt(),
-                        coolSoft = 0x2438BDF8,
-                        coolBorder = 0xA038BDF8.toInt(),
-                        danger = 0xFFEF4444.toInt(),
-                        dangerSoft = 0x2AEF4444,
-                        dangerBorder = 0xB8EF4444.toInt(),
-                        ok = 0xFF2EF26E.toInt(),
-                        okSoft = 0x242EF26E,
-                        okBorder = 0x992EF26E.toInt(),
-                        carBody = 0xFF242E29.toInt(),
-                        carGlass = 0xFF0F1512.toInt(),
-                        carStroke = 0x33DCFFE8,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = true,
-                    )
-                } else {
-                    OemGlassPalette(
-                        cardBg = a(cardAlpha, 0xFAFDFB),
-                        softBg = a(softAlpha, 0xEBF3EE),
-                        elevatedBg = 0xFFFFFFFF.toInt(),
-                        canvasBg = 0xFFF2F7F4.toInt(),
-                        canvasBgEnd = 0xFFE5EFE9.toInt(),
-                        border = if (isMuse) 0x180C2418 else 0x140C2418,
-                        divider = 0x120C2418,
-                        specularRim = if (isMuse) 0xD8FFFFFF.toInt() else 0,
-                        textMain = 0xFF121C16.toInt(),
-                        textSub = 0xFF52635A.toInt(),
-                        textMuted = 0xFF7E9086.toInt(),
-                        accent = 0xFF00B84C.toInt(),
-                        accentSoft = 0x1F00B84C,
-                        accentBorder = 0x9900B84C.toInt(),
-                        accentInk = 0xFFFFFFFF.toInt(),
-                        warm = 0xFFD97706.toInt(),
-                        warmSoft = 0x1FD97706,
-                        warmBorder = 0x99D97706.toInt(),
-                        cool = 0xFF0284C7.toInt(),
-                        coolSoft = 0x1E0284C7,
-                        coolBorder = 0x960284C7.toInt(),
-                        danger = 0xFFDC2626.toInt(),
-                        dangerSoft = 0x1FDC2626,
-                        dangerBorder = 0xA6DC2626.toInt(),
-                        ok = 0xFF00A846.toInt(),
-                        okSoft = 0x1E00A846,
-                        okBorder = 0x8C00A846.toInt(),
-                        carBody = 0xFFD8E5DD.toInt(),
-                        carGlass = 0xFF536B5E.toInt(),
-                        carStroke = 0x300C2418,
-                        uiStyle = style,
-                        colorTheme = theme,
-                        night = false,
-                    )
+                OemColorTheme.GLACIER -> {
+                    accent = 0xFF38BDF8.toInt()
+                    accentSoft = 0x2438BDF8
+                    accentBorder = 0x9438BDF8.toInt()
+                    accentInk = 0xFF04141F.toInt()
                 }
             }
+            return OemGlassPalette(
+                cardBg = 0xF5131821.toInt(),
+                cardBgEnd = 0xF70D1017.toInt(),
+                vehicleBg = 0xF711151D.toInt(),
+                softBg = 0xF4151A24.toInt(),
+                elevatedBg = 0xF81D2432.toInt(),
+                canvasBg = 0xFF080A0F.toInt(),
+                canvasBgEnd = 0xFF0A0D14.toInt(),
+                border = 0x10FFFFFF,
+                divider = 0x12FFFFFF,
+                specularRim = 0x1BFFFFFF,
+                textMain = 0xFFF8FAFC.toInt(),
+                textSub = 0xFF94A3B8.toInt(),
+                textMuted = 0xFF64748B.toInt(),
+                accent = accent,
+                accentSoft = accentSoft,
+                accentBorder = accentBorder,
+                accentInk = accentInk,
+                warm = 0xFFF59E0B.toInt(),
+                warmSoft = 0x26F59E0B,
+                warmBorder = 0xA6F59E0B.toInt(),
+                cool = 0xFF38BDF8.toInt(),
+                coolSoft = 0x2438BDF8,
+                coolBorder = 0xA038BDF8.toInt(),
+                danger = 0xFFF43F5E.toInt(),
+                dangerSoft = 0x28F43F5E,
+                dangerBorder = 0xB8F43F5E.toInt(),
+                ok = accent,
+                okSoft = accentSoft,
+                okBorder = accentBorder,
+                carBody = 0xFF282F3B.toInt(),
+                carGlass = 0xFF0F131B.toInt(),
+                carStroke = 0x2EFFFFFF,
+                uiStyle = style,
+                colorTheme = theme,
+                night = true,
+            )
         }
     }
 }
 
-fun oemIsNight(ctx: Context): Boolean =
-    (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-        Configuration.UI_MODE_NIGHT_YES
+@Suppress("UNUSED_PARAMETER")
+fun oemIsNight(ctx: Context): Boolean = true
 
 fun oemScale(ctx: Context): Float {
     val w = ctx.resources.displayMetrics.widthPixels
@@ -664,6 +352,7 @@ fun oemScale(ctx: Context): Float {
 }
 
 fun oemDp(ctx: Context, v: Int): Float = v * oemScale(ctx)
+fun oemDp(ctx: Context, v: Float): Float = v * oemScale(ctx)
 fun oemDpInt(ctx: Context, v: Int): Int = (oemDp(ctx, v) + 0.5f).toInt()
 fun oemSp(ctx: Context, v: Float): Float = v * oemScale(ctx)
 
@@ -700,6 +389,77 @@ fun oemSurfaceBg(
     )
     val layer = LayerDrawable(arrayOf(base, rim))
     val insetX = oemDpInt(ctx, (radiusDp * 0.72f).toInt().coerceAtLeast(10))
+    val strokePx = oemDpInt(ctx, 1).coerceAtLeast(1)
+    layer.setLayerInset(1, insetX, strokePx, insetX, 0)
+    layer.setLayerGravity(1, Gravity.TOP)
+    layer.setLayerHeight(1, strokePx)
+    return layer
+}
+
+/**
+ * 方案 D V4 L1 光学曜石渐变面板（`#141922 → #0D1017` + 顶部 1px 受光边，零灰白实线描边，60fps 零模糊开销）。
+ */
+fun oemObsidianPanelBg(
+    ctx: Context,
+    p: OemGlassPalette,
+    radiusDp: Int = 20,
+    topColor: Int = p.cardBg,
+    bottomColor: Int = p.cardBgEnd,
+    rimColor: Int = p.specularRim,
+): Drawable {
+    val radius = oemDp(ctx, radiusDp)
+    val base = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(topColor, bottomColor),
+    ).apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = radius
+        setStroke(oemDpInt(ctx, 1).coerceAtLeast(1), p.border)
+    }
+    if (rimColor == 0) return base
+    val rim = GradientDrawable(
+        GradientDrawable.Orientation.LEFT_RIGHT,
+        intArrayOf(0x00000000, rimColor, 0x00000000),
+    )
+    val layer = LayerDrawable(arrayOf(base, rim))
+    val insetX = oemDpInt(ctx, (radiusDp * 0.75f).toInt().coerceAtLeast(12))
+    val strokePx = oemDpInt(ctx, 1).coerceAtLeast(1)
+    layer.setLayerInset(1, insetX, strokePx, insetX, 0)
+    layer.setLayerGravity(1, Gravity.TOP)
+    layer.setLayerHeight(1, strokePx)
+    return layer
+}
+
+/**
+ * 方案 D V4 雕塑石墨钛灰琴键 / 2×2 触感键帽材质：
+ * - [primary] = `true`（主播放/暂停琴键、主行动按钮）：提亮一阶拉丝石墨钛灰 `#242C3C → #19202D` + 17% 顶受光亮边；
+ * - [primary] = `false`（上/下曲辅键、2×2 快捷物理键帽）：内敛深钛 `#161B25 → #10141C` + 细腻顶受光边。
+ */
+fun oemTitaniumKeyBg(
+    ctx: Context,
+    p: OemGlassPalette,
+    primary: Boolean = false,
+    radiusDp: Int = 14,
+): Drawable {
+    val radius = oemDp(ctx, radiusDp)
+    val top = if (primary) p.titaniumTop else p.keycapTop
+    val bottom = if (primary) p.titaniumBottom else p.keycapBottom
+    val stroke = if (primary) 0x22FFFFFF else 0x13FFFFFF
+    val rimColor = if (primary) p.titaniumRim else 0x18FFFFFF
+    val base = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(top, bottom),
+    ).apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = radius
+        setStroke(oemDpInt(ctx, 1).coerceAtLeast(1), stroke)
+    }
+    val rim = GradientDrawable(
+        GradientDrawable.Orientation.LEFT_RIGHT,
+        intArrayOf(0x00000000, rimColor, 0x00000000),
+    )
+    val layer = LayerDrawable(arrayOf(base, rim))
+    val insetX = oemDpInt(ctx, (radiusDp * 0.7f).toInt().coerceAtLeast(10))
     val strokePx = oemDpInt(ctx, 1).coerceAtLeast(1)
     layer.setLayerInset(1, insetX, strokePx, insetX, 0)
     layer.setLayerGravity(1, Gravity.TOP)
@@ -800,6 +560,8 @@ enum class OemIcon {
     PAUSE,
     PREV,
     NEXT,
+    FAST_REWIND,
+    FAST_FORWARD,
     HEART,
     HEART_FILLED,
     REPEAT,
@@ -1140,6 +902,36 @@ class OemIconView(
                 path.moveTo(px(5f), py(6f))
                 path.lineTo(px(14.5f), py(12f))
                 path.lineTo(px(5f), py(18f))
+                path.close()
+                canvas.drawPath(path, fillPaint)
+            }
+            OemIcon.FAST_REWIND -> {
+                // 播客模式快退双三角（⏪，不写死秒数，由手机端小宇宙/播客应用自行按步长后退）
+                path.reset()
+                path.moveTo(px(11.6f), py(6.2f))
+                path.lineTo(px(3.8f), py(12f))
+                path.lineTo(px(11.6f), py(17.8f))
+                path.close()
+                canvas.drawPath(path, fillPaint)
+                path.reset()
+                path.moveTo(px(19.8f), py(6.2f))
+                path.lineTo(px(12.0f), py(12f))
+                path.lineTo(px(19.8f), py(17.8f))
+                path.close()
+                canvas.drawPath(path, fillPaint)
+            }
+            OemIcon.FAST_FORWARD -> {
+                // 播客模式快进双三角（⏩，不写死秒数，由手机端小宇宙/播客应用自行按步长前进）
+                path.reset()
+                path.moveTo(px(4.2f), py(6.2f))
+                path.lineTo(px(12.0f), py(12f))
+                path.lineTo(px(4.2f), py(17.8f))
+                path.close()
+                canvas.drawPath(path, fillPaint)
+                path.reset()
+                path.moveTo(px(12.4f), py(6.2f))
+                path.lineTo(px(20.2f), py(12f))
+                path.lineTo(px(12.4f), py(17.8f))
                 path.close()
                 canvas.drawPath(path, fillPaint)
             }
@@ -1496,6 +1288,383 @@ class OemEqBarsView(ctx: Context) : View(ctx) {
             val bh = h * heights[i]
             rect.set(left, h - bh, left + barW, h)
             canvas.drawRoundRect(rect, barW * 0.5f, barW * 0.5f, paint)
+        }
+    }
+}
+
+/**
+ * 蓝牙 / 播客无封面时的专属黑胶声学同心波纹徽章（彻底替代旧版像关机键的单圆圈缺省图）。
+ */
+class OemVinylAcousticEmblemView(ctx: Context) : View(ctx) {
+    private var accentColor: Int = 0xFF2EE66B.toInt()
+    private var playing: Boolean = false
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val centerFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF151B26.toInt()
+    }
+    private val arcRect = RectF()
+    private val barRect = RectF()
+
+    fun setState(accent: Int, isPlaying: Boolean) {
+        if (accentColor != accent || playing != isPlaying) {
+            accentColor = accent
+            playing = isPlaying
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val size = min(width, height).toFloat()
+        if (size <= 0f) return
+        val cx = width * 0.5f
+        val cy = height * 0.5f
+        val u = size / 100f
+
+        // 3 圈精密声学同心纹理
+        ringPaint.strokeWidth = (1.1f * u).coerceAtLeast(1f)
+        ringPaint.color = 0x18FFFFFF
+        canvas.drawCircle(cx, cy, 41f * u, ringPaint)
+        ringPaint.color = 0x13FFFFFF
+        canvas.drawCircle(cx, cy, 32f * u, ringPaint)
+        ringPaint.color = 0x1FFFFFFF
+        canvas.drawCircle(cx, cy, 22.5f * u, ringPaint)
+
+        // 顶部点缀色声学雷达掠弧
+        ringPaint.strokeWidth = (1.7f * u).coerceAtLeast(1.4f)
+        ringPaint.color = (accentColor and 0x00FFFFFF) or (if (playing) 0xA8000000.toInt() else 0x55000000)
+        val rArc = 32f * u
+        arcRect.set(cx - rArc, cy - rArc, cx + rArc, cy + rArc)
+        canvas.drawArc(arcRect, -132f, 84f, false, ringPaint)
+
+        // 中心深曜石圆芯 + 4 柱激光声波
+        canvas.drawCircle(cx, cy, 15.5f * u, centerFill)
+        ringPaint.strokeWidth = (1f * u).coerceAtLeast(1f)
+        ringPaint.color = (accentColor and 0x00FFFFFF) or 0x45000000
+        canvas.drawCircle(cx, cy, 15.5f * u, ringPaint)
+
+        barPaint.color = accentColor
+        val heights = if (playing) floatArrayOf(8f, 15f, 11.5f, 6.5f) else floatArrayOf(5.5f, 10f, 8f, 5f)
+        val barW = (2.2f * u).coerceAtLeast(1.6f)
+        val gap = (2.2f * u).coerceAtLeast(1.6f)
+        val totalW = barW * 4f + gap * 3f
+        var bx = cx - totalW * 0.5f
+        for (i in 0 until 4) {
+            val bh = heights[i] * u
+            barRect.set(bx, cy - bh * 0.5f, bx + barW, cy + bh * 0.5f)
+            canvas.drawRoundRect(barRect, barW * 0.5f, barW * 0.5f, barPaint)
+            bx += barW + gap
+        }
+    }
+}
+
+/**
+ * 方案 D V4 右下 `2×2` 统一双色（冷白外骨架 `#E6ECF5` + 主题点缀色核心笔画）车规线性图标。
+ */
+enum class OemDuotoneKind {
+    CARPLAY_IPHONE,
+    NEON_SLIDERS,
+    WINDOW_VENT,
+    WINDOW_CLOSE_ALL,
+    FRONT_DEFROST,
+}
+
+class OemDuotoneShortcutIconView(
+    ctx: Context,
+    private var kind: OemDuotoneKind,
+) : View(ctx) {
+    private var structureColor: Int = 0xFFE6ECF5.toInt()
+    private var accentColor: Int = 0xFF2EE66B.toInt()
+
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val path = Path()
+    private val rect = RectF()
+
+    fun setColors(structure: Int, accent: Int) {
+        if (structureColor != structure || accentColor != accent) {
+            structureColor = structure
+            accentColor = accent
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val size = min(width, height).toFloat()
+        if (size <= 0f) return
+        val ox = (width - size) * 0.5f
+        val oy = (height - size) * 0.5f
+        val u = size / 24f
+        val sw = (1.85f * u).coerceAtLeast(1.6f)
+        strokePaint.strokeWidth = sw
+        fun px(v: Float) = ox + v * u
+        fun py(v: Float) = oy + v * u
+
+        when (kind) {
+            OemDuotoneKind.CARPLAY_IPHONE -> {
+                // 冷白 iPhone 圆角机身 + 顶部灵动岛
+                strokePaint.color = structureColor
+                rect.set(px(5.2f), py(2.3f), px(16.8f), py(21.7f))
+                canvas.drawRoundRect(rect, 2.8f * u, 2.8f * u, strokePaint)
+                canvas.drawLine(px(9.6f), py(5.0f), px(12.4f), py(5.0f), strokePaint)
+
+                // 点缀色核心：CarPlay 投屏播放三角 + 右侧无线连接声波弧
+                fillPaint.color = accentColor
+                path.reset()
+                path.moveTo(px(9.5f), py(10.0f))
+                path.lineTo(px(13.6f), py(12.6f))
+                path.lineTo(px(9.5f), py(15.2f))
+                path.close()
+                canvas.drawPath(path, fillPaint)
+
+                strokePaint.color = accentColor
+                rect.set(px(14.8f), py(8.5f), px(21.2f), py(15.5f))
+                canvas.drawArc(rect, -42f, 84f, false, strokePaint)
+            }
+
+            OemDuotoneKind.NEON_SLIDERS -> {
+                // 冷白双层调校滑轨
+                strokePaint.color = structureColor
+                canvas.drawLine(px(3.5f), py(8.2f), px(6.8f), py(8.2f), strokePaint)
+                canvas.drawLine(px(13.2f), py(8.2f), px(20.5f), py(8.2f), strokePaint)
+                canvas.drawLine(px(3.5f), py(15.8f), px(10.8f), py(15.8f), strokePaint)
+                canvas.drawLine(px(17.2f), py(15.8f), px(20.5f), py(15.8f), strokePaint)
+
+                // 点缀色双枚精调滑块圆环
+                strokePaint.color = accentColor
+                canvas.drawCircle(px(10.0f), py(8.2f), 2.5f * u, strokePaint)
+                canvas.drawCircle(px(14.0f), py(15.8f), 2.5f * u, strokePaint)
+            }
+
+            OemDuotoneKind.WINDOW_VENT -> {
+                // 冷白车门窗框梯形外轮廓
+                strokePaint.color = structureColor
+                path.reset()
+                path.moveTo(px(3.8f), py(11.5f))
+                path.lineTo(px(7.4f), py(5.5f))
+                path.lineTo(px(18.6f), py(5.5f))
+                path.lineTo(px(20.2f), py(11.5f))
+                path.lineTo(px(20.2f), py(19.2f))
+                path.lineTo(px(3.8f), py(19.2f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+
+                // 点缀色微降玻璃上沿与柔和透气气流线
+                strokePaint.color = accentColor
+                canvas.drawLine(px(6.5f), py(12.2f), px(17.5f), py(12.2f), strokePaint)
+                path.reset()
+                path.moveTo(px(8.0f), py(8.8f))
+                path.quadTo(px(10.6f), py(7.4f), px(12.8f), py(8.8f))
+                path.quadTo(px(14.8f), py(10.0f), px(16.8f), py(8.6f))
+                canvas.drawPath(path, strokePaint)
+            }
+
+            OemDuotoneKind.WINDOW_CLOSE_ALL -> {
+                // 冷白车窗+顶棚闭合外轮廓
+                strokePaint.color = structureColor
+                path.reset()
+                path.moveTo(px(3.8f), py(11.5f))
+                path.lineTo(px(7.4f), py(5.5f))
+                path.lineTo(px(18.6f), py(5.5f))
+                path.lineTo(px(20.2f), py(11.5f))
+                path.lineTo(px(20.2f), py(19.2f))
+                path.lineTo(px(3.8f), py(19.2f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+
+                // 点缀色核心：顶部天窗封顶亮线 + 向上升窗闭合箭头
+                strokePaint.color = accentColor
+                canvas.drawLine(px(8.2f), py(5.5f), px(17.6f), py(5.5f), strokePaint)
+                canvas.drawLine(px(12.2f), py(16.4f), px(12.2f), py(9.2f), strokePaint)
+                path.reset()
+                path.moveTo(px(9.2f), py(12.2f))
+                path.lineTo(px(12.2f), py(9.0f))
+                path.lineTo(px(15.2f), py(12.2f))
+                canvas.drawPath(path, strokePaint)
+            }
+
+            OemDuotoneKind.FRONT_DEFROST -> {
+                // 冷白前挡风弧形扇面
+                strokePaint.color = structureColor
+                path.reset()
+                path.moveTo(px(3.4f), py(14.5f))
+                path.lineTo(px(6.0f), py(6.2f))
+                path.quadTo(px(12.0f), py(4.2f), px(18.0f), py(6.2f))
+                path.lineTo(px(20.6f), py(14.5f))
+                path.quadTo(px(12.0f), py(12.8f), px(3.4f), py(14.5f))
+                path.close()
+                canvas.drawPath(path, strokePaint)
+
+                // 点缀色三道上升除雾热气流
+                strokePaint.color = accentColor
+                for (wx in floatArrayOf(8.2f, 12.0f, 15.8f)) {
+                    path.reset()
+                    path.moveTo(px(wx), py(19.8f))
+                    path.quadTo(px(wx + 1.1f), py(17.4f), px(wx), py(15.2f))
+                    path.quadTo(px(wx - 1.1f), py(13.0f), px(wx), py(10.6f))
+                    canvas.drawPath(path, strokePaint)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 车况微中枢右上角极简 `1.75dp` 线性天气矢量图标（晴 / 多云 / 阴 / 雨 / 雪）。
+ */
+class OemMinimalWeatherGlyphView(ctx: Context) : View(ctx) {
+    private var skyText: String = "多云"
+    private var strokeColor: Int = 0xFFCBD5E1.toInt()
+    private var accentColor: Int = 0xFF2EE66B.toInt()
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+    private val rect = RectF()
+
+    fun setState(sky: String, stroke: Int, accent: Int) {
+        if (skyText != sky || strokeColor != stroke || accentColor != accent) {
+            skyText = sky
+            strokeColor = stroke
+            accentColor = accent
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val size = min(width, height).toFloat()
+        if (size <= 0f) return
+        val ox = (width - size) * 0.5f
+        val oy = (height - size) * 0.5f
+        val u = size / 24f
+        paint.strokeWidth = (1.75f * u).coerceAtLeast(1.4f)
+        fun px(v: Float) = ox + v * u
+        fun py(v: Float) = oy + v * u
+
+        val isRain = skyText.contains("雨")
+        val isSnow = skyText.contains("雪")
+        val isClear = skyText.contains("晴") && !skyText.contains("云") && !skyText.contains("阴")
+
+        if (isClear) {
+            paint.color = accentColor
+            canvas.drawCircle(px(12f), py(12f), 4.4f * u, paint)
+            paint.color = strokeColor
+            for (i in 0 until 8) {
+                val a = Math.toRadians(i * 45.0)
+                canvas.drawLine(
+                    px(12f + (6.8 * cos(a)).toFloat()),
+                    py(12f + (6.8 * sin(a)).toFloat()),
+                    px(12f + (9.0 * cos(a)).toFloat()),
+                    py(12f + (9.0 * sin(a)).toFloat()),
+                    paint,
+                )
+            }
+            return
+        }
+
+        // Cloud contour
+        paint.color = strokeColor
+        path.reset()
+        path.moveTo(px(6.8f), py(16.8f))
+        path.cubicTo(px(4.2f), py(16.8f), px(3.0f), py(14.8f), px(3.5f), py(12.6f))
+        path.cubicTo(px(3.9f), py(10.8f), px(5.6f), py(9.8f), px(7.2f), py(10.0f))
+        path.cubicTo(px(8.2f), py(7.2f), px(11.4f), py(6.2f), px(13.8f), py(7.8f))
+        path.cubicTo(px(15.2f), py(8.7f), px(15.9f), py(10.2f), px(16.1f), py(11.3f))
+        path.cubicTo(px(18.4f), py(11.3f), px(20.2f), py(12.9f), px(20.0f), py(15.0f))
+        path.cubicTo(px(19.8f), py(16.2f), px(18.5f), py(16.8f), px(17.0f), py(16.8f))
+        path.close()
+        canvas.drawPath(path, paint)
+
+        if (isRain) {
+            paint.color = accentColor
+            canvas.drawLine(px(8.5f), py(19.0f), px(7.3f), py(21.4f), paint)
+            canvas.drawLine(px(12.5f), py(19.0f), px(11.3f), py(21.4f), paint)
+            canvas.drawLine(px(16.3f), py(19.0f), px(15.1f), py(21.4f), paint)
+        } else if (isSnow) {
+            paint.color = accentColor
+            canvas.drawPoint(px(8.5f), py(20.2f), paint)
+            canvas.drawPoint(px(12.5f), py(20.8f), paint)
+            canvas.drawPoint(px(16.3f), py(20.2f), paint)
+        } else if (!skyText.contains("阴") && !skyText.contains("雾")) {
+            // Subtle upper-right sun arc for partly cloudy
+            paint.color = accentColor
+            rect.set(px(13.0f), py(4.2f), px(19.6f), py(10.8f))
+            canvas.drawArc(rect, -110f, 155f, false, paint)
+        }
+    }
+}
+
+/**
+ * 方案 D V4 全宽激光进度条（细锐 3.5~4dp 轨道 + 主题点缀色激光填充 + 发光圆点定位头）。
+ */
+class OemLaserProgressBar(ctx: Context) : View(ctx) {
+    var max: Int = 1000
+    var progress: Int = 0
+        set(value) {
+            val clamped = value.coerceIn(0, max.coerceAtLeast(1))
+            if (field != clamped) {
+                field = clamped
+                invalidate()
+            }
+        }
+    private var trackColor: Int = 0x1AFFFFFF
+    private var accentColor: Int = 0xFF2EE66B.toInt()
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rect = RectF()
+
+    fun setColors(track: Int, accent: Int) {
+        if (trackColor != track || accentColor != accent) {
+            trackColor = track
+            accentColor = accent
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val barH = (oemDp(context, 4)).coerceAtMost(h * 0.42f).coerceAtLeast(2.5f)
+        val cy = h * 0.5f
+        val thumbR = (barH * 1.15f).coerceAtLeast(3.5f)
+        val left = thumbR
+        val right = (w - thumbR).coerceAtLeast(left + 1f)
+        val span = right - left
+
+        trackPaint.color = trackColor
+        rect.set(left, cy - barH * 0.5f, right, cy + barH * 0.5f)
+        canvas.drawRoundRect(rect, barH * 0.5f, barH * 0.5f, trackPaint)
+
+        val frac = if (max > 0) (progress.toFloat() / max.toFloat()).coerceIn(0f, 1f) else 0f
+        if (frac > 0.002f) {
+            val fx = left + span * frac
+            fillPaint.color = accentColor
+            rect.set(left, cy - barH * 0.5f, fx.coerceAtLeast(left + barH), cy + barH * 0.5f)
+            canvas.drawRoundRect(rect, barH * 0.5f, barH * 0.5f, fillPaint)
+
+            haloPaint.color = (accentColor and 0x00FFFFFF) or 0x42000000
+            canvas.drawCircle(fx, cy, thumbR * 1.65f, haloPaint)
+            canvas.drawCircle(fx, cy, thumbR, fillPaint)
         }
     }
 }

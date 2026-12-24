@@ -1,7 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="navibar_bg">#fff2f4f8</color>
-    <color name="dock_icon_default">#ff181c24</color>
-    <color name="navigation_bar_text_color">#ff181c24</color>
-    <color name="dock_line">#140f172a</color>
+    <color name="navibar_bg">#ff0a0d12</color>
+    <color name="dock_icon_default">#ffe6ecf5</color>
+    <color name="navigation_bar_text_color">#ffe6ecf5</color>
+    <color name="status_bar_text_color">#ffe6ecf5</color>
+    <color name="dock_line">#12ffffff</color>
+    <color name="air_center_area_eco_auto_color">#ff17b567</color>
+    <color name="color_panel_bg">#ff0e121a</color>
+    <color name="color_panel_line">#26ffffff</color>
+    <color name="esc_sport_bg">#d90a0d12</color>
+    <color name="hvac_single_temp_background_color">#ff232a36</color>
+    <color name="reset_bg">#ff1c2230</color>
+    <color name="reset_big_bg">#d9000000</color>
+    <color name="reset_title">#ffe6ecf5</color>
+    <color name="tv_panel_ac">#ffe6ecf5</color>
+    <color name="tv_panel_edit">#e6e6ecf5</color>
+    <color name="tv_panel_item_name">#ffe6ecf5</color>
+    <color name="tv_panel_reset">#ffe6ecf5</color>
 </resources>

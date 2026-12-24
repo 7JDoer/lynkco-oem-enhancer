@@ -837,7 +837,7 @@ object OfficialMediaBridge {
             var apiClass: Class<*>? = null
             try {
                 apiClass = Class.forName("$SDK_PACKAGE.MediaCenterAPI", true, loader)
-            } catch (e: ClassNotFoundException) {
+            } catch (e: Throwable) {
                 // 车机上 SDK 不是装在我们进程里，而是挂在原车 SystemUI 插件包里
                 loader = ctx.createPackageContext(
                     PLUGIN_PACKAGE,
@@ -857,15 +857,30 @@ object OfficialMediaBridge {
             val iType = mediaInfoType ?: return
             val cType = clientType ?: return
             // 三个动态代理：原车会**同步**回调它们的 getter，只读 sample（约束 3）
-            playback = Proxy.newProxyInstance(sdkLoader, arrayOf(pType), InvocationHandler { p, m, a ->
-                if (session == generation) playbackValue(p, m, a) else defaultValue(m.returnType)
-            })
-            mediaInfo = Proxy.newProxyInstance(sdkLoader, arrayOf(iType), InvocationHandler { p, m, a ->
-                if (session == generation) playbackValue(p, m, a) else defaultValue(m.returnType)
-            })
-            client = Proxy.newProxyInstance(sdkLoader, arrayOf(cType), InvocationHandler { p, m, a ->
-                if (session == generation) clientValue(p, m, a) else defaultValue(m.returnType)
-            })
+            playback = com.cardesk.launcher.core.SafeProxy.create(
+                loader = sdkLoader,
+                interfaces = arrayOf(pType),
+                tag = LogTags.MEDIA,
+                label = "IMusicPlaybackInfo",
+            ) { p, m, a ->
+                if (session == generation) playbackValue(p, m, a as? Array<Any?>) else defaultValue(m.returnType)
+            }
+            mediaInfo = com.cardesk.launcher.core.SafeProxy.create(
+                loader = sdkLoader,
+                interfaces = arrayOf(iType),
+                tag = LogTags.MEDIA,
+                label = "IMediaInfo",
+            ) { p, m, a ->
+                if (session == generation) playbackValue(p, m, a as? Array<Any?>) else defaultValue(m.returnType)
+            }
+            client = com.cardesk.launcher.core.SafeProxy.create(
+                loader = sdkLoader,
+                interfaces = arrayOf(cType),
+                tag = LogTags.MEDIA,
+                label = "IMusicClient",
+            ) { p, m, a ->
+                if (session == generation) clientValue(p, m, a as? Array<Any?>) else defaultValue(m.returnType)
+            }
             // 优先直接以 AIDL Binder 实现 IMusicClient / IMusicPlaybackInfo：
             // legacy MusicClientWrapper(IMusicClient) / PlaybackInfoWrapper(IMusicPlaybackInfo)
             // 会把 onReplay / onExit / onCollect / onMediaCenterFocusChanged / isSupportCollect /
@@ -1439,143 +1454,155 @@ object OfficialMediaBridge {
     /** 直通 AIDL `ecarx.xsf.mediacenter.IMusicPlaybackInfo` Binder（完整 29 项事务，绕开旧包装类）。 */
     private fun createAidlPlaybackBinder(session: Int): Binder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-            if (code == INTERFACE_TRANSACTION) {
-                reply?.writeString(AIDL_PLAYBACK_INTERFACE)
-                return true
-            }
-            if (code !in 1..29) return super.onTransact(code, data, reply, flags)
-            data.enforceInterface(AIDL_PLAYBACK_INTERFACE)
-            val active = session == generation
-            val s = if (active) sample else Sample.EMPTY
-            val a = if (active) actionState else ActionState.EMPTY
-            reply?.writeNoException()
-            when (code) {
-                1 -> { // getLaunchIntent
-                    val pi = s.launch
-                    if (pi != null) {
-                        reply?.writeInt(1)
-                        pi.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE)
-                    } else {
-                        reply?.writeInt(0)
+            return try {
+                if (code == INTERFACE_TRANSACTION) {
+                    reply?.writeString(AIDL_PLAYBACK_INTERFACE)
+                    return true
+                }
+                if (code !in 1..29) return super.onTransact(code, data, reply, flags)
+                data.enforceInterface(AIDL_PLAYBACK_INTERFACE)
+                val active = session == generation
+                val s = if (active) sample else Sample.EMPTY
+                val a = if (active) actionState else ActionState.EMPTY
+                reply?.writeNoException()
+                when (code) {
+                    1 -> { // getLaunchIntent
+                        val pi = s.launch
+                        if (pi != null && reply != null) {
+                            reply.writeInt(1)
+                            pi.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE)
+                        } else {
+                            reply?.writeInt(0)
+                        }
                     }
+                    2 -> reply?.writeString(s.title)
+                    3 -> reply?.writeString(s.artist)
+                    4 -> reply?.writeString(s.album)
+                    5, 6, 12, 14, 24, 25, 26 -> reply?.writeString("")
+                    7 -> reply?.writeLong(s.duration)
+                    8 -> reply?.writeInt(0)
+                    9 -> reply?.writeInt(ONLINE)
+                    10, 13, 15, 17 -> reply?.writeInt(0) // Uri = null
+                    11 -> reply?.writeInt(MediaBridgePolicy.wirePlayback(s.playing))
+                    16 -> { // getArtwork
+                        val uri = artworkUri(s.artwork)
+                        if (reply != null) {
+                            reply.writeInt(1)
+                            uri.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE)
+                        }
+                    }
+                    18 -> reply?.writeInt(a.loopMode)
+                    19 -> reply?.writeInt(0)
+                    20 -> reply?.writeInt(if (a.supportCollect) 1 else 0)
+                    21 -> reply?.writeInt(if (a.collected) 1 else 0)
+                    22, 23 -> reply?.writeInt(0) // download not supported
+                    27 -> reply?.writeString(s.source)
+                    28 -> reply?.writeInt(if (a.supportLoopMode) 1 else 0)
+                    29 -> reply?.writeInt(1) // isSupportVrCtrlPlayStatus
                 }
-                2 -> reply?.writeString(s.title)
-                3 -> reply?.writeString(s.artist)
-                4 -> reply?.writeString(s.album)
-                5, 6, 12, 14, 24, 25, 26 -> reply?.writeString("")
-                7 -> reply?.writeLong(s.duration)
-                8 -> reply?.writeInt(0)
-                9 -> reply?.writeInt(ONLINE)
-                10, 13, 15, 17 -> reply?.writeInt(0) // Uri = null
-                11 -> reply?.writeInt(MediaBridgePolicy.wirePlayback(s.playing))
-                16 -> { // getArtwork
-                    val uri = artworkUri(s.artwork)
-                    reply?.writeInt(1)
-                    uri.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE)
-                }
-                18 -> reply?.writeInt(a.loopMode)
-                19 -> reply?.writeInt(0)
-                20 -> reply?.writeInt(if (a.supportCollect) 1 else 0)
-                21 -> reply?.writeInt(if (a.collected) 1 else 0)
-                22, 23 -> reply?.writeInt(0) // download not supported
-                27 -> reply?.writeString(s.source)
-                28 -> reply?.writeInt(if (a.supportLoopMode) 1 else 0)
-                29 -> reply?.writeInt(1) // isSupportVrCtrlPlayStatus
+                true
+            } catch (t: Throwable) {
+                Logx.w(LogTags.MEDIA, "IMusicPlaybackInfo.onTransact 异常已拦截", t, "code" to code)
+                true
             }
-            return true
         }
     }
 
     /** 直通 AIDL `ecarx.xsf.mediacenter.IMusicClient` Binder（完整 26 项事务，含 onReplay/onExit/onCollect）。 */
     private fun createAidlClientBinder(session: Int, playbackBinder: IBinder): Binder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-            if (code == INTERFACE_TRANSACTION) {
-                reply?.writeString(AIDL_CLIENT_INTERFACE)
-                return true
+            return try {
+                if (code == INTERFACE_TRANSACTION) {
+                    reply?.writeString(AIDL_CLIENT_INTERFACE)
+                    return true
+                }
+                if (code !in 1..26) return super.onTransact(code, data, reply, flags)
+                data.enforceInterface(AIDL_CLIENT_INTERFACE)
+                val active = session == generation
+                when (code) {
+                    1 -> {
+                        val ok = active && dispatch("play")
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    2 -> {
+                        val ok = active && dispatch("pause")
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    3 -> {
+                        val ok = active && dispatch("next")
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    4 -> {
+                        val ok = active && dispatch("previous")
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    5 -> {
+                        val ok = active && dispatch("forward")
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    6 -> {
+                        val ok = active && dispatch("rewind")
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    7 -> {
+                        val mode = data.readInt()
+                        val ok = active && dispatchLoopMode(mode)
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    8 -> {
+                        val src = data.readInt()
+                        val ok = active && src == ONLINE && dispatch("play", MediaKeyPolicy.Origin.SOURCE_SELECTED)
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    10 -> {
+                        reply?.writeNoException()
+                        reply?.writeStrongBinder(if (active) playbackBinder else null)
+                    }
+                    11 -> {
+                        reply?.writeNoException()
+                        reply?.writeIntArray(intArrayOf(ONLINE))
+                    }
+                    12 -> {
+                        val src = if (active && (sample.available || registered)) ONLINE else -1
+                        reply?.writeNoException(); reply?.writeInt(src)
+                    }
+                    13 -> {
+                        val pos = if (active) sample.position else 0L
+                        reply?.writeNoException(); reply?.writeLong(pos)
+                    }
+                    14 -> {
+                        reply?.writeNoException()
+                        reply?.writeTypedList(emptyList<Parcelable>())
+                    }
+                    15 -> {
+                        data.readInt() // type
+                        val fav = data.readInt() != 0
+                        val ok = active && dispatchFavorite(fav)
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    18 -> {
+                        val ok = active && dispatch("replay")
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    25 -> {
+                        val owner = data.readString()
+                        if (active) handleFocusChanged(owner)
+                        reply?.writeNoException()
+                    }
+                    26 -> {
+                        val ok = active && dispatch("stop")
+                        reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
+                    }
+                    else -> {
+                        reply?.writeNoException()
+                        reply?.writeInt(0)
+                    }
+                }
+                true
+            } catch (t: Throwable) {
+                Logx.w(LogTags.MEDIA, "IMusicClient.onTransact 异常已拦截", t, "code" to code)
+                true
             }
-            if (code !in 1..26) return super.onTransact(code, data, reply, flags)
-            data.enforceInterface(AIDL_CLIENT_INTERFACE)
-            val active = session == generation
-            when (code) {
-                1 -> {
-                    val ok = active && dispatch("play")
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                2 -> {
-                    val ok = active && dispatch("pause")
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                3 -> {
-                    val ok = active && dispatch("next")
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                4 -> {
-                    val ok = active && dispatch("previous")
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                5 -> {
-                    val ok = active && dispatch("forward")
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                6 -> {
-                    val ok = active && dispatch("rewind")
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                7 -> {
-                    val mode = data.readInt()
-                    val ok = active && dispatchLoopMode(mode)
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                8 -> {
-                    val src = data.readInt()
-                    val ok = active && src == ONLINE && dispatch("play", MediaKeyPolicy.Origin.SOURCE_SELECTED)
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                10 -> {
-                    reply?.writeNoException()
-                    reply?.writeStrongBinder(if (active) playbackBinder else null)
-                }
-                11 -> {
-                    reply?.writeNoException()
-                    reply?.writeIntArray(intArrayOf(ONLINE))
-                }
-                12 -> {
-                    val src = if (active && (sample.available || registered)) ONLINE else -1
-                    reply?.writeNoException(); reply?.writeInt(src)
-                }
-                13 -> {
-                    val pos = if (active) sample.position else 0L
-                    reply?.writeNoException(); reply?.writeLong(pos)
-                }
-                14 -> {
-                    reply?.writeNoException()
-                    reply?.writeTypedList(emptyList<Parcelable>())
-                }
-                15 -> {
-                    data.readInt() // type
-                    val fav = data.readInt() != 0
-                    val ok = active && dispatchFavorite(fav)
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                18 -> {
-                    val ok = active && dispatch("replay")
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                25 -> {
-                    val owner = data.readString()
-                    if (active) handleFocusChanged(owner)
-                    reply?.writeNoException()
-                }
-                26 -> {
-                    val ok = active && dispatch("stop")
-                    reply?.writeNoException(); reply?.writeInt(if (ok) 1 else 0)
-                }
-                else -> {
-                    reply?.writeNoException()
-                    reply?.writeInt(0)
-                }
-            }
-            return true
         }
     }
 
@@ -1662,7 +1689,11 @@ object OfficialMediaBridge {
 
     private fun root(t: Throwable): Throwable {
         var e = t
-        while (e.cause != null && e.cause !== e) e = e.cause!!
+        while (true) {
+            val c = e.cause
+            if (c == null || c === e) break
+            e = c
+        }
         return e
     }
 

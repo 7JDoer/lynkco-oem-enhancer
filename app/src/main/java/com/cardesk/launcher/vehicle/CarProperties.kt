@@ -480,7 +480,11 @@ object CarProperties {
         return runCatching {
             if (mGetValue == null) resolveValueMethods()
             val cbCls = Class.forName("android.car.hardware.property.CarPropertyManager\$CarPropertyEventCallback")
-            val proxy = Proxy.newProxyInstance(cbCls.classLoader, arrayOf(cbCls)) { proxyObj, method, args ->
+            val proxy = com.cardesk.launcher.core.SafeProxy.create(
+                iface = cbCls,
+                tag = LogTags.SIGNAL,
+                label = "CarDeskPropCallback(0x%08X)".format(propId),
+            ) { method, args ->
                 when (method.name) {
                     "onChangeEvent" -> {
                         val propVal = args?.firstOrNull()
@@ -490,10 +494,6 @@ object CarProperties {
                         }
                         null
                     }
-                    "onErrorEvent" -> null
-                    "hashCode" -> System.identityHashCode(proxyObj)
-                    "equals" -> (args?.firstOrNull() === proxyObj)
-                    "toString" -> "CarDeskPropCallback(0x%08X)".format(propId)
                     else -> null
                 }
             }

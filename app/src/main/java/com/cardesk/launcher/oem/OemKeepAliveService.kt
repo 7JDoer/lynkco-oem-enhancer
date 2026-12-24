@@ -20,30 +20,36 @@ class OemKeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundCompat()
-        Log.i(TAG, "OemKeepAliveService created")
+        runCatching {
+            startForegroundCompat()
+            Log.i(TAG, "OemKeepAliveService created")
+        }.onFailure {
+            Log.w(TAG, "onCreate failed", it)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat()
-        return START_STICKY
+        val ok = startForegroundCompat()
+        return if (ok) START_STICKY else START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startForegroundCompat() {
-        runCatching {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val ch = NotificationChannel(
-                    CHANNEL_ID,
-                    "原车桌面增强保活",
-                    NotificationManager.IMPORTANCE_MIN,
-                ).apply {
-                    setShowBadge(false)
-                    setSound(null, null)
+    private fun startForegroundCompat(): Boolean {
+        return runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+                runCatching {
+                    val ch = NotificationChannel(
+                        CHANNEL_ID,
+                        "原车桌面增强保活",
+                        NotificationManager.IMPORTANCE_MIN,
+                    ).apply {
+                        setShowBadge(false)
+                        setSound(null, null)
+                    }
+                    nm.createNotificationChannel(ch)
                 }
-                nm.createNotificationChannel(ch)
             }
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(this, CHANNEL_ID)
@@ -51,7 +57,7 @@ class OemKeepAliveService : Service() {
                 @Suppress("DEPRECATION")
                 Notification.Builder(this)
             }
-            val iconId = applicationInfo.icon.takeIf { it != 0 }
+            val iconId = runCatching { applicationInfo?.icon }.getOrNull()?.takeIf { it != 0 }
                 ?: android.R.drawable.sym_def_app_icon
             val n = builder
                 .setSmallIcon(iconId)
@@ -59,9 +65,11 @@ class OemKeepAliveService : Service() {
                 .setOngoing(true)
                 .build()
             startForeground(NOTIFY_ID, n)
+            true
         }.onFailure {
             Log.w(TAG, "startForeground failed", it)
-        }
+            runCatching { stopSelf() }
+        }.getOrDefault(false)
     }
 
     companion object {
@@ -69,8 +77,8 @@ class OemKeepAliveService : Service() {
         private const val CHANNEL_ID = "oem_launcher_keepalive"
         private const val NOTIFY_ID = 754
 
-        fun ensureStarted(context: Context) {
-            val app = context.applicationContext
+        fun ensureStarted(context: Context?) {
+            val app = context?.applicationContext ?: context ?: return
             runCatching {
                 val intent = Intent(app, OemKeepAliveService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

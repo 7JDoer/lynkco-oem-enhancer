@@ -219,7 +219,7 @@ object CarCapabilityProbe {
      * 而车机是 API 28 —— 两个签名都不是编译期稳定可用的，所以走反射按版本挑一个。
      */
     private fun queryAllProviders(pm: PackageManager): List<android.content.pm.ProviderInfo?> {
-        val intType = Int::class.javaPrimitiveType!!
+        val intType = Int::class.javaPrimitiveType ?: Int::class.java
         val method = if (android.os.Build.VERSION.SDK_INT >= 33) {
             PackageManager::class.java.getMethod("queryContentProviders", String::class.java, intType, intType)
         } else {

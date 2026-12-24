@@ -288,7 +288,11 @@ object ActivityEmbed {
             return
         }
         runCatching {
-            val proxy = java.lang.reflect.Proxy.newProxyInstance(cbCls.classLoader, arrayOf(cbCls)) { _, method, _ ->
+            val proxy = com.cardesk.launcher.core.SafeProxy.create(
+                iface = cbCls,
+                tag = LogTags.NAV_UI,
+                label = "ActivityViewCallback",
+            ) { method, _ ->
                 if (method.name == "onActivityViewReady") {
                     starter.onReady()
                 }
@@ -336,12 +340,13 @@ object ActivityEmbed {
     private fun findField(target: Any, name: String): java.lang.reflect.Field? {
         var cls: Class<*>? = target.javaClass
         while (cls != null) {
-            val field = runCatching { cls!!.getDeclaredField(name) }.getOrNull()
+            val cur = cls
+            val field = runCatching { cur.getDeclaredField(name) }.getOrNull()
             if (field != null) {
                 field.isAccessible = true
                 return field
             }
-            cls = cls.superclass
+            cls = cur.superclass
         }
         return null
     }

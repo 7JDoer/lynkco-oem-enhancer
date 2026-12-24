@@ -80,23 +80,18 @@ object BackgroundPlayerConnector {
         onPlay: (MediaController) -> Unit,
         onFailure: ((String) -> Unit)? = null,
     ): Result {
-        val app = context.applicationContext
+        val app = context.applicationContext ?: context
         val handler = Handler(Looper.getMainLooper())
         var browser: MediaBrowser? = null
         var settled = false
         var finished = false
-
-        // `ComponentName(pkg, cls)` 的 cls 要的是**相对**类名；
-        // 我们拿到的是完整类名（`包名.相对类名`），要去掉包名前缀。
-        val relativeClass = browserServiceClass.removePrefix("$packageName.")
-        val component = ComponentName(packageName, relativeClass)
 
         fun finish(result: Result) {
             if (finished) return
             finished = true
             try {
                 browser?.disconnect()
-            } catch (ignored: RuntimeException) {
+            } catch (_: Throwable) {
                 // 已经断开就算了
             }
             Logx.i(
@@ -106,9 +101,8 @@ object BackgroundPlayerConnector {
                 "service" to browserServiceClass,
                 "reason" to result.reason,
             )
-            // 连不上 → 通知调用方**降级**（拉前台），否则用户就完全没声音了。
             if (!result.connected) {
-                handler.post { onFailure?.invoke(result.reason) }
+                handler.post { runCatching { onFailure?.invoke(result.reason) } }
             }
         }
 
@@ -118,6 +112,8 @@ object BackgroundPlayerConnector {
         }, CONNECT_TIMEOUT_MS)
 
         try {
+            val relativeClass = browserServiceClass.removePrefix("$packageName.")
+            val component = ComponentName(packageName, relativeClass)
             browser = MediaBrowser(
                 app,
                 component,
@@ -131,7 +127,7 @@ object BackgroundPlayerConnector {
                         )
                         val token: MediaSession.Token? = try {
                             browser?.sessionToken
-                        } catch (error: RuntimeException) {
+                        } catch (error: Throwable) {
                             Logx.w(LogTags.MEDIA, "后台起播：取会话令牌失败", error, "pkg" to packageName)
                             null
                         }
@@ -139,7 +135,6 @@ object BackgroundPlayerConnector {
                             finish(Result(false, "会话令牌为空"))
                             return
                         }
-                        // 服务绑定好 ≠ 会话已挂上来，稍等一下再取控制器。
                         handler.postDelayed({
                             if (finished) return@postDelayed
                             try {
@@ -147,7 +142,7 @@ object BackgroundPlayerConnector {
                                 onPlay(controller)
                                 settled = true
                                 finish(Result(true))
-                            } catch (error: RuntimeException) {
+                            } catch (error: Throwable) {
                                 Logx.w(LogTags.MEDIA, "后台起播：拿控制器失败", error, "pkg" to packageName)
                                 finish(Result(false, "拿控制器失败：" + error.javaClass.simpleName))
                             }
@@ -155,14 +150,13 @@ object BackgroundPlayerConnector {
                     }
 
                     override fun onConnectionFailed() {
-                        // 汽水就是这样：服务在，但 `onGetRoot()` 返回 null，不接外部客户端。
                         finish(Result(false, "播放器不接受外部连接"))
                     }
                 },
                 null,
             )
             browser.connect()
-        } catch (error: RuntimeException) {
+        } catch (error: Throwable) {
             Logx.w(LogTags.MEDIA, "后台起播：连接异常", error, "pkg" to packageName)
             finish(Result(false, "连接异常：" + error.javaClass.simpleName))
         }

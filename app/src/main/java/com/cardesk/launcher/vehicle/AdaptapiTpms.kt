@@ -66,6 +66,7 @@ object AdaptapiTpms {
      * 对外一律是 kPa：820A 车端给的就是 kPa（4383 诊断包 `240.00,227.50,…`），
      * E03 车端给的是 bar（诊断包 `2.08,2.05,…`），由 [toKpa] 按机型换算。
      */
+    @Volatile
     private var pressures: FloatArray? = null
 
     // ------------------------------------------------------------ 无效值约定
@@ -241,7 +242,11 @@ object AdaptapiTpms {
     private fun registerConnectWatcher(instance: Any) {
         runCatching {
             val watcherIface = Class.forName("com.ecarx.xui.adaptapi.binder.IConnectable\$IConnectWatcher")
-            val proxy = Proxy.newProxyInstance(watcherIface.classLoader, arrayOf(watcherIface)) { proxyObj, method, args ->
+            val proxy = com.cardesk.launcher.core.SafeProxy.create(
+                iface = watcherIface,
+                tag = LogTags.SIGNAL,
+                label = "CarDeskTpmsConnectWatcher",
+            ) { method, _ ->
                 when (method.name) {
                     "onConnected" -> {
                         Logx.i(LogTags.SIGNAL, "TPMS 车机服务已连接")
@@ -252,9 +257,6 @@ object AdaptapiTpms {
                         Logx.w(LogTags.SIGNAL, "TPMS 车机服务断开")
                         null
                     }
-                    "hashCode" -> System.identityHashCode(proxyObj)
-                    "equals" -> (args?.firstOrNull() === proxyObj)
-                    "toString" -> "CarDeskTpmsConnectWatcher"
                     else -> null
                 }
             }
@@ -360,7 +362,11 @@ object AdaptapiTpms {
     private fun registerMonitor(t: Any) {
         runCatching {
             val monitorIface = Class.forName("com.ecarx.xui.adaptapi.tpms.TPMS\$ITireStateMonitor")
-            val proxy = Proxy.newProxyInstance(monitorIface.classLoader, arrayOf(monitorIface)) { proxyObj, method, args ->
+            val proxy = com.cardesk.launcher.core.SafeProxy.create(
+                iface = monitorIface,
+                tag = LogTags.SIGNAL,
+                label = "CarDeskTireStateMonitor",
+            ) { method, args ->
                 when (method.name) {
                     "onTireStateChanged" -> {
                         val pos = args?.getOrNull(0) as? Int ?: 0
@@ -375,9 +381,6 @@ object AdaptapiTpms {
                         }
                         null
                     }
-                    "hashCode" -> System.identityHashCode(proxyObj)
-                    "equals" -> (args?.firstOrNull() === proxyObj)
-                    "toString" -> "CarDeskTireStateMonitor"
                     else -> null
                 }
             }

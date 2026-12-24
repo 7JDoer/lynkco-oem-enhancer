@@ -350,8 +350,10 @@ class PipFrameProbe(private val view: View) {
             }
             if (window != null && rect != null) {
                 PixelCopy.request(window, rect, bmp, onCopied, handler)
+            } else if (surface != null) {
+                PixelCopy.request(surface, bmp, onCopied, handler)
             } else {
-                PixelCopy.request(surface!!, bmp, onCopied, handler)
+                pending = false
             }
         }.onFailure {
             pending = false

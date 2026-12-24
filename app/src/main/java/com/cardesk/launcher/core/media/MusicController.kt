@@ -1,5 +1,7 @@
 package com.cardesk.launcher.core.media
 
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -852,7 +854,8 @@ class MusicController private constructor() {
 
     private val qqReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
-            handleQqLyricBroadcast(intent ?: return)
+            runCatching { handleQqLyricBroadcast(intent ?: return) }
+                .onFailure { Logx.w(LogTags.MEDIA, "处理 QQ 歌词广播异常", it) }
         }
     }
 
@@ -910,6 +913,7 @@ class MusicController private constructor() {
             qqCurrentCache = MediaSources.BLUETOOTH_ID
             MusicSessionTracker.get().lockToPackage("com.android.bluetooth")
             scheduleBluetoothSinkPreArm(app, "cold-start", longArrayOf(600L, 2_600L))
+            scheduleEnsureBluetoothA2dpSink(app, null, "cold-start", longArrayOf(1_200L))
         }
         tickerRunning = true
         main.post(ticker)
@@ -1022,9 +1026,9 @@ class MusicController private constructor() {
                 OfficialMediaBridge.clearBroadcast()
                 Logx.i(LogTags.MEDIA, "会话接管，放弃 QQ 广播曲目", "pkg" to t.pkg)
             }
-            // 会话推来的 metadata 里没有 bitmap 时，用已经取到的封面补回去 ——
-            // 否则会话每 200ms~2.5s 推一次 metadata，会把刚取到的封面又抹掉。
-            val merged = mergeCachedCover(t)
+            // 会话推来的 metadata 里没有 bitmap 时，用已经取到的封面补回去；
+            // 蓝牙播客冷启动首帧缺省歌手/总时长时，若与落盘同曲则自动回填持久化歌手与总时长。
+            val merged = mergeCachedCover(mergeRestoredTrackMeta(t))
             track = merged
             listeners.forEach { it.onMediaChanged(merged) }
             // 会话**自带**位图时也要推给桥（会话没给 Uri 的话，
@@ -1097,21 +1101,22 @@ class MusicController private constructor() {
 
         override fun onPlaybackChanged(playing: Boolean, positionMs: Long) {
             val cur = track ?: return
-            if (cur.playing == playing && cur.positionMs == positionMs) return
+            val playStateFlipped = cur.playing != playing
+            if (!playStateFlipped && cur.positionMs == positionMs) return
             track = cur.copy(playing = playing, positionMs = positionMs)
             // 进度每 200ms 推一次，这里只进 Logcat（播放/暂停的切换由会话层记 INFO）
             Logx.d(
                 LogTags.MEDIA, "播放进度推送",
                 "pkg" to cur.pkg, "playing" to playing, "positionMs" to positionMs,
             )
-            // 进度变化按 1s 粒度往 UI 推（UI 自身也是 1s 刷新，避免整页重绘）
-            val lastPush = lastPositionPushAt
-            if (System.currentTimeMillis() - lastPush >= POSITION_PUSH_MS) {
-                lastPositionPushAt = System.currentTimeMillis()
+            // 播放/暂停翻转时立即推 UI（0 延迟同步 -1 屏音源胶囊与播放键）；常规进度变化按 1s 粒度节流
+            val nowMs = System.currentTimeMillis()
+            if (playStateFlipped || nowMs - lastPositionPushAt >= POSITION_PUSH_MS) {
+                lastPositionPushAt = nowMs
                 listeners.forEach { it.onMediaChanged(track) }
             }
-            // 进度同样要落盘
-            persistTrack(track ?: return)
+            // 进度同样要落盘；刚进入播放态时强制同步一次记忆音源槽位
+            persistTrack(track ?: return, force = playStateFlipped && playing)
         }
     }
 
@@ -1215,6 +1220,38 @@ class MusicController private constructor() {
     }
 
     /**
+     * 蓝牙 AVRCP 冷启动或重连初期常只推 `title`、漏推 `artist` 与 `durationMs=0`；
+     * 若与上次持久化曲目（`lastRestored`）同包同名，直接补齐已知的节目名与总时长。
+     */
+    private fun mergeRestoredTrackMeta(t: TrackInfo): TrackInfo {
+        // 蓝牙已断开（STATE_ERROR 蓝牙音频已断开连接）时严禁回填设备 1 落盘的旧曲目，让双屏干净回落到「等待手机蓝牙播放」
+        if (t.pkg == "com.android.bluetooth" && MusicSessionTracker.get().isBoundBluetoothDisconnected()) {
+            return t
+        }
+        val saved = lastRestored
+        // 蓝牙连接初期处于暂停待命态时，常先推送 `Not Provided` / 空标题占位；
+        // 若与上次落盘曲目同包且上次保存了真实标题，直接沿用上次节目/歌曲快照，避免覆盖成 `Not Provided`。
+        if (!t.playing && (t.title.isBlank() || t.title == MusicSessionTracker.NO_PLAYBACK || MediaText.isPlaceholderTrackTitle(t.title))) {
+            if (saved != null && !saved.isEmpty && saved.packageName == t.pkg && !MediaText.isPlaceholderTrackTitle(saved.title)) {
+                return t.copy(
+                    title = saved.title,
+                    artist = saved.artist,
+                    durationMs = if (t.durationMs > 0L) t.durationMs else saved.durationMs,
+                    positionMs = if (t.positionMs > 0L) t.positionMs else saved.positionMs,
+                )
+            }
+            return t
+        }
+        if (t.title.isBlank() || MediaText.isPlaceholderTrackTitle(t.title)) return t
+        if (saved == null || saved.isEmpty || saved.packageName != t.pkg) return t
+        if (saved.title != MediaText.stableSongTitle(t.title)) return t
+        val patchedArtist = if (t.artist.isBlank() && saved.artist.isNotBlank()) saved.artist else t.artist
+        val patchedDuration = if (t.durationMs <= 0L && saved.durationMs > 0L) saved.durationMs else t.durationMs
+        if (patchedArtist == t.artist && patchedDuration == t.durationMs) return t
+        return t.copy(artist = patchedArtist, durationMs = patchedDuration)
+    }
+
+    /**
      * 把封面推给原车媒体桥。
      *
      * ## 为什么需要这一步
@@ -1261,7 +1298,16 @@ class MusicController private constructor() {
             "key" to key, "title" to t.title, "artist" to t.artist,
             "hasUri" to t.artworkUri.isNotEmpty(), "uri" to t.artworkUri,
         )
-        CoverLoader.fetch(ctx, t.title, t.artist, t.durationMs, t.mediaId, t.artworkUri) { bmp, source ->
+        CoverLoader.fetch(
+            context = ctx,
+            title = t.title,
+            artist = t.artist,
+            durationMs = t.durationMs,
+            mediaId = t.mediaId,
+            artworkUri = t.artworkUri,
+            album = t.album,
+            pkg = t.pkg,
+        ) { bmp, source ->
             if (gen != coverRequestGen) {
                 Logx.d(LogTags.MEDIA, "丢弃过期封面结果", "key" to key)
                 return@fetch
@@ -1404,11 +1450,15 @@ class MusicController private constructor() {
         if (t.playing && t.pkg.isNotEmpty()) {
             syncRememberedActiveSource(t.pkg)
         }
+        val rawTitle = if (t.title == MusicSessionTracker.NO_PLAYBACK) "" else t.title
+        // 蓝牙未同步 AVRCP 元数据时的占位标题（如 `Not Provided`）或空标题绝不落盘，防止冲掉真实上次曲目
+        if (rawTitle.isBlank() || MediaText.isPlaceholderTrackTitle(rawTitle)) {
+            return
+        }
         val st = store ?: return
         val now = System.currentTimeMillis()
         if (!force && now - lastPersistAt < PERSIST_THROTTLE_MS) return
         lastPersistAt = now
-        val rawTitle = if (t.title == MusicSessionTracker.NO_PLAYBACK) "" else t.title
         val saved = LastTrackStore.State(
             packageName = t.pkg,
             title = MediaText.stableSongTitle(rawTitle),
@@ -1601,14 +1651,15 @@ class MusicController private constructor() {
         // 回来的还是别的歌。等真歌名到了（key 变了）自然会再走一次。
         if (MediaText.isPlaceholderTrackTitle(t.title)) {
             lyric = null
-            lyricState = LYRIC_NONE
+            lyricState = if (t.playing) LYRIC_NONE else ""
             lyricNotFound = false
             lyricFromSession = false
             lyricSourceDurationMs = 0L
             lastLyricSongKey = key
             return
         }
-        if (sameSong && lyric != null && !lyric!!.isEmpty) {
+        val curLyric = lyric
+        if (sameSong && curLyric != null && !curLyric.isEmpty) {
             Logx.d(LogTags.MEDIA, "歌词已存在，跳过请求", "key" to key, "title" to t.title)
             return
         }
@@ -1704,14 +1755,14 @@ class MusicController private constructor() {
             listeners.forEach { it.onLyricChanged(null, -1, 0f) }
             return
         }
-        // 2.5) 超长音频（≥ 20 分钟，典型为蓝牙播客/有声书/长访谈且无播放器内嵌歌词）：
-        // 直接进入「暂无歌词」，避免在线检索失败后酷狗旧接口无时长过滤误挂上同名 3 分钟流行歌歌词。
-        if (t.durationMs >= 20L * 60_000L) {
+        // 2.5) 播客 / 有声书 / 长音频（≥ 15 分钟或命中期数/播客栏目特征，无播放器内嵌歌词）：
+        // 直接进入播客专属展示态（LYRIC_PODCAST），既避免浪费 4G 流量搜词，也告别突兀的「此歌曲为没有填词的纯音乐，请您欣赏」。
+        if (PodcastDetector.isPodcastOrSpoken(t)) {
             Logx.i(
-                LogTags.MEDIA, "超长音频跳过在线歌词检索（播客/有声书保护）",
-                "key" to key, "title" to t.title, "durationMs" to t.durationMs,
+                LogTags.MEDIA, "播客/有声长音频跳过在线歌词检索，进入专属展示态",
+                "key" to key, "title" to t.title, "artist" to t.artist, "durationMs" to t.durationMs,
             )
-            lyricState = LYRIC_NONE
+            lyricState = LYRIC_PODCAST
             listeners.forEach { it.onLyricChanged(null, -1, 0f) }
             return
         }
@@ -1860,7 +1911,8 @@ class MusicController private constructor() {
         val gen = ++lyricLoadingGeneration
         main.postDelayed({
             if (gen != lyricLoadingGeneration) return@postDelayed
-            if (lyric != null && !lyric!!.isEmpty) return@postDelayed
+            val curLyric = lyric
+            if (curLyric != null && !curLyric.isEmpty) return@postDelayed
             if (lyricState != LYRIC_LOADING) return@postDelayed
             Logx.i(
                 LogTags.MEDIA, "歌词加载超时（落到暂无歌词）",
@@ -1933,11 +1985,16 @@ class MusicController private constructor() {
     @Volatile
     private var lyricTimeOffsetMs: Long = 0L
 
+    /** 单调前进防跳闪锚点：记住上一拍对齐的时间轴实例与有效播放进度。 */
+    private var lastAlignedTimelineRef: LyricTimeline? = null
+    private var lastAlignedEffectivePosMs: Long = -1L
+
     /** 更新歌词时间偏移并立刻刷新当前句（设置页拖动实时生效）。 */
     fun setLyricTimeOffsetMs(offsetMs: Int) {
         val clamped = offsetMs.coerceIn(-3000, 3000).toLong()
         if (lyricTimeOffsetMs == clamped) return
         lyricTimeOffsetMs = clamped
+        lastAlignedEffectivePosMs = -1L
         main.post { recomputeLyric() }
     }
 
@@ -1945,6 +2002,8 @@ class MusicController private constructor() {
         val t = track ?: return
         val timeline = lyric
         if (timeline == null || timeline.isEmpty) {
+            lastAlignedTimelineRef = null
+            lastAlignedEffectivePosMs = -1L
             val liveOnly = playerCurrentLine
             if (liveOnly.isNotEmpty()) {
                 if (liveOnly != lastFallbackLiveLine || lyricLiveText != liveOnly) {
@@ -1973,34 +2032,30 @@ class MusicController private constructor() {
             main.postDelayed(ticker, LYRIC_TICK_MS)
         }
         val effectivePosMs = (t.positionMs + lyricTimeOffsetMs).coerceAtLeast(0L)
-        val index = timeline.indexAt(effectivePosMs)
-        val wipe = if (index < 0) 0f else timeline.wipeFraction(effectivePosMs, index, t.durationMs)
-        // 播放器自报的当前句
-        //
-        // 「现在唱到哪一句」有两条来源：
-        // 1. 联网查来的 LRC 时间轴 + 播放位置（**猜**的：版本/分段一对不上就错位）；
-        // 2. 播放器自己报的那一句（**真值**：它就在播放的东西里）。
-        //
-        // 有第 2 条就用第 2 条 —— 口径跟 车机参考实现 一致
-        // （`liveLine.isNotEmpty ? liveLine : lrc[active]`）。
-        // 行号 / 擦除进度仍按 LRC 时间轴走（那是唯一有「上一句/下一句」的数据源）。
+        val sameTimeline = timeline === lastAlignedTimelineRef
+        val seekedBackward = !sameTimeline ||
+            lastAlignedEffectivePosMs < 0L ||
+            effectivePosMs + 800L < lastAlignedEffectivePosMs
+        lastAlignedTimelineRef = timeline
+        lastAlignedEffectivePosMs = effectivePosMs
+
+        val rawIndex = timeline.indexAt(effectivePosMs)
         val live = playerCurrentLine
+        // 归一化对齐蓝牙 AVRCP 实时句并保持连续播放单调不回跳，根治长句歌词标点/空格差异与早到帧引发的跳闪
+        val index = timeline.alignLiveIndex(
+            rawIndex = rawIndex,
+            live = live,
+            prevIndex = if (sameTimeline) lyricIndex else -1,
+            seekedBackward = seekedBackward,
+        )
+        val wipe = if (index < 0) 0f else timeline.wipeFraction(effectivePosMs, index, t.durationMs)
         val liveChanged = live != lyricLiveText
-        val changed = index != lyricIndex || kotlin.math.abs(wipe - lyricWipe) > 0.01f || liveChanged
         val indexChanged = index != lyricIndex
+        val wipeChanged = kotlin.math.abs(wipe - lyricWipe) > 0.01f
+        val changed = indexChanged || wipeChanged || (timeline.lines.size <= 1 && liveChanged)
         lyricIndex = index
         lyricWipe = wipe
         lyricLiveText = live
-        // 排障场景：歌词行跳得太快 / 停住不动时，这里能看到当前行与总行数。
-        //
-        // 加两个字段（**歌词不同步**的取证）：
-        // - `lineMs`：当前行自己的时间戳；
-        // - `offsetMs`：播放位置 − 当前行时间戳 = 「这首歌的歌词整体偏了多少」，
-        //   正常应该是 0 ~ 下一行时间戳；**长期偏一个固定值 = 歌词源的时间轴不对**。
-        //
-        // 加 `live`：播放器自报的当前句（空 = 这个来源不报）。
-        // 有 `live` 而 `lineText` 与它不一致 → 这首歌的歌词版本 / 分段跟实际唱的**对不上**，
-        // 这是「歌词对不上」最直接的证据。
         if (indexChanged || liveChanged) {
             val line = timeline.lines.getOrNull(index)
             val lineMs = line?.timeMs ?: -1L
@@ -2018,7 +2073,12 @@ class MusicController private constructor() {
             )
         }
         if (changed) {
-            val display = if (live.isNotEmpty() && index >= 0) timeline.withLineText(index, live) else timeline
+            // 多行完整 LRC 已命中时始终保持原时间轴完整歌词句，绝不拿蓝牙 AVRCP 截断/跑马灯单句去覆盖当前行导致长句闪烁
+            val display = if (timeline.lines.size <= 1 && live.isNotEmpty() && index >= 0) {
+                timeline.withLineText(index, live)
+            } else {
+                timeline
+            }
             listeners.forEach { it.onLyricChanged(display, index, wipe) }
         }
     }
@@ -2146,6 +2206,23 @@ class MusicController private constructor() {
         }
         if (payload.hasSong && !isFavEvent) {
             applyQqBroadcastTrack(payload)
+        } else if (!isFavEvent && payload.hasState && sessionTrack == null) {
+            // QQ 音乐在方向盘暂停/恢复时常发送不含歌名的纯 `update_state` 广播（hasSong=false, hasState=true）；
+            // 必须同步更新已有 broadcastTrack 的 playing 与进度锚点，保证屏幕播放/暂停按钮 0 延迟联动。
+            val prev = broadcastTrack
+            if (prev != null) {
+                val currentLivePos = liveBroadcastTrack()?.positionMs ?: prev.positionMs
+                val nextPos = if (payload.hasPosition && payload.positionMs > 0L) payload.positionMs else currentLivePos
+                if (payload.hasPosition || payload.playing != prev.playing) {
+                    anchorBroadcastPosition(nextPos)
+                }
+                val updated = prev.copy(playing = payload.playing, positionMs = nextPos)
+                if (updated != prev) {
+                    broadcastTrack = updated
+                    listeners.forEach { it.onMediaChanged(track) }
+                    recomputeLyric()
+                }
+            }
         }
 
         // 收藏态：QQ 音乐在 `update_song` 这类广播里带 `key_is_fav` ——
@@ -2519,11 +2596,55 @@ class MusicController private constructor() {
     private var lastMediaKeyCode = 0
     private var lastMediaKeyDownTimeMs = 0L
 
-    fun playPause(source: String = "界面") = MusicSessionTracker.get().playPause(source)
+    fun isManualSourceLockActive(): Boolean =
+        android.os.SystemClock.uptimeMillis() < manualSourceLockUntilMs
+
+    fun playPause(source: String = "界面") {
+        val ctx = context
+        val selectedSrc = prefs?.musicSource.orEmpty()
+        if (selectedSrc == MediaSources.BLUETOOTH_ID) {
+            if (ctx != null && MusicSessionTracker.get().isBoundBluetoothDisconnected()) {
+                ensureBluetoothA2dpSinkConnected(
+                    app = ctx,
+                    preferredDevice = null,
+                    reason = "play-tap($source)",
+                    autoPlayAfterConnect = true,
+                )
+            }
+            MusicSessionTracker.get().playPause(source)
+            return
+        }
+
+        // 当前处于车机音乐槽位（默认 QQ 音乐）：确保不会误控残留的蓝牙会话，未启动时直接冷启动并起播目标播放器
+        val targetPkg = MediaSources.PRIMARY_PACKAGES[selectedSrc]
+            ?: MediaSources.PRIMARY_PACKAGES[prefs?.defaultMusicSource.orEmpty()]
+            ?: QqBroadcast.PACKAGE
+        val tracker = MusicSessionTracker.get()
+        val boundPkg = tracker.boundController()?.packageName.orEmpty()
+        if (boundPkg.isNotEmpty() && boundPkg != targetPkg) {
+            tracker.switchStandbyToPackage(targetPkg)
+        }
+        val curBroadcast = broadcastTrack
+        if (ctx != null &&
+            targetPkg == QqBroadcast.PACKAGE &&
+            tracker.boundController()?.packageName != QqBroadcast.PACKAGE &&
+            curBroadcast != null &&
+            isQqProcessRunning(ctx, System.currentTimeMillis(), force = true)
+        ) {
+            val wantPlay = !curBroadcast.playing
+            sendQqControl(if (wantPlay) "play" else "pause")
+            anchorBroadcastPosition(liveBroadcastTrack()?.positionMs ?: curBroadcast.positionMs)
+            broadcastTrack = curBroadcast.copy(playing = wantPlay)
+            listeners.forEach { it.onMediaChanged(track) }
+            recomputeLyric()
+            return
+        }
+        tracker.playPause(source)
+    }
 
     /**
      * 一键切音源到车机本地音乐（默认 QQ 音乐）：
-     * 暂停蓝牙/其它活动会话并锁定目标播放器，**不自动播放**，等待用户点按播放键。
+     * 暂停蓝牙/其它活动会话并锁定目标播放器，立即清空非目标会话曲目，**不自动播放**，等待用户点按播放键。
      */
     fun selectCarMusicSourceStandby(sourceId: String, pkg: String) {
         manualSourceLockId = sourceId
@@ -2532,13 +2653,20 @@ class MusicController private constructor() {
         prefs?.defaultMusicSource = sourceId
         val tracker = MusicSessionTracker.get()
         tracker.pauseOtherSessions(excludePkg = pkg)
-        onCurrentMediaSourceChanged(sourceId)
-        onDefaultMediaSourceChanged(sourceId)
+        if (sessionTrack != null && sessionTrack?.pkg != pkg) {
+            sessionTrack = null
+            lyric = null
+            lyricIndex = -1
+            lyricWipe = 0f
+        }
         if (pkg != QqBroadcast.PACKAGE) {
             broadcastTrack = null
         }
-        tracker.lockToPackage(pkg)
+        onCurrentMediaSourceChanged(sourceId)
+        onDefaultMediaSourceChanged(sourceId)
+        tracker.switchStandbyToPackage(pkg)
         listeners.forEach { it.onMediaChanged(track) }
+        listeners.forEach { it.onLyricChanged(lyric, lyricIndex, lyricWipe) }
         Logx.i(LogTags.MEDIA, "一键切至车机音源（待机不自动播放）", "sourceId" to sourceId, "pkg" to pkg)
     }
 
@@ -2567,16 +2695,23 @@ class MusicController private constructor() {
         OfficialMediaBridge.setControlTarget("")
         onCurrentMediaSourceChanged(MediaSources.BLUETOOTH_ID)
         tracker.lockToPackage(btPkg)
-        val hasSession = tracker.resumeSessionIfPresent(btPkg)
+        val btDisconnected = tracker.isBoundBluetoothDisconnected()
+        val hasSession = !btDisconnected && tracker.resumeSessionIfPresent(btPkg)
         listeners.forEach { it.onMediaChanged(track) }
         if (debounced) {
             Logx.d(LogTags.MEDIA, "一键切至蓝牙音源（450ms 内防抖跳过重复唤起）", "hasBtSession" to hasSession)
             return hasSession
         }
-        Logx.i(LogTags.MEDIA, "一键切至蓝牙音源", "hasBtSession" to hasSession)
+        Logx.i(LogTags.MEDIA, "一键切至蓝牙音源", "hasBtSession" to hasSession, "btDisconnected" to btDisconnected)
         if (!hasSession) {
             val ctx = context?.applicationContext ?: this.context
             if (ctx != null) {
+                ensureBluetoothA2dpSinkConnected(
+                    app = ctx,
+                    preferredDevice = null,
+                    reason = "select-bt-source",
+                    autoPlayAfterConnect = true,
+                )
                 wakeStockBluetoothMusic(ctx)
             }
         }
@@ -2703,6 +2838,9 @@ class MusicController private constructor() {
     // ------------------------------------------------- 蓝牙 A2DP Sink 静默预激活（解决隔夜点火手机点播无声）
 
     private var lastBtPreArmAtMs = 0L
+    private var lastA2dpConnectAttemptAtMs = 0L
+    @Volatile
+    private var pendingAutoPlayOnA2dpConnectedUntilMs = 0L
 
     /**
      * 当前是否应将蓝牙音频通道保持在「预就绪（Prepared）」状态：
@@ -2721,23 +2859,81 @@ class MusicController private constructor() {
 
     private val btSinkReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
-            val app = ctx?.applicationContext ?: context ?: return
-            val act = intent?.action ?: return
-            when (act) {
-                ACTION_A2DP_SINK_CONN,
-                ACTION_AVRCP_CTRL_CONN -> {
-                    val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-                    if (st == BluetoothProfile.STATE_CONNECTED && isBluetoothPreferredAndIdle()) {
-                        val tag = if (act == ACTION_A2DP_SINK_CONN) "a2dp-connected" else "avrcp-connected"
-                        scheduleBluetoothSinkPreArm(app, tag, longArrayOf(450L, 1_800L))
+            runCatching {
+                val app = ctx?.applicationContext ?: context ?: return
+                val act = intent?.action ?: return
+                @Suppress("DEPRECATION")
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                when (act) {
+                    ACTION_A2DP_SINK_CONN -> {
+                        val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                        if (st == BluetoothProfile.STATE_CONNECTED) {
+                            MusicSessionTracker.get().requestRescan(150L)
+                            val shouldAutoPlay = android.os.SystemClock.uptimeMillis() < pendingAutoPlayOnA2dpConnectedUntilMs
+                            if (shouldAutoPlay) {
+                                pendingAutoPlayOnA2dpConnectedUntilMs = 0L
+                                main.postDelayed({
+                                    if (started && prefs?.musicSource == MediaSources.BLUETOOTH_ID) {
+                                        wakeStockBluetoothMusic(app)
+                                    }
+                                }, 550L)
+                            } else if (isBluetoothPreferredAndIdle()) {
+                                scheduleBluetoothSinkPreArm(app, "a2dp-connected", longArrayOf(450L, 1_800L))
+                            }
+                        } else if (st == BluetoothProfile.STATE_DISCONNECTED) {
+                            // 设备 1 的蓝牙音频已断开：立即重扫清空旧曲目，并检查车内是否已有设备 2 连着 HFP/ACL 等待接管 A2DP Sink
+                            MusicSessionTracker.get().requestRescan(120L)
+                            scheduleEnsureBluetoothA2dpSink(
+                                app = app,
+                                preferredDevice = null,
+                                reason = "a2dp-disconnected-handoff",
+                                delaysMs = longArrayOf(650L, 2_400L),
+                                excludeAddress = device?.address,
+                            )
+                        }
                     }
-                }
-                ACTION_A2DP_SINK_PLAYING -> {
-                    val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-                    if (st == A2DP_STATE_PLAYING && isBluetoothPreferredAndIdle()) {
-                        prepareBluetoothSinkSilently(app, "a2dp-stream-playing")
+                    ACTION_AVRCP_CTRL_CONN -> {
+                        val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                        if (st == BluetoothProfile.STATE_CONNECTED) {
+                            MusicSessionTracker.get().requestRescan(150L)
+                            if (isBluetoothPreferredAndIdle()) {
+                                scheduleBluetoothSinkPreArm(app, "avrcp-connected", longArrayOf(450L, 1_800L))
+                            }
+                        }
                     }
+                    ACTION_A2DP_SINK_PLAYING -> {
+                        val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                        if (st == A2DP_STATE_PLAYING && isBluetoothPreferredAndIdle()) {
+                            prepareBluetoothSinkSilently(app, "a2dp-stream-playing")
+                        }
+                    }
+                    ACTION_HFP_CLIENT_CONN -> {
+                        val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                        if (st == BluetoothProfile.STATE_CONNECTED) {
+                            // 实车核实（设备 1 断开后设备 2 接上）：E03 蓝牙栈常只连上 HFP(16) + PBAP，漏建 A2DP Sink(11)，导致设备 2 播放无声
+                            scheduleEnsureBluetoothA2dpSink(
+                                app = app,
+                                preferredDevice = device,
+                                reason = "hfp-connected",
+                                delaysMs = longArrayOf(550L, 2_200L),
+                            )
+                        }
+                    }
+                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                        if (device != null) {
+                            scheduleEnsureBluetoothA2dpSink(
+                                app = app,
+                                preferredDevice = device,
+                                reason = "acl-connected",
+                                delaysMs = longArrayOf(1_400L, 3_400L),
+                            )
+                        }
+                    }
+                    else -> Unit
                 }
+                Unit
+            }.onFailure {
+                Logx.w(LogTags.MEDIA, "蓝牙接收端广播处理异常", it)
             }
         }
     }
@@ -2748,10 +2944,201 @@ class MusicController private constructor() {
                 addAction(ACTION_A2DP_SINK_CONN)
                 addAction(ACTION_AVRCP_CTRL_CONN)
                 addAction(ACTION_A2DP_SINK_PLAYING)
+                addAction(ACTION_HFP_CLIENT_CONN)
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             }
             app.registerReceiver(btSinkReceiver, filter)
         }.onFailure {
             Logx.w(LogTags.MEDIA, "注册蓝牙 A2DP Sink 监听失败", it)
+        }
+    }
+
+    private fun scheduleEnsureBluetoothA2dpSink(
+        app: Context,
+        preferredDevice: BluetoothDevice?,
+        reason: String,
+        delaysMs: LongArray,
+        excludeAddress: String? = null,
+    ) {
+        for (d in delaysMs) {
+            main.postDelayed({
+                if (started) {
+                    ensureBluetoothA2dpSinkConnected(
+                        app = app,
+                        preferredDevice = preferredDevice,
+                        reason = "$reason+${d}ms",
+                        excludeAddress = excludeAddress,
+                    )
+                }
+            }, d)
+        }
+    }
+
+    /**
+     * 双蓝牙设备无缝接管守护（实车 `dumpsys bluetooth_manager` 根因修复）：
+     * - 当手机 1 断开、手机 2 连上车机时，E03 原车蓝牙栈经常只建立 `HeadsetClient (HFP=16)` 与 `PBAP`，
+     *   而 `A2dpSinkService (11)` 与 `AvrcpControllerService (12)` 处于 `Devices Tracked = 0` 空置态；
+     * - 此处先检查 `A2DP_SINK` 是否已有活动设备（已有则绝不抢断）；若为空，则优先选取当前已连接 HFP / ACL 的手机 2，
+     *   校验用户未在系统蓝牙页手动关闭其媒体音频（`priority != PRIORITY_OFF`），反射调用 `BluetoothA2dpSink.connect(device)` 自动补齐媒体声道，
+     *   且所有 `ProfileProxy` 均在当前回调 `finally` 内立即 `closeProfileProxy` 零泄漏释放。
+     */
+    private fun ensureBluetoothA2dpSinkConnected(
+        app: Context,
+        preferredDevice: BluetoothDevice?,
+        reason: String,
+        excludeAddress: String? = null,
+        autoPlayAfterConnect: Boolean = false,
+    ) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (!autoPlayAfterConnect && now - lastA2dpConnectAttemptAtMs < 900L) return
+        lastA2dpConnectAttemptAtMs = now
+        if (autoPlayAfterConnect) {
+            pendingAutoPlayOnA2dpConnectedUntilMs = now + 6_000L
+        }
+        val adapter = runCatching { BluetoothAdapter.getDefaultAdapter() }.getOrNull() ?: return
+        if (!runCatching { adapter.isEnabled }.getOrDefault(false)) return
+
+        if (preferredDevice != null && preferredDevice.address != excludeAddress) {
+            connectA2dpSinkIfEmpty(app, adapter, listOf(preferredDevice), reason)
+            return
+        }
+
+        // 未指定设备时：先向 HEADSET_CLIENT (16) 查询当前已连上车机蓝牙电话的手机，再兜底扫描已配对且 ACL 在线的手机
+        val gotHfpProxy = runCatching {
+            adapter.getProfileProxy(
+                app,
+                object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
+                        val candidates = ArrayList<BluetoothDevice>(4)
+                        try {
+                            if (proxy != null) {
+                                val hfpConnected = runCatching { proxy.connectedDevices }.getOrNull().orEmpty()
+                                for (d in hfpConnected) {
+                                    if (d != null && d.address != excludeAddress) {
+                                        candidates.add(d)
+                                    }
+                                }
+                            }
+                        } finally {
+                            if (proxy != null) {
+                                runCatching { adapter.closeProfileProxy(profile, proxy) }
+                            }
+                        }
+                        appendAclConnectedBondedDevices(adapter, excludeAddress, candidates)
+                        if (candidates.isNotEmpty()) {
+                            connectA2dpSinkIfEmpty(app, adapter, candidates, reason)
+                        }
+                    }
+
+                    override fun onServiceDisconnected(profile: Int) = Unit
+                },
+                PROFILE_HEADSET_CLIENT,
+            )
+        }.getOrDefault(false)
+
+        if (!gotHfpProxy) {
+            val fallbackCandidates = ArrayList<BluetoothDevice>(4)
+            appendAclConnectedBondedDevices(adapter, excludeAddress, fallbackCandidates)
+            if (fallbackCandidates.isNotEmpty()) {
+                connectA2dpSinkIfEmpty(app, adapter, fallbackCandidates, reason)
+            }
+        }
+    }
+
+    private fun appendAclConnectedBondedDevices(
+        adapter: BluetoothAdapter,
+        excludeAddress: String?,
+        out: MutableList<BluetoothDevice>,
+    ) {
+        val bonded = runCatching { adapter.bondedDevices }.getOrNull() ?: return
+        for (d in bonded) {
+            if (d == null || d.address == excludeAddress) continue
+            if (out.any { it.address == d.address }) continue
+            val aclConnected = runCatching {
+                (d.javaClass.getMethod("isConnected").invoke(d) as? Boolean) == true
+            }.getOrDefault(false)
+            if (aclConnected) {
+                out.add(d)
+            }
+        }
+    }
+
+    private fun connectA2dpSinkIfEmpty(
+        app: Context,
+        adapter: BluetoothAdapter,
+        candidates: List<BluetoothDevice>,
+        reason: String,
+    ) {
+        if (candidates.isEmpty()) return
+        runCatching {
+            adapter.getProfileProxy(
+                app,
+                object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
+                        if (proxy == null) return
+                        try {
+                            val activeDevices = runCatching { proxy.connectedDevices }.getOrNull().orEmpty()
+                            if (activeDevices.isNotEmpty()) {
+                                Logx.d(
+                                    LogTags.MEDIA,
+                                    "蓝牙 A2DP Sink 已有连接设备，无需补连",
+                                    "reason" to reason,
+                                    "connected" to activeDevices.joinToString(",") { it.name ?: it.address ?: "?" },
+                                )
+                                if (isBluetoothPreferredAndIdle()) {
+                                    prepareBluetoothSinkSilently(app, "$reason-already-connected")
+                                }
+                                return
+                            }
+                            val connectMethod = runCatching {
+                                proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                            }.getOrNull() ?: return
+                            val priorityMethod = runCatching {
+                                proxy.javaClass.getMethod("getPriority", BluetoothDevice::class.java)
+                            }.getOrNull()
+                            for (target in candidates) {
+                                val st = runCatching { proxy.getConnectionState(target) }.getOrDefault(-1)
+                                if (st == BluetoothProfile.STATE_CONNECTING || st == BluetoothProfile.STATE_CONNECTED) {
+                                    return
+                                }
+                                val prio = runCatching {
+                                    (priorityMethod?.invoke(proxy, target) as? Number)?.toInt()
+                                }.getOrNull()
+                                // PRIORITY_OFF == 0 表示用户在系统蓝牙设置里显式关掉了该手机的「媒体音频」，尊重用户开关不强连
+                                if (prio != null && prio == 0) {
+                                    Logx.i(
+                                        LogTags.MEDIA,
+                                        "跳过已手动关闭媒体音频权限的蓝牙设备",
+                                        "reason" to reason,
+                                        "device" to (target.name ?: target.address ?: "?"),
+                                    )
+                                    continue
+                                }
+                                val initiated = runCatching {
+                                    (connectMethod.invoke(proxy, target) as? Boolean) == true
+                                }.getOrDefault(false)
+                                Logx.i(
+                                    LogTags.MEDIA,
+                                    "双蓝牙接管：自动补连新设备 A2DP Sink 媒体通道",
+                                    "reason" to reason,
+                                    "device" to (target.name ?: "?"),
+                                    "addr" to (target.address ?: "?"),
+                                    "priority" to (prio ?: -1),
+                                    "initiated" to initiated,
+                                )
+                                if (initiated) break
+                            }
+                        } finally {
+                            runCatching { adapter.closeProfileProxy(profile, proxy) }
+                        }
+                    }
+
+                    override fun onServiceDisconnected(profile: Int) = Unit
+                },
+                PROFILE_A2DP_SINK,
+            )
+        }.onFailure {
+            Logx.d(LogTags.MEDIA, "获取 A2DP_SINK ProfileProxy 失败", "reason" to reason, "err" to (it.message ?: ""))
         }
     }
 
@@ -3022,6 +3409,8 @@ class MusicController private constructor() {
 
         const val LYRIC_NONE = "此歌曲为没有填词的纯音乐，请您欣赏"
 
+        const val LYRIC_PODCAST = "播客与长音频模式"
+
         /** 「歌词加载中」最长挂多久；超时落到 [LYRIC_NONE]，不能永久卡住。 */
         const val LYRIC_LOADING_TIMEOUT_MS = 8_000L
 
@@ -3097,7 +3486,10 @@ class MusicController private constructor() {
         private const val ACTION_A2DP_SINK_CONN = "android.bluetooth.a2dp-sink.profile.action.CONNECTION_STATE_CHANGED"
         private const val ACTION_AVRCP_CTRL_CONN = "android.bluetooth.avrcp-controller.profile.action.CONNECTION_STATE_CHANGED"
         private const val ACTION_A2DP_SINK_PLAYING = "android.bluetooth.a2dp-sink.profile.action.PLAYING_STATE_CHANGED"
+        private const val ACTION_HFP_CLIENT_CONN = "android.bluetooth.headsetclient.profile.action.CONNECTION_STATE_CHANGED"
         private const val A2DP_STATE_PLAYING = 10
+        private const val PROFILE_A2DP_SINK = 11
+        private const val PROFILE_HEADSET_CLIENT = 16
 
         fun songKey(title: String, artist: String): String =
             LyricMatch.buildSongKey(null, LyricMatch.clean(title, artist).title)

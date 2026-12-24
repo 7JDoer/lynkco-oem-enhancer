@@ -322,17 +322,16 @@ object Skin {
      *
      * 小圆角（< 20，如内嵌小块、进度槽）不画阴影：那种尺寸下阴影只会糊成一圈灰。
      */
-    fun flat(radius: Float, strong: Boolean = false, fill: Int = if (strong) surfaceStrong else GLASS_STRONG_FILL): GlassDrawable =
-        GlassDrawable(
-            radius = radius,
-            fill = fill,
-            strokeColor = GLASS_STROKE,
-            shadow = radius >= 20f,
-            sheen = radius >= 12f,
-        )
+    fun flat(radius: Float, strong: Boolean = false, fill: Int = if (strong) surfaceStrong else GLASS_STRONG_FILL): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(fill)
+            cornerRadius = radius
+            setStroke(1, GLASS_STROKE)
+        }
 
     /** @see flat */
-    fun glass(radius: Float, strong: Boolean = false, fill: Int = if (strong) surfaceStrong else GLASS_STRONG_FILL): GlassDrawable =
+    fun glass(radius: Float, strong: Boolean = false, fill: Int = if (strong) surfaceStrong else GLASS_STRONG_FILL): GradientDrawable =
         flat(radius, strong, fill)
 
     fun navBar(corner: Float = Shape.CARD): GradientDrawable =

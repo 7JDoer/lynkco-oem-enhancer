@@ -445,27 +445,39 @@ object AdaptapiDayNight {
     private fun registerCallback(dn: Any): Boolean = runCatching {
         resolveModeConstants()
         val cbCls = Class.forName(CLS_CALLBACK)
-        val handler = InvocationHandler { proxyObj, method, args ->
+        val proxy = com.cardesk.launcher.core.SafeProxy.create(
+            iface = cbCls,
+            tag = LogTags.THEME,
+            label = "CarDeskDayNightCallback",
+        ) { method, args ->
             when (method.name) {
-                // 车机推的**实际明暗**（820A 与 E03 IECarXCarPower 均推 1=白天 / 2=夜间）
                 "onDayNightChanged" -> {
                     val value = args?.getOrNull(0) as? Int ?: -1
-                    main.post { handleDisplay(value) }
+                    main.post { runCatching { handleDisplay(value) } }
                     null
                 }
-                // 车机推的**模式**（820A/E03 回调均为 1=白天 / 2=夜间 / 3=跟随）
                 "onDayNightModeChange" -> {
                     val value = args?.getOrNull(0) as? Int ?: -1
-                    main.post { handleMode(value) }
+                    // 在回调后台线程先解析实际明暗，避免在主线程发起同步 Binder nightUi() 调用
+                    val resolvedNight = when {
+                        value == DayNightSource.MODE_AUTO || (value == modeAutoConst && modeAutoConst != DayNightSource.DISPLAY_NIGHT) -> nightUi()
+                        else -> DayNightSource.nightFromMode(value) ?: nightUi()
+                    }
+                    if (resolvedNight != null) {
+                        main.post {
+                            runCatching {
+                                cachedNightUi = resolvedNight
+                                lastUnsupportedAt = 0L
+                                Logx.i(LogTags.THEME, "车机昼夜回调·模式", "mode" to value, "night" to resolvedNight)
+                                post(resolvedNight)
+                            }
+                        }
+                    }
                     null
                 }
-                "hashCode" -> System.identityHashCode(proxyObj)
-                "equals" -> (args?.firstOrNull() === proxyObj)
-                "toString" -> "CarDeskDayNightCallback"
                 else -> null
             }
         }
-        val proxy = Proxy.newProxyInstance(cbCls.classLoader, arrayOf(cbCls), handler)
         val regMethod = dn.javaClass.getMethod("registerDayNightModeCallBack", cbCls)
         val ok = regMethod.invoke(dn, proxy) as? Boolean ?: false
         // 规避 E03 原厂 DayNightMode.registerDayNightModeCallBack 首次注册早退漏加回调的 Bug：

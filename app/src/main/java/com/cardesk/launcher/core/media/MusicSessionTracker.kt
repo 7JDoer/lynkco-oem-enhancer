@@ -27,18 +27,27 @@ import com.cardesk.launcher.core.log.Logx
 class MediaNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
-        instance = this
-        MusicSessionTracker.get().onListenerConnected(this)
+        runCatching {
+            instance = this
+            MusicSessionTracker.get().onListenerConnected(this)
+        }.onFailure {
+            Logx.w(LogTags.MEDIA, "MediaNotificationListener.onListenerConnected 异常", it)
+        }
     }
 
     override fun onListenerDisconnected() {
-        instance = null
-        MusicSessionTracker.get().onListenerDisconnected(this)
+        runCatching {
+            instance = null
+            MusicSessionTracker.get().onListenerDisconnected(this)
+        }.onFailure {
+            Logx.w(LogTags.MEDIA, "MediaNotificationListener.onListenerDisconnected 异常", it)
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        // 通知变化常伴随切歌/播放态变化，做一次防抖重扫（periodicRescan）
-        MusicSessionTracker.get().requestRescan(debounceMs = 250)
+        runCatching {
+            MusicSessionTracker.get().requestRescan(debounceMs = 250)
+        }
     }
 
     companion object {
@@ -202,13 +211,20 @@ class MusicSessionTracker private constructor() {
      */
     fun currentPlayModeCode(): Int? = sessionPlayModeCode
 
-    /**
-     * 当前绑定的会话控制器（**执行层**要用它下发指令）。
-     *
-     * 网易云的收藏 / 播放模式走标准会话回调
-     * （`onSetRating` / `onCustomAction`），必须拿这个控制器才能发。
-     */
+    /** 当前绑定的会话控制器（**执行层**要用它下发指令）。 */
     fun boundController(): MediaController? = controller
+
+    /**
+     * 当前 `com.android.bluetooth` 会话是否已进入蓝牙音频断开态（`STATE_ERROR`，如 `蓝牙音频已断开连接`）且无实时元数据。
+     * 用于双手机切换时立即清空设备 1 的残留标题，不让持久化快照反向回填旧曲目。
+     */
+    fun isBoundBluetoothDisconnected(): Boolean {
+        val c = controller ?: records.values.firstOrNull { it.pkg == "com.android.bluetooth" }?.controller ?: return false
+        if (c.packageName != "com.android.bluetooth") return false
+        val st = runCatching { c.playbackState?.state }.getOrNull()
+        val meta = runCatching { c.metadata }.getOrNull()
+        return st == PlaybackState.STATE_ERROR && !hasMetadata(meta)
+    }
 
     private var lockedPkg: String? = null
     private var started = false
@@ -488,71 +504,78 @@ class MusicSessionTracker private constructor() {
          */
         val callback = object : MediaController.Callback() {
             override fun onMetadataChanged(metadata: MediaMetadata?) {
-                //
-                val s = controller.playbackState
-                if (s != null && !isActiveState(s)) updateState(s)
-                updateMetadata(metadata)
-                touch()
-                selectAndNotify("metadata")
-                // **收藏态就藏在 metadata 的心形评分里**
-                // （网易云 `vc/g.java` 的 `T(boolean star)` → `putRating(METADATA_KEY_USER_RATING, …)`），
-                // 播放器收藏 / 取消收藏后都会重发 metadata → 这里顺手读一下。
-                //
-                // 这段**不再只对网易云生效** —— 走标准评分通道的播放器
-                // （汽水 `onSetRating` → `handleCollectOrUnCollectCommand`）
-                // 都用同一套「心形评分」表达收藏态 → 统一按标准通道读。
-                if (selectedTokenKey == tokenKey) {
-                    updateActionState(
-                        StandardMediaActions.favoriteHeart(metadata),
-                        sessionPlayModeCode,
-                        pkg,
-                    )
+                runCatching {
+                    val s = runCatching { controller.playbackState }.getOrNull()
+                    if (s != null && !isActiveState(s)) updateState(s)
+                    updateMetadata(metadata)
+                    touch()
+                    selectAndNotify("metadata")
+                    if (selectedTokenKey == tokenKey) {
+                        updateActionState(
+                            StandardMediaActions.favoriteHeart(metadata),
+                            sessionPlayModeCode,
+                            pkg,
+                        )
+                    }
+                }.onFailure {
+                    Logx.w(LogTags.MEDIA, "MediaController.onMetadataChanged 异常", it, "pkg" to pkg)
                 }
             }
 
             override fun onPlaybackStateChanged(state: PlaybackState?) {
-                val st = state?.state
-                if ((st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) &&
-                    isSuppressedBySourceSwitch(pkg)
-                ) {
-                    Logx.i(
-                        LogTags.MEDIA,
-                        "拦截切源后旧播放器延迟抢播",
-                        "pkg" to pkg,
-                        "lockedTo" to (suppressedExcludePkg ?: ""),
-                    )
-                    userPauseRequested = true
-                    pauseTransport(controller)
-                    if (PlayTarget.isQqTarget(pkg)) {
-                        appContext?.let { QqBroadcast.sendControlBroadcast(it, MediaButtonTransport.ACTION_PAUSE) }
+                runCatching {
+                    val st = state?.state
+                    val wasPlaying = this@Record.state?.state == PlaybackState.STATE_PLAYING
+                    if ((st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) &&
+                        isSuppressedBySourceSwitch(pkg)
+                    ) {
+                        Logx.i(
+                            LogTags.MEDIA,
+                            "拦截切源后旧播放器延迟抢播",
+                            "pkg" to pkg,
+                            "lockedTo" to (suppressedExcludePkg ?: ""),
+                        )
+                        userPauseRequested = true
+                        pauseTransport(controller)
+                        if (PlayTarget.isQqTarget(pkg)) {
+                            appContext?.let { QqBroadcast.sendControlBroadcast(it, MediaButtonTransport.ACTION_PAUSE) }
+                        }
+                        if (suppressedExcludePkg == "com.android.bluetooth") {
+                            main.postDelayed({ runCatching { resumeSessionIfPresent("com.android.bluetooth") } }, 250L)
+                        }
+                        return
                     }
-                    if (suppressedExcludePkg == "com.android.bluetooth") {
-                        main.postDelayed({ resumeSessionIfPresent("com.android.bluetooth") }, 250L)
+                    updateState(state)
+                    touch()
+                    if (!wasPlaying &&
+                        st == PlaybackState.STATE_PLAYING &&
+                        !SessionChooser.isMediaCenter(pkg) &&
+                        pkg != "com.tencent.wecarflow"
+                    ) {
+                        handlePostAudiblePreempt(pkg, tokenKey)
                     }
-                    return
+                    selectAndNotify("playback")
+                }.onFailure {
+                    Logx.w(LogTags.MEDIA, "MediaController.onPlaybackStateChanged 异常", it, "pkg" to pkg)
                 }
-                updateState(state)
-                touch()
-                selectAndNotify("playback")
             }
 
             override fun onSessionDestroyed() {
-                // —— 按 **token** 销记录
-                // 不是按包名（同一个包可能有多个会话，销错会连累另一个）。
-                records.remove(tokenKey)
-                selectAndNotify("session-destroyed")
-                requestRescan(debounceMs = 0)
+                runCatching {
+                    records.remove(tokenKey)
+                    selectAndNotify("session-destroyed")
+                    requestRescan(debounceMs = 0)
+                }.onFailure {
+                    Logx.w(LogTags.MEDIA, "MediaController.onSessionDestroyed 异常", it, "pkg" to pkg)
+                }
             }
 
-            /**
-             * 会话事件：网易云的歌词就靠这条通道。
-             *
-             * 网易云车机版把歌词塞进 `MediaMetadata`（`android.media.metadata.LYRIC`）
-             * **或**用会话事件推（`wt_music_lyric`）—— 走哪条由车机配置决定，
-             * 所以两条都得接（协议见 [NeteaseSessionLyric]）。
-             */
             override fun onSessionEvent(event: String, extras: Bundle?) {
-                handleSessionEvent(tokenKey, pkg, event, extras)
+                runCatching {
+                    handleSessionEvent(tokenKey, pkg, event, extras)
+                }.onFailure {
+                    Logx.w(LogTags.MEDIA, "MediaController.onSessionEvent 异常", it, "pkg" to pkg, "event" to event)
+                }
             }
         }
     }
@@ -965,7 +988,8 @@ class MusicSessionTracker private constructor() {
     }
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-        reconcile(controllers ?: emptyList())
+        runCatching { reconcile(controllers ?: emptyList()) }
+            .onFailure { Logx.w(LogTags.MEDIA, "OnActiveSessionsChangedListener 异常", it) }
     }
 
     // ---------------------------------------------------------------- state
@@ -996,6 +1020,29 @@ class MusicSessionTracker private constructor() {
         rescanNow()
     }
 
+    /**
+     * 显式切换至目标车机音乐源待机：
+     * 清理其它音源残留的暂停快照，并在目标包尚无活跃会话时立即解绑已暂停的蓝牙/旧会话，
+     * 防止旧会话曲目继续霸屏或拦截点击「播放」时的冷启动拉起。
+     */
+    fun switchStandbyToPackage(pkg: String) {
+        lockedPkg = pkg
+        if (pausedSnapshotPkg.isNotEmpty() && pausedSnapshotPkg != pkg) {
+            pausedSnapshot = null
+            pausedSnapshotPkg = ""
+        }
+        for (rec in records.values) {
+            if (rec.pkg != pkg) {
+                rec.pausedMetadata = null
+            }
+        }
+        if (controller != null && controller?.packageName != pkg) {
+            playingHold.reset()
+        }
+        Logx.i(LogTags.MEDIA, "切换待机锁定来源包", "pkg" to pkg)
+        rescanNow()
+    }
+
     fun clearPackageLock() {
         lockedPkg = null
         suppressedExcludePkg = null
@@ -1014,7 +1061,11 @@ class MusicSessionTracker private constructor() {
         dmtResumeRequested = false
         if (excludePkg != null) {
             suppressedExcludePkg = excludePkg
-            suppressOtherAudioUntilMs = SystemClock.uptimeMillis() + 15_000L
+            suppressOtherAudioUntilMs = SystemClock.uptimeMillis() + 4_000L
+            if (pausedSnapshotPkg != excludePkg) {
+                pausedSnapshot = null
+                pausedSnapshotPkg = ""
+            }
         } else {
             suppressedExcludePkg = null
             suppressOtherAudioUntilMs = 0L
@@ -1045,6 +1096,41 @@ class MusicSessionTracker private constructor() {
     /** 检查当前是否存在指定包名的活动会话（用于蓝牙等通路探测）。 */
     fun hasActiveSessionFor(pkg: String): Boolean =
         records.values.any { it.pkg == pkg }
+
+    /**
+     * 多音源同时存活时，「后出声音源」主动开播后的抢占与礼让闭环：
+     * 1. 若此前 `lockedPkg` 锁在另一路音源上，将锁定自动迁移至当前新起播的 [winnerPkg]；
+     * 2. 若系统内还有其他非 mediacenter 音源仍处于 PLAYING，自动下发一次礼让暂停（不设 15s 压制锁，用户随时可再切回）。
+     */
+    private fun handlePostAudiblePreempt(winnerPkg: String, winnerTokenKey: String) {
+        if (!lockedPkg.isNullOrEmpty() && lockedPkg != winnerPkg) {
+            Logx.i(
+                LogTags.MEDIA,
+                "后出声抢占：自动迁移锁定音源",
+                "from" to (lockedPkg ?: ""),
+                "to" to winnerPkg,
+            )
+            lockedPkg = winnerPkg
+        }
+        for (rec in records.values.toList()) {
+            if (rec.tokenKey == winnerTokenKey || rec.pkg == winnerPkg) continue
+            if (SessionChooser.isMediaCenter(rec.pkg) || rec.pkg == "com.tencent.wecarflow") continue
+            val st = rec.state?.state ?: rec.controller.playbackState?.state
+            if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                rec.userPauseRequested = true
+                Logx.i(
+                    LogTags.MEDIA,
+                    "后出声抢占：礼让暂停先前活跃音源",
+                    "winner" to winnerPkg,
+                    "paused" to rec.pkg,
+                )
+                pauseTransport(rec.controller)
+                if (PlayTarget.isQqTarget(rec.pkg)) {
+                    appContext?.let { QqBroadcast.sendControlBroadcast(it, MediaButtonTransport.ACTION_PAUSE) }
+                }
+            }
+        }
+    }
 
     /**
      * 若指定包名已有活动会话且当前未在播放，主动发一次 `transportControls.play()` 恢复播放；
@@ -1273,20 +1359,27 @@ class MusicSessionTracker private constructor() {
         // 设置里选的是 QQ、实际出声的是网易云，卡片却一直追 QQ（还会把网易云的歌
         // 标成 QQ 音乐）。现在只保留切来源那一瞬的临时锁（lockedPkg），之后完全按
         // 「谁真的在放」（候选里的 audible）选；设置里的来源只在没有播放时当默认。
-        val best = SessionChooser.choose(
+        val rawBest = SessionChooser.choose(
             candidates, lockedPkg, now, selectedTokenKey, lastMusicPkg,
         )
+        // 当用户显式锁定到了目标音源（如车机 QQ 音乐）且目标音源尚未启动/无会话时，
+        // 绝不回退绑定另一路已暂停或正处于切源压制窗口内的旧会话（如已暂停的蓝牙会话），
+        // 保证桌面立即切至目标音源待机，且点击播放能准确走目标音源的冷启动起播。
+        val best = if (rawBest != null &&
+            !lockedPkg.isNullOrEmpty() &&
+            rawBest.pkg != lockedPkg &&
+            (!rawBest.audible || isSuppressedBySourceSwitch(rawBest.pkg))
+        ) {
+            null
+        } else {
+            rawBest
+        }
         if (best == null) {
-            // 暂停态保留：会话没了，但歌名 / 歌词要留着
-            //
-            // 真机现象：车机音乐应用暂停时会把会话一起销毁 → 候选清单空了 →
-            // 这里原来直接 `onTrackChanged(null)` → 界面清空 → 歌名、歌词全没，
-            // 再按播放也没得恢复。
-            //
-            // 现在有「用户按过暂停」的快照时**不清屏**：把歌名 / 歌词继续显示着，
-            // 播放按钮也知道往哪个包恢复。
+            // 暂停态保留：仅当暂停快照属于当前锁定包（或未锁定特定包）时才保留歌名，绝不跨音源串台
             val snap = pausedSnapshot
-            if (snap != null && current != null) {
+            val allowKeepPaused = snap != null && current != null &&
+                (lockedPkg.isNullOrEmpty() || pausedSnapshotPkg == lockedPkg)
+            if (allowKeepPaused) {
                 Logx.i(
                     LogTags.MEDIA,
                     "会话没了，保留暂停态的歌名与歌词",
@@ -1665,25 +1758,74 @@ class MusicSessionTracker private constructor() {
         val last = current
         val lastPkg = last?.pkg.orEmpty()
         val pkgChanged = lastPkg.isNotEmpty() && lastPkg != pkg
-        // 切换音源包名（例如 EasyPlay → 蓝牙）时绝不继承旧音源的歌名/歌手/时长，防止串台卡死在旧标题上。
-        val lastTitle = if (pkgChanged) "" else last?.title.orEmpty()
-        val lastArtist = if (pkgChanged) "" else last?.artist.orEmpty()
-        val lastDuration = if (pkgChanged) 0L else (last?.durationMs ?: 0L)
-        val lastMediaId = if (pkgChanged) "" else last?.mediaId.orEmpty()
+        // E03 实车日志核实：蓝牙设备 1 断开时 com.android.bluetooth 会话不会销毁，而是置为 STATE_ERROR(7, 蓝牙音频已断开连接) + 空 metadata；
+        // 此时必须立即清空设备 1 的残留曲目/封面与暂停快照，避免设备 2 接上时界面仍卡死在设备 1 的旧节目上。
+        val btDisconnected = pkg == "com.android.bluetooth" &&
+            state?.state == PlaybackState.STATE_ERROR &&
+            !hasMetadata(meta)
+        if (btDisconnected) {
+            rec?.pausedMetadata = null
+            if (pausedSnapshotPkg == "com.android.bluetooth") {
+                pausedSnapshot = null
+                pausedSnapshotPkg = ""
+            }
+        }
+        val hadPlaceholderLast = last == null || MediaText.isPlaceholderTrackTitle(last.title)
+        val resetSticky = pkgChanged || btDisconnected || hadPlaceholderLast
+        // 切换音源包名、蓝牙音频断开或上一状态为「暂无播放/Not Provided」占位时，绝不继承旧歌名/歌手/时长，防止占位词反向覆盖真歌名。
+        val lastTitle = if (resetSticky) "" else last?.title.orEmpty()
+        val lastArtist = if (resetSticky) "" else last?.artist.orEmpty()
+        val lastAlbum = if (resetSticky) "" else last?.album.orEmpty()
+        val lastDuration = if (resetSticky) 0L else (last?.durationMs ?: 0L)
+        val lastMediaId = if (resetSticky) "" else last?.mediaId.orEmpty()
 
-        val newDuration = snapshot.durationMs
-        // ≥ 10 分钟的长音频（播客 / 有声书 / 节目）绝不会把滚动歌词塞进 TITLE，直接按原始标题直出。
-        val isLongFormAudio = newDuration >= 10 * 60_000L
-        val lyricSource = rawLyricSource && !isLongFormAudio
+        val queueTitle = runCatching { c.queueTitle?.toString()?.trim().orEmpty() }.getOrDefault("")
+            .takeIf { it.isNotEmpty() && !MediaText.isPlaceholderTrackTitle(it) }
+            .orEmpty()
 
-        val artist = MediaText.resolveArtistName(snapshot, lyricSource).orEmpty()
-        val durationChanged = newDuration > 0 && lastDuration > 0 &&
-            kotlin.math.abs(newDuration - lastDuration) > 2000
-        val artistChanged = artist.isNotEmpty() && lastArtist.isNotEmpty() && artist != lastArtist
+        val rawDuration = snapshot.durationMs
+        val effectiveCheckDur = if (rawDuration > 0L) rawDuration else lastDuration
+        val cleanAlbumForDetect = snapshot.album.ifEmpty {
+            if (pkg == "com.android.bluetooth" && snapshot.artist.isNotBlank()) lastAlbum else queueTitle.ifEmpty { lastAlbum }
+        }
+        val prelimCombo = if (rawLyricSource && effectiveCheckDur < 10 * 60_000L && snapshot.displayTitle.isBlank()) {
+            MediaText.splitAvrcpTitleArtistCombo(
+                snapshot.artist.ifBlank { snapshot.albumArtist.ifBlank { snapshot.subtitle } },
+            )
+        } else {
+            null
+        }
+        val probeTitleForPodcast = prelimCombo?.first
+            ?: if (!resetSticky && rawLyricSource && lastTitle.isNotEmpty() && effectiveCheckDur in 1L until 10 * 60_000L) {
+                lastTitle
+            } else {
+                snapshot.title.ifEmpty { lastTitle }
+            }
+        val prelimLongForm = effectiveCheckDur >= 10 * 60_000L ||
+            PodcastDetector.isPodcastOrSpoken(
+                title = probeTitleForPodcast,
+                artist = prelimCombo?.second ?: snapshot.artist.ifEmpty { lastArtist },
+                album = cleanAlbumForDetect,
+                durationMs = effectiveCheckDur,
+                pkg = pkg,
+            )
+        // ≥ 10 分钟或命中播客特征的长音频绝不会把滚动歌词塞进 TITLE，直接按原始标题直出。
+        val lyricSource = rawLyricSource && !prelimLongForm
+
+        val rawArtist = MediaText.resolveArtistName(snapshot, lyricSource).orEmpty()
+        val comboSong = if (lyricSource) MediaText.extractAvrcpComboSong(snapshot).orEmpty() else ""
+        val comboSongChanged = comboSong.isNotEmpty() && lastTitle.isNotEmpty() && comboSong != lastTitle
+        val becameActiveFromIdle = hadPlaceholderLast &&
+            (comboSong.isNotEmpty() || (snapshot.title.isNotBlank() && !MediaText.isPlaceholderTrackTitle(snapshot.title)))
+        val durationChanged = rawDuration > 0 && lastDuration > 0 &&
+            kotlin.math.abs(rawDuration - lastDuration) > 2000
+        val artistChanged = rawArtist.isNotEmpty() && lastArtist.isNotEmpty() && rawArtist != lastArtist
         val mediaIdChanged = snapshot.mediaId.isNotEmpty() && lastMediaId.isNotEmpty() &&
             snapshot.mediaId != lastMediaId
         val trackChanged = when {
             pkgChanged -> true
+            becameActiveFromIdle -> true
+            comboSongChanged -> true
             durationChanged -> true
             lyricSource -> artistChanged
             else -> mediaIdChanged
@@ -1701,18 +1843,18 @@ class MusicSessionTracker private constructor() {
         val playerCurrentLine = MediaText.playerCurrentLine(
             rawTitle = snapshot.title,
             resolvedTitle = resolvedTitle,
-            artist = artist,
+            artist = rawArtist,
             pkg = pkg,
         )
-        // —— 稳定优先，别让「不稳定标题」顶掉上一首
-        if (lyricSource && lastTitle.isNotEmpty() && !trackChanged && title != lastTitle) {
+        // —— 稳定优先，别让「不稳定标题」顶掉上一首（但当 comboSong 存在时 title 已是权威真歌名，且绝不用占位词覆盖）
+        if (lyricSource && comboSong.isEmpty() && lastTitle.isNotEmpty() && !MediaText.isPlaceholderTrackTitle(lastTitle) && !trackChanged && title != lastTitle) {
             Logx.d(
                 LogTags.MEDIA, "歌名被上一首覆盖（稳定优先）",
                 "resolved" to title, "use" to lastTitle, "pkg" to pkg,
             )
             title = lastTitle
         }
-        if (lyricSource && MediaText.unstableTitle(title) && lastTitle.isNotEmpty()) {
+        if (lyricSource && comboSong.isEmpty() && MediaText.unstableTitle(title) && lastTitle.isNotEmpty() && !MediaText.isPlaceholderTrackTitle(lastTitle)) {
             // 排障场景：歌名显示成了一句歌词（多见于蓝牙 / USB 这类「歌词型来源」）；
             // 同曲反复回调且 raw == lastTitle 时静默跳过，避免播客/长标题蓝牙播放刷屏。
             if (title != lastTitle) {
@@ -1740,7 +1882,25 @@ class MusicSessionTracker private constructor() {
         // 完整元数据」和「只有描述文本、没有图的元数据」。按样本各自解析封面，
         // 卡片就会在「真封面 ↔ 占位音符」之间来回跳 —— 真车诊断包实测 0.3~1.5s 一跳。
         // 歌名本来就有「稳定优先」，封面也必须一样：**没换歌 → 沿用上一份**。
-        val sameSong = ArtworkRetention.sameSong(last?.pkg, lastTitle, pkg, title, trackChanged)
+        val sameSong = !btDisconnected && ArtworkRetention.sameSong(last?.pkg, lastTitle, pkg, title, trackChanged)
+        // E03 蓝牙 AVRCP 会交替发送完整帧与仅带标题的残缺帧（duration=0 / artist=""），
+        // 同曲内对歌手、专辑（含 queueTitle 兜底）和总时长做与封面一致的粘性保持。
+        val effectiveDuration = if (rawDuration > 0L) rawDuration else if (sameSong) lastDuration else 0L
+        val artist = rawArtist.ifEmpty {
+            if (sameSong && lastArtist.isNotEmpty()) lastArtist else ""
+        }
+        // 蓝牙 AVRCP 会话（com.android.bluetooth）的 queueTitle 常为手机残留播放列表名（如「闻曲知音」），
+        // 当歌手/栏目名（artist）已存在时绝不拿 queueTitle 冒充专辑拼在后面；仅在专辑与歌手双空时才兜底。
+        val cleanSnapAlbum = snapshot.album.takeIf { it.isNotBlank() && !MediaText.isPlaceholderTrackTitle(it) }
+        val allowQueueAsAlbum = pkg != "com.android.bluetooth" || artist.isBlank()
+        val effectiveAlbum = cleanSnapAlbum
+            ?: if (sameSong && lastAlbum.isNotEmpty() && (allowQueueAsAlbum || lastAlbum != queueTitle)) {
+                lastAlbum
+            } else if (allowQueueAsAlbum) {
+                queueTitle
+            } else {
+                ""
+            }
         val artwork = sampleArtwork ?: if (sameSong) last?.artwork else null
         val artworkUri = sampleArtUri.ifEmpty {
             if (sameSong) last?.artworkUri.orEmpty() else ""
@@ -1781,8 +1941,8 @@ class MusicSessionTracker private constructor() {
             pkg = pkg,
             title = title.ifEmpty { NO_PLAYBACK },
             artist = artist,
-            album = snapshot.album,
-            durationMs = newDuration,
+            album = effectiveAlbum,
+            durationMs = effectiveDuration,
             positionMs = position,
             playing = playing,
             artwork = artwork,
@@ -1836,7 +1996,7 @@ class MusicSessionTracker private constructor() {
         }
         // 取值链快照（歌名 / 歌手 / 时长 / 封面来源）：换歌时落盘，平时只进 Logcat
         logMetadataChain(
-            snapshot, title, resolvedTitle, artist, newDuration, pkg, lyricSource, artFrom, songSwitched,
+            snapshot, title, resolvedTitle, artist, effectiveDuration, pkg, lyricSource, artFrom, songSwitched,
         )
         // 换歌 → 重置停滞检测锚点（在 transport 变化时重置
         // lastObservedMediaPos/lastObservedMediaPosAt，否则新歌会被误判成「卡住」
@@ -1908,6 +2068,7 @@ class MusicSessionTracker private constructor() {
             }
         }
         return when {
+            MediaText.extractAvrcpComboSong(snapshot) == resolved -> "COMBO"
             snapshot.displayTitle.isNotEmpty() && snapshot.displayTitle == resolved -> "DISPLAY_TITLE"
             snapshot.title.isNotEmpty() && snapshot.title == resolved -> "TITLE"
             else -> "FALLBACK"
@@ -1968,6 +2129,15 @@ class MusicSessionTracker private constructor() {
             lastObservedMediaPosAt = nowMs
             stallReported = false
             positionAdvancing = true
+            return false
+        }
+        // 会话刚切入非 PLAYING（如方向盘按键暂停触发 STATE_PAUSED）：
+        // 暂停帧往往顺带上报最后一拍校准进度，不能把这一拍差值当成「暂停后仍在推进」，否则会触发 4s 暂停迟滞导致屏幕按钮不联动。
+        if (!statePlaying && positionAdvancing) {
+            lastObservedMediaPos = positionMs
+            lastObservedMediaPosAt = nowMs
+            stallReported = false
+            positionAdvancing = false
             return false
         }
         if (lastObservedMediaPos < 0) {
@@ -2071,13 +2241,16 @@ class MusicSessionTracker private constructor() {
         // 先算「用户刚操作过吗」——
         // 用户意图必须立刻生效，不能被下面的暂停迟滞拖住（resolvePlaying 会消费意图）。
         val hadIntent = hasUserTransportIntent()
+        // 4s 假暂停迟滞仅用于爱趣听（com.tencent.wecarflow 缓冲期 PLAYING/PAUSED 自发翻转）；
+        // 蓝牙与常规播放器在收到明确 PAUSED 且进度不再推进时立即同步 UI（消除方向盘暂停后按钮卡住 4~5s 不联动）。
+        val fastPauseSync = c.packageName != "com.tencent.wecarflow" && observedPaused && !positionAdvancing
         val playing = playingHold.hold(
             resolvePlaying(
                 PlaybackUiPolicy.uiPlaying(observedPlaying, positionAdvancing, stalledMs),
                 observedPaused,
             ),
             now,
-            immediate = hadIntent,
+            immediate = hadIntent || fastPauseSync,
         )
         // 播放 / 暂停切换：只在切换时落盘（200ms 一次 tick 不打 INFO）
         if (lastReportedPlaying != playing) {
@@ -2532,7 +2705,8 @@ class MusicSessionTracker private constructor() {
     /** 接收小咔 AI 语音增强插件发来的单通道精准控音广播（`com.cardesk.media.VOICE_CMD`）。 */
     private val voiceCommandReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent == null || intent.action != "com.cardesk.media.VOICE_CMD") return
+            try {
+                if (intent == null || intent.action != "com.cardesk.media.VOICE_CMD") return
             val cmd = intent.getStringExtra("cmd") ?: return
             val kw = intent.getStringExtra("keyword") ?: ""
             val favorited = intent.getBooleanExtra("favorited", false)
@@ -2615,6 +2789,9 @@ class MusicSessionTracker private constructor() {
                         voiceSink.onCtrl(0)
                     }
                 }
+            }
+            } catch (t: Throwable) {
+                Logx.w(LogTags.MEDIA, "处理外部语音媒体广播异常", t)
             }
         }
     }
@@ -3702,8 +3879,9 @@ class MusicSessionTracker private constructor() {
         // 会话没了（车机 App 暂停时把会话一起销毁）但**歌还在**：
         // 先试着恢复，而不是直接「打开音乐 App」。
         // 「打开 App」的现象是「按了播放没反应」——只是把 App 拉到前台，歌不接着放。
+        val selected = selectedSourcePkg()
         val resumePkg = pausedSnapshotPkg.ifEmpty { pkg }
-        if (pausedSnapshot != null) {
+        if (pausedSnapshot != null && (selected.first.isEmpty() || selected.first == resumePkg)) {
             Logx.i(
                 LogTags.MEDIA,
                 "播放指令（无会话）：从暂停态恢复",
@@ -3732,7 +3910,6 @@ class MusicSessionTracker private constructor() {
         //
         // 现在目标按 [PlayTarget.resolve] 的优先级来（卡片来源行 → 设置页默认源 →
         // 记住的播放器 → 默认音乐应用列表），而且**车机自带音源不由我们接管**。
-        val selected = selectedSourcePkg()
         val target = PlayTarget.resolve(
             currentSourcePkg = selected.first,
             defaultSourcePkg = selected.second,
