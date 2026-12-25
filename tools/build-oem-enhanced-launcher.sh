@@ -219,6 +219,7 @@ existing_perms = {
 
 extra_perms = [
     "android.permission.QUERY_ALL_PACKAGES",
+    "android.permission.CHANGE_COMPONENT_ENABLED_STATE",
     "android.permission.MEDIA_CONTENT_CONTROL",
     "android.permission.BLUETOOTH",
     "android.permission.BLUETOOTH_ADMIN",

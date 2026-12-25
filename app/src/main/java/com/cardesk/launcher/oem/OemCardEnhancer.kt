@@ -1146,8 +1146,11 @@ object OemCardEnhancer {
                 }
                 ensureNotificationListenerEnabled(appCtx)
                 refreshDockOverlayState(appCtx)
-                // 座舱实心底栏 RRO 延后到桌面首屏完全稳定后在后台静默核对一次；已生效态零动作、零闪烁
-                mainHandler.postDelayed({ OemDockStyleController.syncOnBootIdle(appCtx) }, 2000L)
+                // 座舱实心底栏与后台减负状态延后到桌面首屏完全稳定后在后台静默核对一次；已生效态零动作、零闪烁
+                mainHandler.postDelayed({
+                    OemDockStyleController.syncOnBootIdle(appCtx)
+                    OemMemoryOptimizer.syncOnBootIdle(appCtx)
+                }, 2000L)
                 // 海拔定位延后到 +3s 启动，避免冷启动抢占 LocationManager
                 mainHandler.postDelayed({
                     AltitudeDesk.onChanged = {

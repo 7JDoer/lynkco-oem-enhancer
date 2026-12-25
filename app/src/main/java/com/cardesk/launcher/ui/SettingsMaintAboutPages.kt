@@ -25,10 +25,13 @@ import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.LogTools
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.NotificationAccess
+import com.cardesk.launcher.oem.OemDockFastBootController
 import com.cardesk.launcher.oem.OemMaintenance
+import com.cardesk.launcher.oem.OemMemoryOptimizer
 import com.cardesk.launcher.oem.widgets.OemThemeConfig
 import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
 import com.cardesk.launcher.oem.widgets.oemCardBg
+import com.cardesk.launcher.ui.anim.Motion
 import com.cardesk.launcher.vehicle.EcarxSignals
 import com.cardesk.launcher.vehicle.VehicleController
 import com.cardesk.launcher.vehicle.VehicleSignalSampler
@@ -46,16 +49,287 @@ import java.util.Locale
  * - [pageDiagnostics]：实时车辆信号与底层通道核验（由首屏《监测与快捷》直达）。
  */
 internal fun SettingsOverlay.pageMaintAbout() {
-    val tab = (activeSubTabs["maint_about"] ?: 0).coerceIn(0, 5)
-    subTabBar("maint_about", listOf("清理与还原", "重启车机", "自动热点", "ADB 调试", "诊断日志", "关于本机"), tab)
+    val tab = (activeSubTabs["maint_about"] ?: 0).coerceIn(0, 6)
+    subTabBar(
+        "maint_about",
+        listOf("系统减负", "清理与还原", "重启车机", "自动热点", "ADB 调试", "诊断日志", "关于本机"),
+        tab,
+    )
     when (tab) {
-        0 -> pageMaintenance()
-        1 -> pageRestart()
-        2 -> pageHotspot()
-        3 -> pageAdb()
-        4 -> pageLogs()
+        0 -> pageSystemOptimization()
+        1 -> pageMaintenance()
+        2 -> pageRestart()
+        3 -> pageHotspot()
+        4 -> pageAdb()
+        5 -> pageLogs()
         else -> pageAbout()
     }
+}
+
+internal fun SettingsOverlay.pageSystemOptimization() {
+    var alive = true
+    pageTeardown = { alive = false }
+
+    val initialSnap = OemMemoryOptimizer.inspect(context)
+    val initialDockStatus = OemDockFastBootController.inspectStatus(context)
+
+    lateinit var availMemReadout: TextView
+    lateinit var slimStateReadout: TextView
+    lateinit var dockStateReadout: TextView
+    lateinit var recToggle: BoardSwitch
+    lateinit var dockFastToggle: BoardSwitch
+    lateinit var smartCloudToggle: BoardSwitch
+    lateinit var dockProgressNote: TextView
+
+    val groupPills = LinkedHashMap<OemMemoryOptimizer.Group, TextView>()
+
+    fun renderMemoryAndGroups(snap: OemMemoryOptimizer.MemorySnapshot) {
+        if (!alive) return
+        val availText = if (snap.totalBytes > 0L) {
+            val freePct = ((snap.availBytes * 100L) / snap.totalBytes).coerceIn(0L, 100L)
+            "${OemMemoryOptimizer.formatMemoryGb(snap.availBytes)} / ${OemMemoryOptimizer.formatMemoryGb(snap.totalBytes)}（空闲 $freePct%）"
+        } else {
+            OemMemoryOptimizer.formatMemoryGb(snap.availBytes)
+        }
+        availMemReadout.text = availText
+        availMemReadout.setTextColor(if (snap.lowMemory) glassPal.warm else glassPal.accent)
+
+        val frozenCount = snap.recommendedFrozenCount
+        val installedCount = snap.recommendedInstalledCount
+        val slimSummary = when {
+            installedCount == 0 -> if (snap.recommendedPrefEnabled) "已开启（待匹配系统组件）" else "原厂默认运行"
+            frozenCount > 0 -> buildString {
+                append("已停用 $frozenCount/$installedCount 项常驻冗余")
+                if (snap.lastFreedBytes >= 8L * 1024L * 1024L) {
+                    append(" · 释放 ${OemMemoryOptimizer.formatMemoryMb(snap.lastFreedBytes)}")
+                }
+            }
+            else -> "未开启（原厂常驻运行中）"
+        }
+        slimStateReadout.text = slimSummary
+        slimStateReadout.setTextColor(if (frozenCount > 0) glassPal.accent else glassPal.textMain)
+
+        recToggle.checked = snap.isRecommendedActive
+        smartCloudToggle.checked = snap.isSmartCloudActive
+
+        for ((group, pill) in groupPills) {
+            val items = snap.targets.filter { it.spec.group == group && it.installed }
+            val frozenInGroup = items.count { it.frozen }
+            val runningInGroup = items.count { it.running }
+            val (tagLabel, tagCol) = when {
+                items.isEmpty() -> "未预装" to glassPal.textMuted
+                frozenInGroup == items.size -> "已停用 $frozenInGroup/${items.size}" to glassPal.accent
+                frozenInGroup > 0 -> "部分停用 $frozenInGroup/${items.size}" to glassPal.warm
+                runningInGroup > 0 -> "后台运行中 ($runningInGroup)" to glassPal.warm
+                else -> "默认启用" to glassPal.textSub
+            }
+            pill.text = tagLabel
+            pill.setTextColor(tagCol)
+            pill.background = Ui.round(
+                pal.withAlpha(tagCol, SettingsOverlay.PILL_TAG_FILL_ALPHA),
+                10f,
+                1f,
+                pal.withAlpha(tagCol, SettingsOverlay.PILL_TAG_STROKE_ALPHA),
+            )
+        }
+    }
+
+    fun renderDockFastBoot(status: OemDockFastBootController.Status) {
+        if (!alive) return
+        dockFastToggle.checked = status.active
+        dockStateReadout.text = if (status.active) "已开启 · 冷启动同步秒出" else "原厂默认（冷启动约晚 4 秒）"
+        dockStateReadout.setTextColor(if (status.active) glassPal.accent else glassPal.textMain)
+    }
+
+    fun refreshAllAsync() {
+        val appCtx = context.applicationContext
+        Thread({
+            val snap = OemMemoryOptimizer.inspect(appCtx)
+            val dockSt = OemDockFastBootController.inspectStatus(appCtx)
+            post {
+                if (!alive) return@post
+                renderMemoryAndGroups(snap)
+                renderDockFastBoot(dockSt)
+            }
+        }, "oem-sys-opt-refresh").start()
+    }
+
+    twoColumns(650) { left, right ->
+        inColumn(left) {
+            section("整车 4GB 内存与底栏启动状态")
+            availMemReadout = kvRow("当前可用内存", "读取中…", ok = true)
+            slimStateReadout = kvRow("后台减负状态", "读取中…", ok = initialSnap.isRecommendedActive)
+            dockStateReadout = kvRow("空调底栏启动", "读取中…", ok = initialDockStatus.active)
+
+            actionButton("刷新实时内存状态", primary = false, full = true) {
+                refreshAllAsync()
+                Toast.makeText(context, "已刷新整车内存与组件状态", Toast.LENGTH_SHORT).show()
+            }
+
+            section("一键减负与开机提速开关")
+            recToggle = BoardSwitch(context).apply {
+                tint = pal.accent
+                checked = initialSnap.isRecommendedActive
+            }
+            fun triggerRecommendedToggle() {
+                if (OemMemoryOptimizer.isBusy()) {
+                    Toast.makeText(context, "正在执行后台减负操作，请稍候…", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                val targetEnable = !recToggle.checked
+                recToggle.checked = targetEnable
+                Motion.bump(recToggle)
+                logSetting(OemMemoryOptimizer.KEY_RECOMMENDED_ENABLED, "无用常驻后台一键减负", !targetEnable, targetEnable)
+                OemMemoryOptimizer.setRecommendedSlimAsync(context, targetEnable) { ok, msg, snap ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    if (alive) {
+                        if (!ok) recToggle.checked = !targetEnable
+                        renderMemoryAndGroups(snap)
+                    }
+                }
+            }
+            recToggle.setOnClickListener { triggerRecommendedToggle() }
+            row(
+                control = recToggle,
+                label = "无用常驻后台一键减负",
+                subtitle = "开启即刻停用并终止 9 项无用常驻进程，当场释放内存；恢复原厂桌面时自动全量恢复",
+                onRowClick = { triggerRecommendedToggle() },
+            )
+
+            dockFastToggle = BoardSwitch(context).apply {
+                tint = pal.accent
+                checked = initialDockStatus.active
+            }
+            dockProgressNote = Ui.text(context, "", 18.5f, glassPal.accent).apply {
+                setLineSpacing(5f, 1f)
+                visibility = View.GONE
+            }
+            fun triggerDockFastBootToggle() {
+                if (OemDockFastBootController.isBusy()) {
+                    Toast.makeText(context, "正在切换底栏开机加速状态，请稍候…", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                val targetEnable = !dockFastToggle.checked
+                dockFastToggle.checked = targetEnable
+                Motion.bump(dockFastToggle)
+                logSetting("oem_dock_fastboot", "底栏开机秒出加速", !targetEnable, targetEnable)
+                dockProgressNote.visibility = View.VISIBLE
+                dockProgressNote.setTextColor(glassPal.textSub)
+                dockProgressNote.text = if (targetEnable) "正在启用底栏开机秒出加速…" else "正在恢复原厂默认底栏启动逻辑…"
+                OemDockFastBootController.setEnabledAsync(
+                    context = context,
+                    enable = targetEnable,
+                    onProgress = { progressMsg ->
+                        if (alive) {
+                            dockProgressNote.visibility = View.VISIBLE
+                            dockProgressNote.setTextColor(glassPal.textSub)
+                            dockProgressNote.text = progressMsg
+                        }
+                    },
+                    onFinished = { ok, msg ->
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        if (alive) {
+                            val latest = OemDockFastBootController.inspectStatus(context)
+                            renderDockFastBoot(latest)
+                            dockProgressNote.visibility = View.VISIBLE
+                            dockProgressNote.setTextColor(if (ok) glassPal.accent else glassPal.danger)
+                            dockProgressNote.text = msg
+                        }
+                    },
+                )
+            }
+            dockFastToggle.setOnClickListener { triggerDockFastBootToggle() }
+            row(
+                control = dockFastToggle,
+                label = "底栏开机秒出加速",
+                subtitle = "消除开机时底部空调栏遍历全车应用导致的 4 秒延迟，与桌面同步秒出；关闭即刻回退原厂",
+                onRowClick = { triggerDockFastBootToggle() },
+            )
+            hostCol.addView(dockProgressNote, LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = 2
+                bottomMargin = 8
+            })
+        }
+
+        inColumn(right) {
+            section("默认减负范围（随左侧总开关同步控制）")
+            val recommendedGroups = listOf(
+                OemMemoryOptimizer.Group.SECURITY_360,
+                OemMemoryOptimizer.Group.HUAWEI_HICAR,
+                OemMemoryOptimizer.Group.IDLE_EXTRA,
+            )
+            for (group in recommendedGroups) {
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+                    setPadding(20, 15, 20, 15)
+                }
+                val topRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                topRow.addView(
+                    Ui.text(context, group.title, 21.5f, glassPal.textMain, bold = true),
+                    LinearLayout.LayoutParams(0, -2, 1f).also { it.rightMargin = 12 },
+                )
+                val pill = pillTag("检测中", glassPal.textMuted)
+                groupPills[group] = pill
+                topRow.addView(pill, LinearLayout.LayoutParams(-2, SettingsOverlay.PILL_TAG_H))
+                card.addView(topRow, LinearLayout.LayoutParams(-1, -2))
+
+                card.addView(
+                    Ui.text(context, group.subtitle, 17.5f, glassPal.textSub).apply {
+                        setLineSpacing(4f, 1f)
+                    },
+                    LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 6 },
+                )
+                val namesLine = OemMemoryOptimizer.ALL_SPECS
+                    .filter { it.group == group }
+                    .joinToString(" · ") { it.label }
+                card.addView(
+                    Ui.text(context, namesLine, 16.5f, glassPal.textMuted).apply {
+                        setLineSpacing(4f, 1f)
+                    },
+                    LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 6 },
+                )
+                hostCol.addView(card, LinearLayout.LayoutParams(-1, -2).also { it.bottomMargin = 10 })
+            }
+
+            section("独立可选减负项（默认保留不冻结）")
+            smartCloudToggle = BoardSwitch(context).apply {
+                tint = pal.accent
+                checked = initialSnap.isSmartCloudActive
+            }
+            fun triggerSmartCloudToggle() {
+                if (OemMemoryOptimizer.isBusy()) {
+                    Toast.makeText(context, "正在执行后台减负操作，请稍候…", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                val targetEnable = !smartCloudToggle.checked
+                smartCloudToggle.checked = targetEnable
+                Motion.bump(smartCloudToggle)
+                logSetting(OemMemoryOptimizer.KEY_SMARTCLOUD_ENABLED, "停用智能家居（含原车天气）", !targetEnable, targetEnable)
+                OemMemoryOptimizer.setSmartCloudSlimAsync(context, targetEnable) { ok, msg, snap ->
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    if (alive) {
+                        if (!ok) smartCloudToggle.checked = !targetEnable
+                        renderMemoryAndGroups(snap)
+                    }
+                }
+            }
+            smartCloudToggle.setOnClickListener { triggerSmartCloudToggle() }
+            row(
+                control = smartCloudToggle,
+                label = "停用智能家居（含原车天气）",
+                subtitle = "含应用抽屉原车天气与车机天气服务，默认保留；开启停用后桌面自动走公网天气与实车环温传感器",
+                onRowClick = { triggerSmartCloudToggle() },
+            )
+            note("全部减负开关均为 100% 系统级无损可逆控制，不修改 /system 分区；执行「恢复原厂桌面」时自动全量恢复。")
+        }
+    }
+
+    renderMemoryAndGroups(initialSnap)
+    renderDockFastBoot(initialDockStatus)
 }
 
 internal fun SettingsOverlay.pageMaintenance() {
@@ -130,14 +404,14 @@ internal fun SettingsOverlay.pageMaintenance() {
         topMargin = 2
         bottomMargin = 10
     })
-    note("将同步复原底栏覆盖层、方控/按键/哈曼声学与系统栏状态，无损还原原厂桌面数据库并退回原厂默认桌面，保证卸载后与安装前系统一模一样。")
+    note("将同步复原座舱底栏、后台减负组件、方控/按键/哈曼声学与系统栏状态，无损还原原厂桌面数据库并退回原厂默认桌面，保证卸载后与安装前系统一模一样。")
 
     val uninstallBtn = actionButton("一键卸载并恢复原厂桌面", primary = false, danger = true, full = true) {}
 
     uninstallBtn.setOnClickListener {
         showConfirmDialog(
             title = "确认一键纯净卸载并恢复原厂系统？",
-            message = "将复原底栏覆盖层、方控/按键/哈曼声学及系统状态，无损还原原厂桌面数据库，并退回原厂默认桌面（与安装前系统一模一样）。确定继续吗？",
+            message = "将复原座舱底栏、后台减负组件、方控/按键/哈曼声学及系统状态，无损还原原厂桌面数据库，并退回原厂默认桌面（与安装前系统一模一样）。确定继续吗？",
             confirmLabel = "确认纯净卸载",
             danger = true,
         ) {

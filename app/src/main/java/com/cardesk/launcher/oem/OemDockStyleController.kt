@@ -135,9 +135,9 @@ object OemDockStyleController {
                             false
                         }
                         val msg = if (reloaded) {
-                            "已卸载覆盖层并一键还原原厂默认底栏"
+                            "已一键无损还原原厂默认底栏"
                         } else {
-                            "已卸载底栏覆盖层（挂 P 挡或下次启动后恢复原厂底栏）"
+                            "已还原默认底栏设置（挂 P 挡或下次启动后生效）"
                         }
                         Logx.i(LogTags.THEME, "底栏还原原厂完成", "reloaded" to reloaded)
                         mainHandler.post {
@@ -171,7 +171,7 @@ object OemDockStyleController {
                     val nowActive = isCockpitOverlayActive(appCtx)
                     if (!nowActive) {
                         mainHandler.post {
-                            onFinished?.invoke(false, "底栏覆盖层未就绪，请稍后重试")
+                            onFinished?.invoke(false, "座舱底栏样式未就绪，请稍后重试")
                         }
                         return@Thread
                     }

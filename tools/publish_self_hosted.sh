@@ -12,6 +12,7 @@ CARDESK_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$CARDESK_DIR/.." && pwd)"
 
 TARGET="e03"
+SUB_DIR=""
 APK_PATH=""
 NOTES=""
 NOTES_FILE=""
@@ -21,6 +22,7 @@ REMOTE_ROOT="${APP_UPDATER_ROOT:-/srv/app-updater}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) TARGET="$2"; shift 2 ;;
+    --sub-dir) SUB_DIR="$2"; shift 2 ;;
     --apk) APK_PATH="$2"; shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
     --notes-file) NOTES_FILE="$2"; shift 2 ;;
@@ -44,12 +46,13 @@ PREFIX="${PREFIX#/}"
 PREFIX="${PREFIX%/}"
 
 AAPT="${ANDROID_HOME:-$ROOT_DIR/toolchain/sdk}/build-tools/34.0.0/aapt"
+AAPT2="${ANDROID_HOME:-$ROOT_DIR/toolchain/sdk}/build-tools/34.0.0/aapt2"
 [[ -x "$AAPT" ]] || AAPT="$(command -v aapt)"
 
-BADGING="$("$AAPT" dump badging "$APK_PATH")"
+BADGING="$("$AAPT" dump badging "$APK_PATH" 2>/dev/null || "$AAPT2" dump badging "$APK_PATH" 2>/dev/null)"
 VER_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
 VER_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
-APK_TARGET="$("$AAPT" dump xmltree "$APK_PATH" AndroidManifest.xml | awk '/com\.cardesk\.oem\.target/{getline; if (match($0, /"[^"]+"/)) {print substr($0, RSTART+1, RLENGTH-2); exit}}')"
+APK_TARGET="$("$AAPT" dump xmltree "$APK_PATH" AndroidManifest.xml 2>/dev/null | awk '/com\.cardesk\.oem\.target/{getline; if (match($0, /"[^"]+"/)) {print substr($0, RSTART+1, RLENGTH-2); exit}}' || true)"
 
 [[ -n "$VER_CODE" && -n "$VER_NAME" ]] || { echo "ERROR: failed to parse versionCode/versionName from $APK_PATH" >&2; exit 1; }
 if [[ -n "$APK_TARGET" && "$APK_TARGET" != "$OEM_TARGET" ]]; then
@@ -62,7 +65,13 @@ APK_SIZE="$(stat -f%z "$APK_PATH")"
 APK_SHA256="$(shasum -a 256 "$APK_PATH" | awk '{print $1}')"
 PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-SUB_PATH="${PREFIX}"
+SUB_DIR="${SUB_DIR#/}"
+SUB_DIR="${SUB_DIR%/}"
+if [[ -n "$SUB_DIR" ]]; then
+  SUB_PATH="${PREFIX}/${SUB_DIR}"
+else
+  SUB_PATH="${PREFIX}"
+fi
 APK_KEY="${SUB_PATH}/${APK_NAME}"
 MANIFEST_KEY="${SUB_PATH}/latest.json"
 
@@ -98,7 +107,11 @@ PY
 SSH_OPTS=(-o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20)
 
 echo "==> [1/3] Uploading APK (${APK_NAME}, ${APK_SIZE} bytes) to ${SSH_HOST}:${REMOTE_ROOT}/${APK_KEY}"
-ssh "${SSH_OPTS[@]}" "$SSH_HOST" "mkdir -p '${REMOTE_ROOT}/${SUB_PATH}' && rm -rf '${REMOTE_ROOT}/${SUB_PATH}/preview'"
+if [[ -z "$SUB_DIR" ]]; then
+  ssh "${SSH_OPTS[@]}" "$SSH_HOST" "mkdir -p '${REMOTE_ROOT}/${SUB_PATH}' && rm -rf '${REMOTE_ROOT}/${SUB_PATH}/preview'"
+else
+  ssh "${SSH_OPTS[@]}" "$SSH_HOST" "mkdir -p '${REMOTE_ROOT}/${SUB_PATH}'"
+fi
 if command -v rsync >/dev/null 2>&1; then
   rsync -a --partial -e "ssh ${SSH_OPTS[*]}" "$APK_PATH" "${SSH_HOST}:${REMOTE_ROOT}/${APK_KEY}.tmp"
 else

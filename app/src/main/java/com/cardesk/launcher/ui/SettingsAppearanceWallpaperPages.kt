@@ -104,7 +104,7 @@ internal fun SettingsOverlay.pageAppearance() {
         Triple(
             OemDockStyleController.STYLE_STOCK,
             "原厂默认底栏",
-            "一键无损卸载覆盖层，100% 恢复出厂底栏",
+            "一键无损还原，100% 恢复出厂默认底栏",
         ),
     )
     val dockRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }

@@ -57,6 +57,7 @@ object OemMaintenance {
         "wallpaper_cache",
         "car3d_cache",
         "lan_install",
+        OemDockFastBootController.CACHE_DIR_NAME,
     )
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -89,6 +90,9 @@ object OemMaintenance {
      */
     fun clearEnhancerData(context: Context): Long {
         val appCtx = context.applicationContext
+        // 清空增强配置前先将已停用的原厂后台组件恢复默认，避免配置清空后残留禁用态
+        runCatching { OemMemoryOptimizer.restoreAllToStockSync(appCtx) }
+            .onFailure { Logx.w(LogTags.SYS, "清理配置前恢复后台组件状态异常", it) }
         var freed = clearCache(appCtx)
         // 先清空进程内 SharedPreferences 内存缓存，防止系统退出时把旧内存值写回已删除的 xml
         val dataRoot = appCtx.filesDir?.parentFile
@@ -136,6 +140,8 @@ object OemMaintenance {
     fun restoreKeyAndSystemFeatures(context: Context) {
         val appCtx = context.applicationContext
         val prefs = Prefs(appCtx)
+        runCatching { OemMemoryOptimizer.restoreAllToStockSync(appCtx) }
+            .onFailure { Logx.w(LogTags.SYS, "复原原厂后台组件默认启用状态失败", it) }
         runCatching {
             prefs.keysEnhanced = false
             prefs.setFlag(SettingsOverlay.KEY_BRIDGE_ENABLED, false)
@@ -238,17 +244,24 @@ object OemMaintenance {
         val rroPkgs = (KNOWN_RRO_PKGS + OemTargetProfile.dockRroPkg)
             .filter { it.isNotBlank() }
             .distinct()
-        var rroRemoved = false
+        var needReloadSystemUi = false
         for (rro in rroPkgs) {
             if (isPackageInstalled(appCtx, rro)) {
                 disableOverlay(rro)
                 if (SystemOps.uninstallPackage(appCtx, rro)) {
                     removed++
-                    rroRemoved = true
+                    needReloadSystemUi = true
                 }
             }
         }
-        if (rroRemoved) {
+        if (isUpdatedSystemApp(appCtx, OemDockFastBootController.SYSTEMUI_PLUGIN_PKG)) {
+            report("正在恢复原厂默认底栏启动逻辑…")
+            if (OemDockFastBootController.restoreStockSync(appCtx, reloadSystemUiIfSafe = false)) {
+                removed++
+                needReloadSystemUi = true
+            }
+        }
+        if (needReloadSystemUi) {
             Thread.sleep(500L)
             OemCardEnhancer.refreshDockOverlayState(appCtx)
             SystemOps.reloadProcessSafely(appCtx, "com.android.systemui")

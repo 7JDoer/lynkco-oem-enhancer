@@ -1470,7 +1470,7 @@ class SettingsOverlay(
 }
 
 /** 方案 D V4 克制暗底激光轮廓开关（64×36 轨道 + 28px 滑块）。 */
-private class BoardSwitch(context: Context) : View(context) {
+internal class BoardSwitch(context: Context) : View(context) {
 
     var tint: Int = Skin.ACCENT
     var checked: Boolean = false
