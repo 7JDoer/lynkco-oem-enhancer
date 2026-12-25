@@ -21,6 +21,7 @@ import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.ClusterLyricOverlay
 import com.cardesk.launcher.core.media.MediaNotificationListener
+import com.cardesk.launcher.core.media.OemDimClusterBridge
 import com.cardesk.launcher.core.media.OfficialMediaBridge
 import com.cardesk.launcher.core.media.ReversePodcastController
 import com.cardesk.launcher.core.media.VoiceMediaBridge
@@ -149,6 +150,7 @@ object OemMaintenance {
             .onFailure { Logx.w(LogTags.SYS, "复原极暗夜航背光默认状态失败", it) }
         runCatching { ReversePodcastController.resetAndCancel() }
         runCatching { OfficialMediaBridge.updateClusterLyric(ClusterLyricOverlay.INACTIVE) }
+        runCatching { OemDimClusterBridge.stop() }
         runCatching { OemMemoryOptimizer.restoreAllToStockSync(appCtx) }
             .onFailure { Logx.w(LogTags.SYS, "复原原厂后台组件默认启用状态失败", it) }
         runCatching {

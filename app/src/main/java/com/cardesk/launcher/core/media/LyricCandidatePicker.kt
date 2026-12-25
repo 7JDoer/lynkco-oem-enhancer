@@ -171,15 +171,13 @@ object LyricCandidatePicker {
         return TITLE_NONE
     }
 
-    /** 歌手 tier：完全相同 2 / 互相包含 1 / 不匹配 0；任一为空 → 2（中性）。 */
-    fun artistTier(wantArtist: String, gotArtist: String): Int {
-        val a = LyricMatch.normalize(wantArtist)
-        val b = LyricMatch.normalize(gotArtist)
-        if (a.isEmpty() || b.isEmpty()) return ARTIST_EXACT
-        if (a == b) return ARTIST_EXACT
-        if (a.contains(b) || b.contains(a)) return ARTIST_CONTAINS
-        return ARTIST_MISMATCH
-    }
+    /** 歌手 tier：完全相同（含多歌手顺序颠倒）2 / 部分重合或互相包含 1 / 不匹配 0；任一为空 → 2（中性）。 */
+    fun artistTier(wantArtist: String, gotArtist: String): Int =
+        when (LyricMatch.artistRelation(wantArtist, gotArtist)) {
+            -1, 2 -> ARTIST_EXACT
+            1 -> ARTIST_CONTAINS
+            else -> ARTIST_MISMATCH
+        }
 
     /** 时长 tier：≤2s 2 / ≤5s 1 / ≤15s 0 / >15s -1；歌曲时长未知 → 2（中性）。 */
     fun durationTier(wantDurationMs: Long, gotDurationMs: Long): Int {

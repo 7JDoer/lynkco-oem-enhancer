@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 原车四门车窗与天窗协同控制器（领克 E03 `512` 字节码与实车云端日志 `e03-diag-20261224-193147` 核验）：
@@ -14,9 +15,12 @@ import com.cardesk.launcher.core.log.Logx
  *      但 E03（`512`）MCU/CEM 固件并未桥接 `0x813c` 批量帧，导致原逻辑误判下发成功而跳过了单窗通道，四窗纹丝不动；
  *    - 实车验证 E03 真正驱动车窗电机的唯一可靠通路是**逐扇独立区域码 `16 / 32 / 256 / 512`**
  *      （底层映射 `CB_Speech_TargetWinCtrlFrntLe/FrntRi/ReLe/ReRi` `0x812d..0x8130`），每扇间隔 `65ms` 下发防 IPCP 粘包丢帧。
- * 2. **为何天窗滑轨关（`zone=4`）与翘起关（`zone=8`）不可同毫秒连发**：
- *    - 两者在 `CarFunctionCustomizedValueImpl` 中写入**同一个 PA 属性 `0x8131`（`CB_Speech_TargetRoofCtrl`）**（`1=关滑轨`、`4=关后翘`）；
- *    - `1ms` 内连续写会令 `4` 在 IPCP 发送队列里直接覆盖 `1`；现改为先发 `zone=4 -> 0f`，等待 `420ms` 后仅在天窗仍处于开启态时补发 `zone=8 -> 0f`。
+ * 2. **天窗玻璃（`zone=4`）与天窗遮光板/遮阳帘（`zone=8`）错峰接力联动**：
+ *    - 逆向 E03 `ecarx.adaptapi.jar`（`CarFunctionCustomizedValueImpl`）与原厂语音车控 `GKAICarControl`（`VehicleV2Model.controlDormerCurtains`）证实：
+ *      `zone=4 (WINDOW_ROOF_TOP) -> 0f` 映射 `CB_Speech_TargetRoofCtrl(1 = CLOSE_SUNROOF)`（关闭天窗滑轨及后翘）；
+ *      `zone=8 (WINDOW_ROOF_ABAT_VENT) -> 0f` 映射 `CB_Speech_TargetRoofCtrl(4 = CLOSE_SUNCURT)`（**关闭天窗电动遮阳帘/遮光板**），两者共用同一 PA 属性 `0x8131`；
+ *    - 若天窗玻璃已处于闭合态（`EcarxSignals.sunroofOpen() == false`），直接下发 `zone=8 -> 0f`（`CLOSE_SUNCURT=4`），遮光板零延迟即刻闭合；
+ *    - 若天窗玻璃处于滑开或翘起态，先下发 `zone=4 -> 0f`（`CLOSE_SUNROOF=1`）让玻璃无中断闭合，后台监听 `sunroofOpen() == false` 到位后自动接力下发 `CLOSE_SUNCURT=4` 关闭遮光板。
  * 3. **熄火断电（`UsgMod == Inactive/Convenience/Abandon`）原车 CEM 安全锁提示**：
  *    - 车辆熄火断电后 CMA 架构 CEM 可能锁止 CAN 远程升窗指令（`PA_Speech_TargetWinCtrl*` 置 `invalid/127`），
  *      上层在 `+2.4s` 复核硬件车窗状态，若熄火态未响应则如实提示物理开关或长按钥匙锁车升窗。
@@ -32,19 +36,26 @@ object OemWindowController {
     /** `IBcm.BCM_FUNC_WINDOW_POS`（浮点百分比通道）。 */
     const val BCM_FUNC_WINDOW_POS = 553845504
 
-    /** 天窗水平滑开区域位（`IBcm.WINDOW_ROOF_TOP = 4`）。 */
+    /** 天窗玻璃区域位（`IBcm.WINDOW_ROOF_TOP = 4`，`0f` 对应 `CLOSE_SUNROOF = 1`）。 */
     const val ZONE_ROOF_TOP = 4
 
-    /** 天窗后翘透气区域位（`IBcm.WINDOW_ROOF_ABAT_VENT = 8`）。 */
-    const val ZONE_ROOF_ABAT_VENT = 8
+    /** 天窗电动遮阳帘/遮光板区域位（E03 `IBcm.WINDOW_ROOF_ABAT_VENT = 8`，`0f` 对应 `CLOSE_SUNCURT = 4`）。 */
+    const val ZONE_ROOF_SUNSHADE = 8
+    const val ZONE_ROOF_ABAT_VENT = ZONE_ROOF_SUNSHADE
+
+    private const val ROOF_CMD_CLOSE_SUNROOF = 1
+    private const val ROOF_CMD_CLOSE_SUNSHADE = 4
 
     /** 四门车窗独立区域位（FL=16, FR=32, RL=256, RR=512）。 */
     val WINDOW_ZONES = intArrayOf(16, 32, 256, 512)
 
     private const val PER_WINDOW_STAGGER_MS = 65L
-    private const val SUNROOF_MODE_STAGGER_MS = 420L
+    private const val SUNROOF_MODE_STAGGER_MS = 520L
+    private const val GLASS_CLOSE_POLL_MS = 550L
+    private const val GLASS_CLOSE_MAX_POLLS = 14
 
     private val main = Handler(Looper.getMainLooper())
+    private val sunshadeFollowupGen = AtomicInteger(0)
 
     /** 与 [WINDOW_ZONES] 顺序一一对应的 Vfmisc 单窗百分比直控方法（FL / FR / RL / RR）。 */
     private val TARGET_APIS = arrayOf(
@@ -88,15 +99,15 @@ object OemWindowController {
     }
 
     /**
-     * **一键全车关窗（四扇侧窗 + 天窗全关）**。
+     * **一键全车关窗（四扇侧窗 + 天窗 + 天窗遮光板全关）**。
      */
     fun closeAllWindowsAndSunroof(@Suppress("UNUSED_PARAMETER") context: Context): Boolean {
-        Logx.event(LogTags.WINDOW, "一键全关（四窗+天窗）")
+        Logx.event(LogTags.WINDOW, "一键全关（四窗+天窗+遮光板）")
         if (writeCloseAllAndSunroof()) {
-            Logx.i(LogTags.WINDOW, "四窗+天窗全关下发成功")
+            Logx.i(LogTags.WINDOW, "四窗+天窗+遮光板全关下发成功")
             return true
         }
-        Logx.w(LogTags.WINDOW, "四窗+天窗全关首次未确认，800ms 后重试一次")
+        Logx.w(LogTags.WINDOW, "四窗+天窗+遮光板全关首次未确认，800ms 后重试一次")
         scheduleRetry("cardesk-close-all-retry") { writeCloseAllAndSunroof() }
         return false
     }
@@ -168,54 +179,114 @@ object OemWindowController {
         if (gw is MockVehicleGateway) {
             gw.setWindowsOpen(false)
             gw.simSunroofOpen = false
-            Logx.i(LogTags.WINDOW, "四窗+天窗全关已下发（模拟通道）")
+            Logx.i(LogTags.WINDOW, "四窗+天窗+遮光板全关已下发（模拟通道）")
             return true
         }
-        // E03 实车核实：严禁使用无条件返回 true 但 MCU 不响应的组合码 zone=820/816，改为逐扇错峰下发四窗 + 错峰关闭天窗
+        // E03 实车核实：严禁使用无条件返回 true 但 MCU 不响应的组合码 zone=820/816，改为逐扇错峰下发四窗 + 联动关闭天窗与遮光板
         val sideOk = writeSideWindows(CLOSE_PERCENT)
         sleepQuietly(80L)
-        val roofOk = writeCloseSunroofStaggered(gw)
+        val roofOk = writeCloseSunroofAndSunshade(gw)
         return sideOk || roofOk
     }
 
     /**
-     * 错峰关闭天窗（避免 `zone=4` 与 `zone=8` 同毫秒写入同一 PA 属性 `0x8131` `CB_Speech_TargetRoofCtrl` 互相覆盖）：
-     * 1. 先发 `ZONE_ROOF_TOP (4) -> 0f`（`CB_Speech_TargetRoofCtrl(1)` 关闭水平滑开）；
-     * 2. 间隔 `420ms` 让 IPCP 完成首帧 CAN 投递后，仅在天窗未确认全关（`sunroofOpen() != false`）时补发 `ZONE_ROOF_ABAT_VENT (8) -> 0f`（`4` 关闭后翘透气）。
+     * 关闭天窗玻璃与电动遮光板（遮阳帘）：
+     * - 天窗玻璃已关闭（`sunroofOpen() == false`）时：直接发送 `ZONE_ROOF_SUNSHADE (8) -> 0f`（`CLOSE_SUNCURT = 4`），遮光板立即合拢；
+     * - 天窗玻璃处于开启态（`sunroofOpen() == true`）时：先发送 `ZONE_ROOF_TOP (4) -> 0f`（`CLOSE_SUNROOF = 1`）闭合玻璃，
+     *   后台轮询待玻璃完全锁止后自动接力发送 `CLOSE_SUNCURT = 4` 关闭遮光板，防止共用 `0x8131` 信号中途互相覆盖；
+     * - 天窗状态未知（`null`）时：先发 `CLOSE_SUNROOF = 1`，错峰 `520ms` 后若未检出玻璃运动中则补发 `CLOSE_SUNCURT = 4`。
      */
-    private fun writeCloseSunroofStaggered(gw: VehicleGateway?): Boolean {
-        var slideSent = false
+    private fun writeCloseSunroofAndSunshade(gw: VehicleGateway?): Boolean {
+        val gen = sunshadeFollowupGen.incrementAndGet()
+        val glassOpen = EcarxSignals.sunroofOpen()
+        if (glassOpen == false) {
+            val shadeOk = sendCloseSunshade(gw)
+            Logx.i(LogTags.WINDOW, "天窗玻璃已闭合，直接下发关闭遮光板指令", "ok" to shadeOk)
+            return shadeOk
+        }
+        val glassOk = sendCloseSunroofGlass(gw)
+        if (glassOpen == true) {
+            Logx.i(LogTags.WINDOW, "天窗玻璃开启中，已下发关天窗并排队玻璃闭合后自动关闭遮光板", "glassOk" to glassOk)
+            scheduleSunshadeCloseAfterGlassLatch(gen)
+            return glassOk
+        }
+        // glassOpen == null：错峰 520ms 后复核一次，若转为玻璃开启中则走接力等待，否则直接补发关闭遮光板
+        sleepQuietly(SUNROOF_MODE_STAGGER_MS)
+        if (gen != sunshadeFollowupGen.get()) return glassOk
+        if (EcarxSignals.sunroofOpen() == true) {
+            scheduleSunshadeCloseAfterGlassLatch(gen)
+            return glassOk
+        }
+        val shadeOk = sendCloseSunshade(gw)
+        return glassOk || shadeOk
+    }
+
+    private fun sendCloseSunroofGlass(gw: VehicleGateway?): Boolean {
+        var sent = false
         if (gw != null && gw.isConnected()) {
-            slideSent = runCatching {
+            sent = runCatching {
                 gw.writeCustomizeFunctionValue(BCM_FUNC_WINDOW_POS, ZONE_ROOF_TOP, 0f) ||
                     gw.setHvac(BCM_FUNC_WINDOW, ZONE_ROOF_TOP, 0)
             }.getOrDefault(false)
         }
-        val manager = EcarxSignals.vfmiscManager()
-        if (!slideSent && manager != null) {
-            val slideRes = runCatching {
-                manager.javaClass.getMethod("CB_Speech_TargetRoofCtrl", Integer.TYPE).invoke(manager, 1)
-            }.getOrNull()
-            slideSent = isPaApiSucceed(slideRes)
-        }
-
-        sleepQuietly(SUNROOF_MODE_STAGGER_MS)
-        if (EcarxSignals.sunroofOpen() != false) {
-            var tiltSent = false
-            if (gw != null && gw.isConnected()) {
-                tiltSent = runCatching {
-                    gw.writeCustomizeFunctionValue(BCM_FUNC_WINDOW_POS, ZONE_ROOF_ABAT_VENT, 0f)
-                }.getOrDefault(false)
-            }
-            if (!tiltSent && manager != null) {
-                val tiltRes = runCatching {
-                    manager.javaClass.getMethod("CB_Speech_TargetRoofCtrl", Integer.TYPE).invoke(manager, 4)
+        if (!sent) {
+            val manager = EcarxSignals.vfmiscManager()
+            if (manager != null) {
+                val res = runCatching {
+                    manager.javaClass.getMethod("CB_Speech_TargetRoofCtrl", Integer.TYPE)
+                        .invoke(manager, ROOF_CMD_CLOSE_SUNROOF)
                 }.getOrNull()
-                tiltSent = isPaApiSucceed(tiltRes)
+                sent = isPaApiSucceed(res)
             }
-            return slideSent || tiltSent
         }
-        return slideSent
+        return sent
+    }
+
+    private fun sendCloseSunshade(gw: VehicleGateway?): Boolean {
+        var sent = false
+        if (gw != null && gw.isConnected()) {
+            sent = runCatching {
+                gw.writeCustomizeFunctionValue(BCM_FUNC_WINDOW_POS, ZONE_ROOF_SUNSHADE, 0f)
+            }.getOrDefault(false)
+        }
+        if (!sent) {
+            val manager = EcarxSignals.vfmiscManager()
+            if (manager != null) {
+                val res = runCatching {
+                    manager.javaClass.getMethod("CB_Speech_TargetRoofCtrl", Integer.TYPE)
+                        .invoke(manager, ROOF_CMD_CLOSE_SUNSHADE)
+                }.getOrNull()
+                sent = isPaApiSucceed(res)
+            }
+        }
+        return sent
+    }
+
+    private fun scheduleSunshadeCloseAfterGlassLatch(gen: Int) {
+        Thread({
+            runCatching {
+                var closedDetected = false
+                for (step in 1..GLASS_CLOSE_MAX_POLLS) {
+                    sleepQuietly(GLASS_CLOSE_POLL_MS)
+                    if (gen != sunshadeFollowupGen.get()) return@Thread
+                    if (EcarxSignals.sunroofOpen() == false) {
+                        closedDetected = true
+                        break
+                    }
+                }
+                if (gen != sunshadeFollowupGen.get()) return@Thread
+                sleepQuietly(180L)
+                val ok = sendCloseSunshade(VehicleController.gatewayOrNull())
+                Logx.i(
+                    LogTags.WINDOW,
+                    "天窗闭合接力：已补发关闭遮光板指令",
+                    "glassClosedDetected" to closedDetected,
+                    "ok" to ok,
+                )
+            }.onFailure {
+                Logx.w(LogTags.WINDOW, "天窗闭合后接力关闭遮光板异常", it)
+            }
+        }, "cardesk-sunshade-relay").apply { isDaemon = true }.start()
     }
 
     private fun writeSideWindowsViaGateway(percent: Int): Boolean {

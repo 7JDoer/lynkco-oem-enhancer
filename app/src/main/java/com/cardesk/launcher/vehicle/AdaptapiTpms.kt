@@ -325,15 +325,19 @@ object AdaptapiTpms {
             val raw = readRawPressure(state) ?: continue
             val pressure = validPressure(raw)
             if (pressure == null) {
-                // 厂商的「无效压力」标记（Float.MIN_VALUE / 超上限）—— 不是压力，记一笔。
-                Logx.w(LogTags.SIGNAL, "胎压是厂商的无效值（忽略）", "pos" to pos, "raw" to raw)
+                // 冷启动初期传感器尚未唤醒（0.0 / Float.MIN_VALUE）降为 DEBUG，仅对超物理上限异常值记 WARN，避免开机连刷 40 条警告
+                if (raw > PRESSURE_EPSILON) {
+                    Logx.w(LogTags.SIGNAL, "胎压超出有效量程（忽略）", "pos" to pos, "raw" to raw)
+                } else {
+                    Logx.d(LogTags.SIGNAL, "胎压为传感器未就绪零值（忽略）", "pos" to pos, "raw" to raw)
+                }
                 continue
             }
             out[index] = pressure
             any = true
         }
         if (!any) {
-            Logx.w(LogTags.SIGNAL, "TPMS 读取胎压失败", "mode" to mode)
+            Logx.d(LogTags.SIGNAL, "TPMS 尚未读到有效四轮胎压（等待车辆总线唤醒）", "mode" to mode)
             return
         }
         publish(out)

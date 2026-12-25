@@ -135,10 +135,10 @@ class LyricTimeline(val lines: List<LyricLine>) {
 
     /**
      * 将蓝牙 AVRCP / 会话实时上报的当前歌词句 [live] 对齐到多行 LRC 时间轴行号：
-     * 1. 归一化剥除空格、逗号、省略号与标点差异（解决长句歌词 LRC 用空格分句、移动端 AVRCP 用逗号或截断导致失配）；
-     * 2. 在 [rawIndex] ±5 行窗口内优先匹配归一化全等行，其次匹配有效子句（较短串归一化长度 ≥ 4），同级取距 [rawIndex] 最近行（平局偏向 [prevIndex]）；
-     * 3. 连续播放未发生回退拖动（`!seekedBackward`）时启用单调前进锁：蓝牙 `live` 常比 `positionMs` 早到 150~450ms，
-     *    在 `rawIndex` 追上之前绝不倒退回 `prevIndex - 1`，根治长句歌词跨分句或空帧时的上下跳闪。
+     * 1. 归一化剥除空格、标点及合唱角色前缀（如 `"李：你那么爱她"` -> `"你那么爱她"`，保留作词/作曲演职员标签不误剥）；
+     * 2. 先在 [rawIndex] ±6 行窗口内优先匹配归一化全等行，其次匹配有效子句（较短串归一化长度 ≥ 4）；
+     * 3. 若 ±6 行内无匹配（例如在线 LRC 前奏/演职员行数与手机音源存在 6~18 行偏移），扩大到 ±18 行做精确全等重锚；
+     * 4. 连续播放未发生回退拖动（`!seekedBackward`）时启用单调前进锁，根治早到帧引发的上下跳闪。
      */
     fun alignLiveIndex(
         rawIndex: Int,
@@ -149,17 +149,23 @@ class LyricTimeline(val lines: List<LyricLine>) {
         if (lines.isEmpty()) return -1
         if (lines.size == 1) return rawIndex.coerceAtLeast(0)
         val strippedLive = live.trim().trimEnd('.', '…')
-        val normLive = LyricMatch.normalize(strippedLive)
+        val normLive = LyricMatch.normalizeLyricSentence(strippedLive)
         var candidate = rawIndex
         if (normLive.length >= 2) {
             val base = if (rawIndex >= 0) rawIndex else 0
-            val lo = (base - 5).coerceAtLeast(0)
-            val hi = (base + 5).coerceAtMost(lines.lastIndex)
+            val lo = (base - 6).coerceAtLeast(0)
+            val hi = (base + 6).coerceAtMost(lines.lastIndex)
             var bestIdx = -1
             var bestTier = 0
             var bestDist = Int.MAX_VALUE
+            val liveIsCredit = LyricMatch.isCreditSentence(strippedLive)
             for (idx in lo..hi) {
-                val normTxt = LyricMatch.normalize(lines[idx].text)
+                val rawLineText = lines[idx].text
+                // 跳过首行「歌名 - 歌手」标题头与演职员表行对正式唱词的子串误吸（如唱到同名副歌「你那么爱她」时误吸第 0 行标题头）
+                if (!liveIsCredit && (LyricMatch.isCreditSentence(rawLineText) || (idx == 0 && TITLE_HEADER_SEP.containsMatchIn(rawLineText)))) {
+                    continue
+                }
+                val normTxt = LyricMatch.normalizeLyricSentence(rawLineText)
                 if (normTxt.length < 2) continue
                 val tier = when {
                     normTxt == normLive -> 2
@@ -180,6 +186,26 @@ class LyricTimeline(val lines: List<LyricLine>) {
                     bestTier = tier
                     bestDist = dist
                     bestIdx = idx
+                }
+            }
+            // 前奏偏移或顶部演职员表行数差异超过 6 行（或 ±6 行内仅有子串弱匹配）时：在 ±18 行范围内按精确整句全等（tier=2）重锚
+            if (bestTier < 2 && normLive.length >= 4 && !liveIsCredit) {
+                val anchorCenter = if (!seekedBackward && prevIndex in lines.indices) prevIndex else base
+                val wideLo = (base - 18).coerceAtLeast(0)
+                val wideHi = (base + 18).coerceAtMost(lines.lastIndex)
+                var wideDist = Int.MAX_VALUE
+                for (idx in wideLo..wideHi) {
+                    val rawLineText = lines[idx].text
+                    if (idx == 0 && TITLE_HEADER_SEP.containsMatchIn(rawLineText)) continue
+                    val normTxt = LyricMatch.normalizeLyricSentence(rawLineText)
+                    if (normTxt == normLive) {
+                        val dist = kotlin.math.abs(idx - anchorCenter)
+                        if (dist < wideDist) {
+                            wideDist = dist
+                            bestIdx = idx
+                            bestTier = 2
+                        }
+                    }
                 }
             }
             if (bestIdx >= 0) {
@@ -217,6 +243,10 @@ class LyricTimeline(val lines: List<LyricLine>) {
         val span = (end - line.timeMs).coerceAtLeast(1L)
         val p = ((positionMs - line.timeMs).toFloat() / span).coerceIn(0f, 1f)
         return p
+    }
+
+    companion object {
+        private val TITLE_HEADER_SEP = Regex("""\s+[-–—]\s+""")
     }
 }
 
@@ -368,6 +398,13 @@ object LyricMatch {
     private val DIGITS = Regex("""\d+""")
     private val TITLE_ARTIST_SPLIT = Regex("""\s+[-–—]\s+""")
     private val VERSION_NOISE = Regex("""(?i).*(伴奏|翻唱|现场|升调|降调|live|remix|dj|sped|slowed|ktv).*""")
+    private val ARTIST_TOKEN_SPLIT = Regex("""(?i)\s*(?:[/、,，&｜|;；+]|\bfeat\.?\b|\bft\.?\b)\s*""")
+    private val ROLE_PREFIX_REGEX = Regex("""^([\u4e00-\u9fa5]{1,3}|[A-Za-z]{1,6})\s*[:：]\s*(.+)$""")
+    private val CREDIT_PREFIX_SET = setOf(
+        "作词", "作曲", "词", "曲", "编曲", "制作", "制作人", "混音", "录音",
+        "监制", "吉他", "贝斯", "鼓", "弦乐", "和声", "演唱", "原唱", "出品",
+        "发行", "统筹", "策划", "母带", "op", "sp",
+    )
 
     /** 清洗后的「标题 + 歌手」二元组（LyricMatch.Query）。 */
     data class Query(val title: String, val artist: String)
@@ -413,6 +450,65 @@ object LyricMatch {
     fun normalize(input: String?): String {
         if (input.isNullOrEmpty()) return ""
         return PUNCT_OR_SPACE.replace(input.lowercase(), "")
+    }
+
+    /** 判断某行是否为作词/作曲/编曲等演职员标注行。 */
+    fun isCreditSentence(input: String?): Boolean {
+        val raw = input?.trim().orEmpty()
+        if (raw.isEmpty()) return false
+        val sepIdx = raw.indexOfFirst { it == ':' || it == '：' }
+        if (sepIdx <= 0 || sepIdx > 6) return false
+        val prefix = raw.substring(0, sepIdx).trim().lowercase()
+        return prefix in CREDIT_PREFIX_SET
+    }
+
+    /**
+     * 歌词单句归一化：剥除对唱/合唱角色前缀（如 `"李：你那么爱她"` -> `"你那么爱她"`），
+     * 同时保留 `"曲：林隆璇"` 等演职员标签不被误剥，再做标点与空白消除。
+     */
+    fun normalizeLyricSentence(input: String?): String {
+        val raw = input?.trim()?.trimEnd('.', '…').orEmpty()
+        if (raw.isEmpty()) return ""
+        val m = ROLE_PREFIX_REGEX.matchEntire(raw)
+        if (m != null) {
+            val role = m.groupValues[1].trim().lowercase()
+            val body = m.groupValues[2].trim()
+            if (role !in CREDIT_PREFIX_SET && body.length >= 2) {
+                return normalize(body)
+            }
+        }
+        return normalize(raw)
+    }
+
+    /** 拆分多歌手集合（顺序无关：`"李圣杰/林隆璇"` 与 `"林隆璇、李圣杰"` 解析为相同集合）。 */
+    fun splitArtistTokens(raw: String?): Set<String> {
+        if (raw.isNullOrBlank()) return emptySet()
+        return raw.split(ARTIST_TOKEN_SPLIT)
+            .map { normalize(it) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+    }
+
+    /**
+     * 多歌手顺序无关匹配关系：
+     * - `-1`：任一侧为空（中性，不扣分）
+     * - `2`：完全一致（含双歌手/多歌手顺序颠倒，如 `"李圣杰/林隆璇"` vs `"林隆璇、李圣杰"`）
+     * - `1`：部分重合或子串包含（如合唱原版 vs 其中一位歌手标名单名）
+     * - `0`：歌手不匹配
+     */
+    fun artistRelation(wantArtist: String?, gotArtist: String?): Int {
+        val wa = normalize(wantArtist)
+        val ga = normalize(gotArtist)
+        if (wa.isEmpty() || ga.isEmpty()) return -1
+        if (wa == ga) return 2
+        val wTokens = splitArtistTokens(wantArtist)
+        val gTokens = splitArtistTokens(gotArtist)
+        if (wTokens.isNotEmpty() && gTokens.isNotEmpty()) {
+            if (wTokens == gTokens) return 2
+            if (wTokens.any { it in gTokens }) return 1
+        }
+        if (wa.contains(ga) || ga.contains(wa)) return 1
+        return 0
     }
 
     /**
@@ -551,14 +647,10 @@ object LyricMatch {
             wt.contains(gt) || gt.contains(wt) -> 55
             else -> -80
         }
-        val wa = normalize(wantArtist)
-        val ga = normalize(gotArtist)
-        if (wa.isNotEmpty() && ga.isNotEmpty()) {
-            s = when {
-                wa == ga -> s + 70
-                wa.contains(ga) || ga.contains(wa) -> s + 45
-                else -> s - 45
-            }
+        when (artistRelation(wantArtist, gotArtist)) {
+            2 -> s += 70
+            1 -> s += 45
+            0 -> s -= 45
         }
         if (wantDurationMs > 0 && gotDurationMs > 0) {
             val diff = kotlin.math.abs(wantDurationMs - gotDurationMs)
@@ -608,6 +700,42 @@ object LyricMatch {
             if (c.code in 19968..40959) n++
         }
         return n
+    }
+}
+
+/**
+ * 车载 T-Box 4G 网络下 `c.y.qq.com` 网页接口快速熔断器：
+ * 实车诊断日志证实 E03 车载网络访问 `c.y.qq.com` 常出现连续超时或 HTTP 500，导致封面与在线搜词每次白等 3 秒并刷 WARN；
+ * 连续失败 2 次后熔断冷却 10 分钟，期间秒级直走酷狗/网易云通道，恢复可用后自动闭合。
+ */
+object QqWebCircuitBreaker {
+    const val QQ_CONNECT_TIMEOUT_MS = 1_600
+    const val QQ_READ_TIMEOUT_MS = 1_800
+    private const val TRIP_THRESHOLD = 2
+    private const val COOLDOWN_MS = 10 * 60_000L
+
+    @Volatile
+    private var consecutiveFailures: Int = 0
+    @Volatile
+    private var openUntilMs: Long = 0L
+
+    fun isOpen(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < openUntilMs
+
+    @Synchronized
+    fun recordSuccess() {
+        consecutiveFailures = 0
+        openUntilMs = 0L
+    }
+
+    @Synchronized
+    fun recordFailure(nowMs: Long = System.currentTimeMillis()): Boolean {
+        consecutiveFailures++
+        if (consecutiveFailures >= TRIP_THRESHOLD) {
+            val newlyTripped = nowMs >= openUntilMs
+            openUntilMs = nowMs + COOLDOWN_MS
+            return newlyTripped
+        }
+        return false
     }
 }
 

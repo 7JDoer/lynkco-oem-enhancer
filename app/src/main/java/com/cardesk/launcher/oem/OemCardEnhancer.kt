@@ -43,6 +43,7 @@ import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MediaAppLauncher
 import com.cardesk.launcher.core.media.MediaSources
 import com.cardesk.launcher.core.media.MusicController
+import com.cardesk.launcher.core.media.OemDimClusterBridge
 import com.cardesk.launcher.core.media.ReversePodcastController
 import com.cardesk.launcher.core.update.AppUpdate
 import com.cardesk.launcher.oem.widgets.NeonDualStageModel
@@ -1180,9 +1181,10 @@ object OemCardEnhancer {
                     runCatching { AltitudeDesk.start(appCtx) }
                         .onFailure { Logx.w(LogTags.ALT, "海拔采集启动失败", it) }
                 }, 500L)
-                // +5s 低优空闲维护：清理已安装完的历史 OTA 缓存包、旧车模缓存与 v2.1.x 退役桌面 Widget 孤儿宿主 ID
+                // +5s 低优空闲维护：清理已安装完的历史 OTA 缓存包、旧车模缓存、原车封面目录残留斜杠子目录与孤儿宿主 ID
                 mainHandler.postDelayed({
                     Car3dAssets.purgeLegacyCacheAsync(appCtx)
+                    OemDimClusterBridge.purgeLegacyBrokenSubdirs()
                     Thread({
                         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST)
                         AppUpdate.purgeStaleUpdateCache(appCtx)
@@ -1666,8 +1668,8 @@ object OemCardEnhancer {
             onCloseWindows = {
                 OemWindowController.closeAllWindowsAndSunroofAsync(appCtx) { ok ->
                     if (ok) {
-                        setClosingFeedback(inFlight = true, statusText = "已逐扇下发四窗与天窗全闭指令，正在检测升窗状态…")
-                        Toast.makeText(appCtx, "已发送四窗与天窗全关指令", Toast.LENGTH_SHORT).show()
+                        setClosingFeedback(inFlight = true, statusText = "已下发四窗、天窗与遮光板全闭指令，正在检测升窗状态…")
+                        Toast.makeText(appCtx, "已发送全车关窗与遮光板闭合指令", Toast.LENGTH_SHORT).show()
                         mainHandler.postDelayed({
                             runCatching { VehicleSignalSampler.requestImmediateRefresh() }
                         }, 1600L)

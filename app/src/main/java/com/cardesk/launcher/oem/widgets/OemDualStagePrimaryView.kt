@@ -137,21 +137,14 @@ class OemDualStagePrimaryView(
     private val headlineTv: TextView
     private val remainDurationTv: TextView
 
-    // 歌曲 7 行光学渐隐歌词舞台（自动换行、充分铺满纵向留白）
+    // 歌曲大封面标题头 + 阻尼平滑纵向滚动大字歌词舞台
     private val lyricStageWrap: LinearLayout
     private val songCompactCoverFrame: FrameLayout
     private val songCompactCoverImg: ImageView
     private val songCompactEmblem: OemVinylAcousticEmblemView
     private val songHeaderTitleTv: TextView
     private val songHeaderArtistTv: TextView
-    private val lyricPrev3Tv: TextView
-    private val lyricPrev2Tv: TextView
-    private val lyricPrevTv: TextView
-    private val lyricFocusLaserBar: View
-    private val lyricMainTv: TextView
-    private val lyricNextTv: TextView
-    private val lyricNext2Tv: TextView
-    private val lyricNext3Tv: TextView
+    private val smoothLyricStageView: OemSmoothLyricStageView
 
     // 底部进度条与全宽雕塑钛灰琴键栏
     private val timeElapsedTv: TextView
@@ -382,10 +375,9 @@ class OemDualStagePrimaryView(
         })
         centerHolder.addView(podcastHeroWrap, LayoutParams(-1, -1, Gravity.CENTER_VERTICAL))
 
-        // 2b) 中央舞台（歌曲 7 行光学渐隐歌词态，支持长句自动换行）
+        // 2b) 中央舞台（歌曲大封面标题头 + 平滑纵向滚动大字歌词态）
         lyricStageWrap = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
             clipChildren = true
             clipToPadding = true
@@ -394,8 +386,8 @@ class OemDualStagePrimaryView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val miniCoverSz = oemDpInt(context, 60)
-        val miniCoverR = oemDp(context, 15)
+        val miniCoverSz = oemDpInt(context, 132)
+        val miniCoverR = oemDp(context, 26)
         songCompactEmblem = OemVinylAcousticEmblemView(context)
         songCompactCoverImg = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
@@ -415,106 +407,36 @@ class OemDualStagePrimaryView(
 
         val songTitleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        songHeaderTitleTv = oemText(context, "", 24f, bold = true).apply {
+        songHeaderTitleTv = oemText(context, "", 40f, bold = true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        songHeaderArtistTv = oemText(context, "", 18f, bold = false).apply {
+        songHeaderArtistTv = oemText(context, "", 24f, bold = false).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         songTitleCol.addView(songHeaderTitleTv, LinearLayout.LayoutParams(-1, -2))
-        songTitleCol.addView(songHeaderArtistTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 3) })
-        songHeaderRow.addView(songTitleCol, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 16) })
-        lyricStageWrap.addView(songHeaderRow, LinearLayout.LayoutParams(-1, -2))
+        songTitleCol.addView(songHeaderArtistTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 10) })
+        songHeaderRow.addView(songTitleCol, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 26) })
+        lyricStageWrap.addView(songHeaderRow, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = oemDpInt(context, 22)
+        })
 
-        val lyricIndent = oemDpInt(context, 22)
-        lyricPrev3Tv = oemText(context, "", 20f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            alpha = 0.20f
-        }
-        lyricPrev2Tv = oemText(context, "", 22.5f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 3), 1f)
-            alpha = 0.34f
-        }
-        lyricPrevTv = oemText(context, "", 26f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 3), 1f)
-            alpha = 0.54f
-        }
-        val focusLyricRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        lyricFocusLaserBar = View(context)
-        lyricMainTv = oemText(context, "", 42f, bold = true).apply {
-            isSingleLine = false
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 4), 1f)
-        }
-        focusLyricRow.addView(
-            lyricFocusLaserBar,
-            LinearLayout.LayoutParams(oemDpInt(context, 4), LinearLayout.LayoutParams.MATCH_PARENT).apply {
-                topMargin = oemDpInt(context, 6)
-                bottomMargin = oemDpInt(context, 6)
-            },
+        smoothLyricStageView = OemSmoothLyricStageView(
+            context = context,
+            focusSp = 48f,
+            nearSp = 31f,
+            farSp = 26.5f,
+            indentDp = 22f,
+            lineGapDp = 20f,
         )
-        focusLyricRow.addView(lyricMainTv, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 18) })
-        lyricNextTv = oemText(context, "", 26f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 3), 1f)
-            alpha = 0.58f
-        }
-        lyricNext2Tv = oemText(context, "", 22.5f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 3), 1f)
-            alpha = 0.36f
-        }
-        lyricNext3Tv = oemText(context, "", 20f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            alpha = 0.20f
-        }
-        lyricStageWrap.addView(lyricPrev3Tv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 20)
-            leftMargin = lyricIndent
-        })
-        lyricStageWrap.addView(lyricPrev2Tv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 12)
-            leftMargin = lyricIndent
-        })
-        lyricStageWrap.addView(lyricPrevTv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 14)
-            leftMargin = lyricIndent
-        })
-        lyricStageWrap.addView(focusLyricRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 16) })
-        lyricStageWrap.addView(lyricNextTv, LinearLayout.LayoutParams(-1, -2).apply {
+        lyricStageWrap.addView(smoothLyricStageView, LinearLayout.LayoutParams(-1, 0, 1f).apply {
             topMargin = oemDpInt(context, 16)
-            leftMargin = lyricIndent
+            bottomMargin = oemDpInt(context, 10)
         })
-        lyricStageWrap.addView(lyricNext2Tv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 14)
-            leftMargin = lyricIndent
-        })
-        lyricStageWrap.addView(lyricNext3Tv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 12)
-            leftMargin = lyricIndent
-        })
-        centerHolder.addView(lyricStageWrap, LayoutParams(-1, -1, Gravity.CENTER_VERTICAL))
+        centerHolder.addView(lyricStageWrap, LayoutParams(-1, -1))
 
         audioStageCard.addView(centerHolder, LinearLayout.LayoutParams(-1, 0, 1f))
 
@@ -913,21 +835,14 @@ class OemDualStagePrimaryView(
         switcherShell.background = oemCardBg(context, 0xFF0E121A.toInt(), 0x14FFFFFF, oemDp(context, 999))
 
         coverFrame.background = oemCardBg(context, 0xFF121722.toInt(), 0x14FFFFFF, oemDp(context, 28))
-        songCompactCoverFrame.background = oemCardBg(context, 0xFF121722.toInt(), 0x14FFFFFF, oemDp(context, 15))
+        songCompactCoverFrame.background = oemCardBg(context, 0xFF121722.toInt(), 0x18FFFFFF, oemDp(context, 26))
         eyebrowTv.setTextColor(p.textSub)
         headlineTv.setTextColor(p.textMain)
         remainDurationTv.setTextColor(p.textSub)
 
         songHeaderTitleTv.setTextColor(p.textMain)
         songHeaderArtistTv.setTextColor(p.textSub)
-        lyricPrev3Tv.setTextColor(p.textSub)
-        lyricPrev2Tv.setTextColor(p.textSub)
-        lyricPrevTv.setTextColor(p.textSub)
-        lyricFocusLaserBar.background = oemPillBg(p.accent, oemDp(context, 99))
-        lyricMainTv.setTextColor(Color.WHITE)
-        lyricNextTv.setTextColor(p.textSub)
-        lyricNext2Tv.setTextColor(p.textSub)
-        lyricNext3Tv.setTextColor(p.textSub)
+        smoothLyricStageView.setPalette(Color.WHITE, p.textSub, p.accent)
 
         timeElapsedTv.setTextColor(p.textMuted)
         timeTotalTv.setTextColor(p.textMuted)
@@ -1132,17 +1047,12 @@ class OemDualStagePrimaryView(
 
         if (showLyricsStage && track != null && timeline != null) {
             podcastHeroWrap.visibility = View.GONE
+            val enteringStage = lyricStageWrap.visibility != View.VISIBLE
             lyricStageWrap.visibility = View.VISIBLE
-            setTextIfChanged(songHeaderTitleTv, track.title)
+            setTextIfChanged(songHeaderTitleTv, track.title.trim())
             setTextIfChanged(songHeaderArtistTv, NeonDualStageModel.formatTrackEyebrow(track, isBluetoothSlot, carMusicShortLabel))
             val idx = currentLyricIndex.takeIf { it in timeline.lines.indices } ?: 0
-            setTextIfChanged(lyricPrev3Tv, timeline.lines.getOrNull(idx - 3)?.text.orEmpty())
-            setTextIfChanged(lyricPrev2Tv, timeline.lines.getOrNull(idx - 2)?.text.orEmpty())
-            setTextIfChanged(lyricPrevTv, timeline.lines.getOrNull(idx - 1)?.text.orEmpty())
-            setTextIfChanged(lyricMainTv, timeline.lines.getOrNull(idx)?.text.orEmpty())
-            setTextIfChanged(lyricNextTv, timeline.lines.getOrNull(idx + 1)?.text.orEmpty())
-            setTextIfChanged(lyricNext2Tv, timeline.lines.getOrNull(idx + 2)?.text.orEmpty())
-            setTextIfChanged(lyricNext3Tv, timeline.lines.getOrNull(idx + 3)?.text.orEmpty())
+            smoothLyricStageView.bindTimeline(timeline, idx, animate = !enteringStage && pageVisible)
         } else {
             lyricStageWrap.visibility = View.GONE
             podcastHeroWrap.visibility = View.VISIBLE
@@ -1388,7 +1298,7 @@ class OemDualStagePrimaryView(
         }
     }
 
-    /** 一键关窗：将 4 扇侧窗与天窗（含滑开与翘起态）全部关闭，并在 +2.5s 复核熄火 CEM 安全锁状态。 */
+    /** 一键关窗：将 4 扇侧窗、天窗（含滑开与翘起态）及天窗遮光板全部关闭，并在 +2.5s 复核熄火 CEM 安全锁状态。 */
     private fun closeAllWindowsAndSunroof() {
         optimisticWindowAction = false
         renderKeycapStates()
@@ -1397,7 +1307,7 @@ class OemDualStagePrimaryView(
             renderKeycapStates()
             Toast.makeText(
                 context,
-                if (ok) "已发送四窗与天窗全关指令" else "车窗控制通道暂未响应",
+                if (ok) "已发送全车关窗与遮光板闭合指令" else "车窗控制通道暂未响应",
                 Toast.LENGTH_SHORT,
             ).show()
             if (ok) {

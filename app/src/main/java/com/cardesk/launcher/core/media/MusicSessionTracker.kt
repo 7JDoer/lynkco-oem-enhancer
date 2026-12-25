@@ -1963,16 +1963,32 @@ class MusicSessionTracker private constructor() {
         // （真车 2026-12-05 反馈：「连接蓝牙音乐，音乐卡片播放按钮一直在播放和暂停跳动」）。
         val playing = decidedPlaying(state)
 
-        // 位置同理：只认进度路径算好的那个（外推过的）。
-        //
-        // 原来这里推的是会话**原始**位置，而进度路径推的是**外推**位置 ——
-        // 蓝牙会话每 0.3~1s 推一次 metadata，两条路一交替，
-        // 进度条 / 歌词的位置就会来回跳。
-        //
-        // 换歌时例外：新歌的位置要回到会话给的值，不能沿用上一首的外推位置。
+        // 换歌判定提前计算：蓝牙 AVRCP 自动切歌瞬间常先送达新歌 MediaMetadata，约 400~800ms 后才复位 PlaybackState.position；
+        // 若首帧仍携带上一首末尾残留进度（如 252000ms），直接拦截归零并在 2.5s 保护窗内屏蔽该残留值，避免歌词首帧闪跳到句尾。
+        val wasIdle = lastTitle.isEmpty() || lastTitle == NO_PLAYBACK
+        val firstRealPlay = last != null && wasIdle && title.isNotEmpty() && title != NO_PLAYBACK
+        val songSwitched = last != null && !wasIdle &&
+            (lastTitle != title || lastMediaId != snapshot.mediaId)
+
+        val rawStatePos = state?.position ?: 0L
+        val lastPos = last?.positionMs ?: 0L
+        val isStalePrevTrackPos = trackChanged && songSwitched && rawStatePos > 10_000L && (
+            (lastPos > 10_000L && kotlin.math.abs(rawStatePos - lastPos) <= 5_000L) ||
+                (effectiveDuration > 15_000L && rawStatePos >= effectiveDuration - 3_000L)
+            )
+        if (isStalePrevTrackPos) {
+            staleSwitchObservedPos = rawStatePos
+            staleSwitchGuardUntilMs = SystemClock.uptimeMillis() + 2_500L
+            positionTracker.reset()
+        } else if (trackChanged && rawStatePos in 0L..5_000L) {
+            staleSwitchObservedPos = -1L
+            staleSwitchGuardUntilMs = 0L
+        }
+
         val position = when {
-            trackChanged -> state?.position ?: 0L
-            else -> last?.positionMs ?: (state?.position ?: 0L)
+            isStalePrevTrackPos -> 0L
+            trackChanged -> rawStatePos.coerceAtLeast(0L)
+            else -> last?.positionMs ?: rawStatePos.coerceAtLeast(0L)
         }
         val next = TrackInfo(
             pkg = pkg,
@@ -1993,14 +2009,6 @@ class MusicSessionTracker private constructor() {
             playerCurrentLine = playerCurrentLine,
         )
         lastMusicPkg = next.pkg
-        // 换歌判定：用来区分「用户点的下一首」和「自动切到下一曲」
-        //
-        // 注意：上一状态是「暂无播放」时不算换歌 —— 那是**第一次真正开始播放**，
-        // 不是「自动切到下一曲」。之前没区分，日志里会出现一堆假的「自动切到下一曲」。
-        val wasIdle = lastTitle.isEmpty() || lastTitle == NO_PLAYBACK
-        val firstRealPlay = last != null && wasIdle && title.isNotEmpty() && title != NO_PLAYBACK
-        val songSwitched = last != null && !wasIdle &&
-            (lastTitle != title || lastMediaId != snapshot.mediaId)
         if (songSwitched) {
             if (userSkipPending) {
                 Logx.i(
@@ -2230,11 +2238,25 @@ class MusicSessionTracker private constructor() {
         return resolvePlaying(observedPlaying, observedPaused)
     }
 
+    private var staleSwitchObservedPos: Long = -1L
+    private var staleSwitchGuardUntilMs: Long = 0L
+
     private fun pushProgress() {
         val c = controller ?: return
         val state = c.playbackState ?: return
         val now = SystemClock.uptimeMillis()
-        val observed = state.position
+        val rawObserved = state.position
+        val observed = if (now < staleSwitchGuardUntilMs && staleSwitchObservedPos > 0L) {
+            if (rawObserved >= 0L && kotlin.math.abs(rawObserved - staleSwitchObservedPos) <= 3_000L) {
+                0L
+            } else {
+                staleSwitchGuardUntilMs = 0L
+                staleSwitchObservedPos = -1L
+                rawObserved
+            }
+        } else {
+            rawObserved
+        }
         val observedPlaying = state.state == PlaybackState.STATE_PLAYING
         val observedPaused = state.state == PlaybackState.STATE_PAUSED ||
             state.state == PlaybackState.STATE_STOPPED ||

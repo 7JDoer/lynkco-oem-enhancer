@@ -85,7 +85,7 @@ class OemDualStageSecondaryView(
 
     private val rightStageCol: LinearLayout
 
-    // 紧凑曲目头（仅车机歌曲歌词态展示；蓝牙/播客态彻底隐藏冗余说明）
+    // 大尺寸专辑封面曲目头（歌曲歌词态展示；蓝牙无词/播客态隐藏）
     private val headerTrackRow: LinearLayout
     private val miniCoverFrame: FrameLayout
     private val miniCoverImg: ImageView
@@ -93,16 +93,8 @@ class OemDualStageSecondaryView(
     private val miniTitleTv: TextView
     private val miniArtistTv: TextView
 
-    // 7 行大字号自动换行悬浮歌词区
-    private val floatingLyricsBox: LinearLayout
-    private val lyricFarFarPrevTv: TextView
-    private val lyricFarPrevTv: TextView
-    private val lyricPrevTv: TextView
-    private val focusLyricLaserBar: View
-    private val lyricFocusTv: TextView
-    private val lyricNextTv: TextView
-    private val lyricFarNextTv: TextView
-    private val lyricFarFarNextTv: TextView
+    // 阻尼平滑纵向滚动大字歌词区
+    private val smoothLyricStageView: OemSmoothLyricStageView
 
     // 蓝牙 / 播客无歌词专注舞台
     private val bluetoothHeroBox: LinearLayout
@@ -217,17 +209,18 @@ class OemDualStageSecondaryView(
         }
 
         // =====================================================================
-        // 右侧 652px（权重 652）：与首屏统一黑曜石底板的纯粹伴听 / 大字歌词舞台
+        // 右侧 652px（权重 652）：与首屏统一黑曜石底板的纯粹伴听 / 大字滚动歌词舞台
         // =====================================================================
         rightStageCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            val padH = oemDpInt(context, 36)
-            val padV = oemDpInt(context, 28)
-            setPadding(padH, padV, padH, padV)
+            val padH = oemDpInt(context, 38)
+            val padTop = oemDpInt(context, 44)
+            val padBot = oemDpInt(context, 30)
+            setPadding(padH, padTop, padH, padBot)
             clipToOutline = true
         }
 
-        // 1) 紧凑封面曲目头（仅在车机歌曲歌词态显示，点击拉起播放器；蓝牙/播客态完全隐藏）
+        // 1) 大尺寸专辑封面曲目头（封面 136px 放大 2.27 倍，歌名 38sp / 歌手 24sp，顶部留足 44px 呼吸边距）
         headerTrackRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -237,8 +230,8 @@ class OemDualStageSecondaryView(
                 if (!isBluetoothSlot) onOpenCarMusicApp()
             }
         }
-        val coverSz = oemDpInt(context, 60)
-        val coverR = oemDp(context, 15)
+        val coverSz = oemDpInt(context, 136)
+        val coverR = oemDp(context, 26)
         miniCoverEmblem = OemVinylAcousticEmblemView(context)
         miniCoverImg = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
@@ -256,117 +249,40 @@ class OemDualStageSecondaryView(
         }
         headerTrackRow.addView(miniCoverFrame, LinearLayout.LayoutParams(coverSz, coverSz))
 
-        val miniMetaCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        miniTitleTv = oemText(context, "暂无播放", 23f, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+        val miniMetaCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        miniArtistTv = oemText(context, "", 17f, bold = false).apply {
+        miniTitleTv = oemText(context, "暂无播放", 38f, bold = true).apply {
+            isSingleLine = false
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(oemDp(context, 4), 1f)
+        }
+        miniArtistTv = oemText(context, "", 24f, bold = false).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         miniMetaCol.addView(miniTitleTv, LinearLayout.LayoutParams(-1, -2))
-        miniMetaCol.addView(miniArtistTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 4) })
-        headerTrackRow.addView(miniMetaCol, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 16) })
+        miniMetaCol.addView(miniArtistTv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 10) })
+        headerTrackRow.addView(miniMetaCol, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 24) })
         rightStageCol.addView(headerTrackRow, LinearLayout.LayoutParams(-1, -2))
 
-        // 3) 中央可变区：7 行大字号自动换行悬浮歌词 vs 蓝牙/播客专注大标题舞台
+        // 3) 中央可变区：平滑阻尼纵向滚动大字歌词 vs 蓝牙/播客专注大标题舞台
         val stageCenter = FrameLayout(context).apply {
             clipChildren = true
             clipToPadding = true
         }
 
-        floatingLyricsBox = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        lyricFarFarPrevTv = oemText(context, "", 20.5f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 2.5f), 1f)
-            alpha = 0.20f
-        }
-        lyricFarPrevTv = oemText(context, "", 23f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 3), 1f)
-            alpha = 0.34f
-        }
-        lyricPrevTv = oemText(context, "", 26f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 3), 1f)
-            alpha = 0.52f
-        }
-        val focusRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        focusLyricLaserBar = View(context)
-        lyricFocusTv = oemText(context, "", 38f, bold = true).apply {
-            isSingleLine = false
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 4), 1f)
-        }
-        focusRow.addView(
-            focusLyricLaserBar,
-            LinearLayout.LayoutParams(oemDpInt(context, 4), LinearLayout.LayoutParams.MATCH_PARENT).apply {
-                topMargin = oemDpInt(context, 6)
-                bottomMargin = oemDpInt(context, 6)
-            },
+        smoothLyricStageView = OemSmoothLyricStageView(
+            context = context,
+            focusSp = 44f,
+            nearSp = 30f,
+            farSp = 26f,
+            indentDp = 20f,
+            lineGapDp = 21f,
         )
-        focusRow.addView(lyricFocusTv, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = oemDpInt(context, 16) })
-
-        lyricNextTv = oemText(context, "", 26f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 3), 1f)
-            alpha = 0.58f
-        }
-        lyricFarNextTv = oemText(context, "", 23f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 3), 1f)
-            alpha = 0.36f
-        }
-        lyricFarFarNextTv = oemText(context, "", 20.5f, bold = false).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(oemDp(context, 2.5f), 1f)
-            alpha = 0.20f
-        }
-
-        val indent = oemDpInt(context, 20)
-        floatingLyricsBox.addView(lyricFarFarPrevTv, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = indent })
-        floatingLyricsBox.addView(lyricFarPrevTv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 13)
-            leftMargin = indent
-        })
-        floatingLyricsBox.addView(lyricPrevTv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 14)
-            leftMargin = indent
-        })
-        floatingLyricsBox.addView(focusRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = oemDpInt(context, 16) })
-        floatingLyricsBox.addView(lyricNextTv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 16)
-            leftMargin = indent
-        })
-        floatingLyricsBox.addView(lyricFarNextTv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 14)
-            leftMargin = indent
-        })
-        floatingLyricsBox.addView(lyricFarFarNextTv, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = oemDpInt(context, 13)
-            leftMargin = indent
-        })
-        stageCenter.addView(floatingLyricsBox, LayoutParams(-1, -1, Gravity.CENTER_VERTICAL))
+        stageCenter.addView(smoothLyricStageView, LayoutParams(-1, -1))
 
         bluetoothHeroBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -392,8 +308,8 @@ class OemDualStageSecondaryView(
         stageCenter.addView(bluetoothHeroBox, LayoutParams(-1, -1, Gravity.CENTER_VERTICAL))
 
         rightStageCol.addView(stageCenter, LinearLayout.LayoutParams(-1, 0, 1f).apply {
-            topMargin = oemDpInt(context, 10)
-            bottomMargin = oemDpInt(context, 10)
+            topMargin = oemDpInt(context, 20)
+            bottomMargin = oemDpInt(context, 16)
         })
 
         // 4) 底部 3.5dp 激光时间轴 + 全宽对齐雕塑石墨钛灰琴键组
@@ -546,18 +462,11 @@ class OemDualStageSecondaryView(
         // 与第 1 屏主舞台统一使用同一套黑曜石实体高对比底板
         rightStageCol.background = oemObsidianPanelBg(context, p, radiusDp = 28)
 
-        miniCoverFrame.background = oemCardBg(context, 0xFF121722.toInt(), 0x14FFFFFF, oemDp(context, 15))
+        miniCoverFrame.background = oemCardBg(context, 0xFF121722.toInt(), 0x18FFFFFF, oemDp(context, 26))
         miniTitleTv.setTextColor(p.textMain)
         miniArtistTv.setTextColor(p.textSub)
 
-        lyricFarFarPrevTv.setTextColor(p.textSub)
-        lyricFarPrevTv.setTextColor(p.textSub)
-        lyricPrevTv.setTextColor(p.textSub)
-        focusLyricLaserBar.background = oemPillBg(p.accent, oemDp(context, 99))
-        lyricFocusTv.setTextColor(Color.WHITE)
-        lyricNextTv.setTextColor(p.textSub)
-        lyricFarNextTv.setTextColor(p.textSub)
-        lyricFarFarNextTv.setTextColor(p.textSub)
+        smoothLyricStageView.setPalette(Color.WHITE, p.textSub, p.accent)
 
         btEyebrowTv.setTextColor(p.textSub)
         btFullTitleTv.setTextColor(p.textMain)
@@ -659,24 +568,19 @@ class OemDualStageSecondaryView(
         headerTrackRow.isClickable = !isBluetoothSlot
 
         if (showLyricsStage && track != null && timeline != null) {
-            // 7 行大字自动换行悬浮歌词舞台（车机音乐 + 手机蓝牙音乐共享）
+            // 大封面曲目头 + 平滑纵向滚动大字歌词舞台（车机音乐 + 手机蓝牙音乐共享）
             headerTrackRow.visibility = View.VISIBLE
             bluetoothHeroBox.visibility = View.GONE
-            floatingLyricsBox.visibility = View.VISIBLE
+            val enteringStage = smoothLyricStageView.visibility != View.VISIBLE
+            smoothLyricStageView.visibility = View.VISIBLE
             setTextIfChanged(miniTitleTv, track.title.trim())
             setTextIfChanged(miniArtistTv, NeonDualStageModel.formatTrackEyebrow(track, isBluetoothSlot, carMusicShortLabel))
             val idx = currentLyricIndex.takeIf { it in timeline.lines.indices } ?: 0
-            setTextIfChanged(lyricFarFarPrevTv, timeline.lines.getOrNull(idx - 3)?.text.orEmpty())
-            setTextIfChanged(lyricFarPrevTv, timeline.lines.getOrNull(idx - 2)?.text.orEmpty())
-            setTextIfChanged(lyricPrevTv, timeline.lines.getOrNull(idx - 1)?.text.orEmpty())
-            setTextIfChanged(lyricFocusTv, timeline.lines.getOrNull(idx)?.text.orEmpty())
-            setTextIfChanged(lyricNextTv, timeline.lines.getOrNull(idx + 1)?.text.orEmpty())
-            setTextIfChanged(lyricFarNextTv, timeline.lines.getOrNull(idx + 2)?.text.orEmpty())
-            setTextIfChanged(lyricFarFarNextTv, timeline.lines.getOrNull(idx + 3)?.text.orEmpty())
+            smoothLyricStageView.bindTimeline(timeline, idx, animate = !enteringStage)
         } else if (isBluetoothSlot || isSpoken) {
             // 蓝牙待机 / 播客 / 纯音乐极简专注舞台：仅播客有声书展示「剩余 xx 分钟」，播放音乐时彻底隐藏剩余分钟数
             headerTrackRow.visibility = View.GONE
-            floatingLyricsBox.visibility = View.GONE
+            smoothLyricStageView.visibility = View.GONE
             bluetoothHeroBox.visibility = View.VISIBLE
             setTextIfChanged(btEyebrowTv, NeonDualStageModel.formatTrackEyebrow(track, isBluetoothSlot, carMusicShortLabel))
             if (hasValidTrack && track != null) {
@@ -696,7 +600,7 @@ class OemDualStageSecondaryView(
             // 车机播放器待机或纯音乐无词态
             headerTrackRow.visibility = View.VISIBLE
             bluetoothHeroBox.visibility = View.GONE
-            floatingLyricsBox.visibility = View.VISIBLE
+            smoothLyricStageView.visibility = View.VISIBLE
             val eyebrowText = if (hasValidTrack && track != null) {
                 setTextIfChanged(miniTitleTv, track.title.trim())
                 NeonDualStageModel.formatTrackEyebrow(track, false, carMusicShortLabel)
@@ -705,13 +609,10 @@ class OemDualStageSecondaryView(
                 "点击播放或打开播放器"
             }
             setTextIfChanged(miniArtistTv, eyebrowText)
-            setTextIfChanged(lyricFarFarPrevTv, "")
-            setTextIfChanged(lyricFarPrevTv, "")
-            setTextIfChanged(lyricPrevTv, "")
-            setTextIfChanged(lyricFocusTv, if (hasValidTrack && track != null) track.title.trim() else "等待歌词同步")
-            setTextIfChanged(lyricNextTv, if (hasValidTrack) eyebrowText else "")
-            setTextIfChanged(lyricFarNextTv, "")
-            setTextIfChanged(lyricFarFarNextTv, "")
+            smoothLyricStageView.bindFallback(
+                primaryText = if (hasValidTrack && track != null) track.title.trim() else "等待歌词同步",
+                secondaryText = if (hasValidTrack) eyebrowText else "",
+            )
         }
 
         val dur = (track?.durationMs ?: 0L).coerceAtLeast(0L)

@@ -572,8 +572,12 @@ object OnlineLyricCatalog {
             for (raw in songs) {
                 val song = raw as? Map<String, Any?> ?: continue
                 val artists = song["artists"] as? List<*> ?: song["ar"] as? List<*>
-                val artistName = (artists?.firstOrNull() as? Map<String, Any?>)
-                    ?.let { JsonLite.str(it, "name") }.orEmpty()
+                val artistName = artists
+                    ?.mapNotNull { entry ->
+                        (entry as? Map<String, Any?>)?.let { JsonLite.str(it, "name").trim() }?.takeIf { it.isNotEmpty() }
+                    }
+                    ?.joinToString("/")
+                    .orEmpty()
                 val id = JsonLite.long(song, "id")
                 if (id <= 0) continue
                 out.add(
@@ -621,28 +625,42 @@ object OnlineLyricCatalog {
         }
     }
 
-    /** QQ 音乐：搜索 → 歌词接口（明文 LRC）。 */
+    /** QQ 音乐：搜索 → 歌词接口（明文 LRC，车载 4G 连续超时时自动熔断退避）。 */
     private object QqProvider : Provider {
         override val name: String = "qq"
 
         override fun search(title: String, artist: String): List<LyricCandidate> {
-            // `?p=1&n=10&w=<kw>&format=json` + Referer
-            val search = http(
-                "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=$SEARCH_LIMIT" +
-                    "&w=${enc("$title $artist")}&format=json",
-                referer = "https://y.qq.com/",
-            )
+            if (QqWebCircuitBreaker.isOpen()) return emptyList()
+            val search = try {
+                http(
+                    "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=$SEARCH_LIMIT" +
+                        "&w=${enc("$title $artist")}&format=json",
+                    referer = "https://y.qq.com/",
+                    timeoutMs = QqWebCircuitBreaker.QQ_READ_TIMEOUT_MS,
+                ).also { QqWebCircuitBreaker.recordSuccess() }
+            } catch (t: Throwable) {
+                if (QqWebCircuitBreaker.recordFailure()) {
+                    Logx.i(LogTags.MEDIA, "QQ 在线歌词接口连续超时/异常，已启用 10 分钟快速熔断退避")
+                }
+                throw t
+            }
             val root = JsonLite.parseObject(LyricMatch.firstJsonCallback(search)) ?: return emptyList()
             val song = (root["data"] as? Map<*, *>)?.get("song") as? Map<*, *>
             val list = song?.get("list") as? List<*> ?: return emptyList()
             val out = ArrayList<LyricCandidate>(list.size)
             for (raw in list) {
                 val item = raw as? Map<String, Any?> ?: continue
-                val singer = (item["singer"] as? List<*>)?.firstOrNull() as? Map<String, Any?>
+                val singers = item["singer"] as? List<*>
+                val singerNames = singers
+                    ?.mapNotNull { entry ->
+                        (entry as? Map<String, Any?>)?.let { JsonLite.str(it, "name").trim() }?.takeIf { it.isNotEmpty() }
+                    }
+                    ?.joinToString("/")
+                    .orEmpty()
                 out.add(
                     LyricCandidate(
                         title = JsonLite.str(item, "songname"),
-                        artist = singer?.let { JsonLite.str(it, "name") }.orEmpty(),
+                        artist = singerNames,
                         durationMs = JsonLite.long(item, "interval") * 1000,
                         payload = JsonLite.str(item, "songmid"),
                     ),
@@ -652,12 +670,19 @@ object OnlineLyricCatalog {
         }
 
         override fun fetchLyric(candidate: LyricCandidate): LyricTimeline? {
+            if (QqWebCircuitBreaker.isOpen()) return null
             // `nobase64=1` → 明文 LRC
-            val json = http(
-                "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg" +
-                    "?songmid=${enc(candidate.payload)}&format=json&nobase64=1",
-                referer = "https://y.qq.com/",
-            )
+            val json = try {
+                http(
+                    "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg" +
+                        "?songmid=${enc(candidate.payload)}&format=json&nobase64=1",
+                    referer = "https://y.qq.com/",
+                    timeoutMs = QqWebCircuitBreaker.QQ_READ_TIMEOUT_MS,
+                ).also { QqWebCircuitBreaker.recordSuccess() }
+            } catch (t: Throwable) {
+                QqWebCircuitBreaker.recordFailure()
+                throw t
+            }
             val raw = JsonLite.str(JsonLite.parseObject(LyricMatch.firstJsonCallback(json)), "lyric")
             if (raw.isBlank()) return null
             // 个别情况下仍回 base64，这里兜底解一次

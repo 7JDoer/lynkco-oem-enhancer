@@ -944,6 +944,7 @@ class MusicController private constructor() {
         started = false
         tickerRunning = false
         syncClusterLyricOverlay(forceInactive = true)
+        OemDimClusterBridge.stop()
         Logx.i(LogTags.MEDIA, "媒体总控停止", "title" to (track?.title ?: ""))
         main.removeCallbacksAndMessages(null)
         MusicSessionTracker.get().removeListener(trackerListener)
@@ -1292,6 +1293,9 @@ class MusicController private constructor() {
         val key = BridgeArtwork.songKey(t.pkg, t.title, t.artist)
         if (key.isEmpty()) return
         OfficialMediaBridge.updateArtwork(bmp, key)
+        context?.let { ctx ->
+            OemDimClusterBridge.cacheCoverForSong(ctx, key, bmp)
+        }
     }
 
     /**
@@ -2008,6 +2012,56 @@ class MusicController private constructor() {
     @Volatile
     private var clusterLyricEnabledCache: Boolean = true
 
+    private var activeClusterPlan: ClusterLyricProjection.ScrollPlan? = null
+    private var activeClusterPlanAnchor: String = ""
+    private var activeClusterStep: Int = 0
+
+    private val clusterScrollRunnable = object : Runnable {
+        override fun run() {
+            if (!started || !clusterLyricEnabledCache) return
+            val plan = activeClusterPlan ?: return
+            val curTrack = track ?: return
+            if (!curTrack.playing) return
+            val nextStep = activeClusterStep + 1
+            if (nextStep !in plan.windows.indices) return
+            activeClusterStep = nextStep
+            val overlay = ClusterLyricOverlay(
+                active = true,
+                sourcePkg = curTrack.pkg,
+                primaryLine = plan.windows[nextStep],
+                secondaryLine = plan.secondaryLine,
+            )
+            OfficialMediaBridge.updateClusterLyric(overlay)
+            pushDimClusterSync(curTrack, overlay)
+            if (nextStep < plan.windows.lastIndex) {
+                val delayMs = plan.stepDelaysMs.getOrElse(nextStep) {
+                    ClusterLyricProjection.MIN_STEP_INTERVAL_MS
+                }
+                main.postDelayed(this, delayMs)
+            }
+        }
+    }
+
+    private fun isDimProjectionEnabled(): Boolean =
+        clusterLyricEnabledCache || (prefs?.flag("session_bridge_enabled", false) == true)
+
+    private fun pushDimClusterSync(curTrack: TrackInfo?, overlay: ClusterLyricOverlay) {
+        val ctx = context ?: return
+        OemDimClusterBridge.syncFromController(
+            context = ctx,
+            track = curTrack,
+            overlay = overlay,
+            enabled = isDimProjectionEnabled(),
+        )
+    }
+
+    private fun cancelClusterScrollPlan() {
+        main.removeCallbacks(clusterScrollRunnable)
+        activeClusterPlan = null
+        activeClusterPlanAnchor = ""
+        activeClusterStep = 0
+    }
+
     /** 设置页切换「仪表盘实时滚动歌词投射」开关后即时生效（关闭时立即还原仪表歌名与歌手）。 */
     fun setClusterLyricProjectionEnabled(enabled: Boolean) {
         clusterLyricEnabledCache = enabled
@@ -2020,18 +2074,59 @@ class MusicController private constructor() {
         indexOverride: Int = lyricIndex,
         forceInactive: Boolean = false,
     ) {
-        if (forceInactive || !started) {
+        val curTrack = track
+        if (!started) {
+            cancelClusterScrollPlan()
             OfficialMediaBridge.updateClusterLyric(ClusterLyricOverlay.INACTIVE)
             return
         }
+        if (forceInactive || curTrack == null) {
+            cancelClusterScrollPlan()
+            OfficialMediaBridge.updateClusterLyric(ClusterLyricOverlay.INACTIVE)
+            pushDimClusterSync(curTrack, ClusterLyricOverlay.INACTIVE)
+            return
+        }
         val tl = displayOverride ?: lyric
-        val overlay = ClusterLyricProjection.evaluate(
+        val plan = ClusterLyricProjection.buildScrollPlan(
             enabled = clusterLyricEnabledCache,
-            track = track,
+            track = curTrack,
             timeline = tl,
             lyricIndex = indexOverride,
         )
-        OfficialMediaBridge.updateClusterLyric(overlay)
+        if (plan == null) {
+            cancelClusterScrollPlan()
+            OfficialMediaBridge.updateClusterLyric(ClusterLyricOverlay.INACTIVE)
+            pushDimClusterSync(curTrack, ClusterLyricOverlay.INACTIVE)
+            return
+        }
+        val anchor = "${curTrack.pkg}|${curTrack.playing}|${curTrack.title}|${curTrack.artist}|" +
+            "$indexOverride|${plan.windows.first()}|${plan.windows.size}|${plan.secondaryLine}"
+        if (anchor == activeClusterPlanAnchor) {
+            val safeStep = activeClusterStep.coerceIn(0, plan.windows.lastIndex)
+            val curOverlay = ClusterLyricOverlay(
+                active = true,
+                sourcePkg = curTrack.pkg,
+                primaryLine = plan.windows[safeStep],
+                secondaryLine = plan.secondaryLine,
+            )
+            pushDimClusterSync(curTrack, curOverlay)
+            return
+        }
+        main.removeCallbacks(clusterScrollRunnable)
+        activeClusterPlan = plan
+        activeClusterPlanAnchor = anchor
+        activeClusterStep = 0
+        val step0Overlay = ClusterLyricOverlay(
+            active = true,
+            sourcePkg = curTrack.pkg,
+            primaryLine = plan.windows[0],
+            secondaryLine = plan.secondaryLine,
+        )
+        OfficialMediaBridge.updateClusterLyric(step0Overlay)
+        pushDimClusterSync(curTrack, step0Overlay)
+        if (plan.windows.size > 1 && plan.stepDelaysMs.isNotEmpty()) {
+            main.postDelayed(clusterScrollRunnable, plan.stepDelaysMs[0])
+        }
     }
 
     /** 用户手动微调的歌词时间偏移（毫秒，正值 = 歌词提前；BUG-20261205-01）。 */

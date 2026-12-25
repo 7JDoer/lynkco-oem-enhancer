@@ -2,9 +2,13 @@ package com.cardesk.launcher.oem
 
 import com.cardesk.launcher.core.media.ClusterLyricOverlay
 import com.cardesk.launcher.core.media.ClusterLyricProjection
+import com.cardesk.launcher.core.media.LyricCandidate
+import com.cardesk.launcher.core.media.LyricCandidatePicker
 import com.cardesk.launcher.core.media.LyricLine
+import com.cardesk.launcher.core.media.LyricMatch
 import com.cardesk.launcher.core.media.LyricTimeline
 import com.cardesk.launcher.core.media.MusicController
+import com.cardesk.launcher.core.media.QqWebCircuitBreaker
 import com.cardesk.launcher.core.media.ReversePodcastStateMachine
 import com.cardesk.launcher.core.media.TrackInfo
 import com.cardesk.launcher.vehicle.DriveMode
@@ -168,28 +172,59 @@ class Phase1SmartCockpitTest {
         assertFalse(sm.pausedByReverse)
     }
 
-    // ------------------------------------------------------------------ 2. 仪表盘实时滚动歌词投射
+    // ------------------------------------------------------------------ 2. 仪表盘 6 字水平滑窗歌词与 7 字副标题投射
 
     @Test
-    fun clusterLyric_projectsCurrentSentenceAndSongArtistOnlyForPlayingSongs() {
+    fun clusterLyric_projectsSixCharSlidingWindowsAndSevenCharCompactSubtitle() {
         val timeline = LyricTimeline(
             listOf(
                 LyricLine(0L, "故事的小黄花"),
                 LyricLine(4_200L, "从出生那年就飘着"),
+                LyricLine(8_600L, "你那么爱她为什么不把她留下"),
             ),
         )
         val song = sampleSong(playing = true, title = "晴天", artist = "周杰伦")
 
-        val ov = ClusterLyricProjection.evaluate(
+        // <= 6 汉字短句：单窗口静态完整展示
+        val shortPlan = ClusterLyricProjection.buildScrollPlan(
+            enabled = true,
+            track = song,
+            timeline = timeline,
+            lyricIndex = 0,
+        )
+        assertEquals(listOf("故事的小黄花"), shortPlan?.windows)
+        assertEquals(emptyList<Long>(), shortPlan?.stepDelaysMs)
+
+        // 8 汉字句（"从出生那年就飘着"）：切为 2 帧 6 字水平滑窗，每帧严格 <= 12 半角单位
+        val step0 = ClusterLyricProjection.evaluate(
             enabled = true,
             track = song,
             timeline = timeline,
             lyricIndex = 1,
+            windowStep = 0,
         )
-        assertTrue(ov.active)
-        assertEquals("com.tencent.qqmusiccar", ov.sourcePkg)
-        assertEquals("从出生那年就飘着", ov.primaryLine)
-        assertEquals("晴天 - 周杰伦", ov.secondaryLine)
+        val step1 = ClusterLyricProjection.evaluate(
+            enabled = true,
+            track = song,
+            timeline = timeline,
+            lyricIndex = 1,
+            windowStep = 1,
+        )
+        assertTrue(step0.active)
+        assertEquals("com.tencent.qqmusiccar", step0.sourcePkg)
+        assertEquals("从出生那年就", step0.primaryLine)
+        assertEquals("生那年就飘着", step1.primaryLine)
+        assertEquals("晴天·周杰伦", step0.secondaryLine)
+        assertTrue(ClusterLyricProjection.visualUnits(step0.primaryLine) <= ClusterLyricProjection.MAX_PRIMARY_UNITS)
+        assertTrue(ClusterLyricProjection.visualUnits(step1.primaryLine) <= ClusterLyricProjection.MAX_PRIMARY_UNITS)
+        assertTrue(ClusterLyricProjection.visualUnits(step0.secondaryLine) <= ClusterLyricProjection.MAX_SECONDARY_UNITS)
+
+        // 13 汉字长句水平滑窗序列覆盖首尾且每帧均不超 6 汉字预算
+        val longWindows = ClusterLyricProjection.buildPrimaryScrollWindows("你那么爱她为什么不把她留下")
+        assertTrue(longWindows.size >= 4)
+        assertEquals("你那么爱她为", longWindows.first())
+        assertEquals("么不把她留下", longWindows.last())
+        assertTrue(longWindows.all { ClusterLyricProjection.visualUnits(it) <= ClusterLyricProjection.MAX_PRIMARY_UNITS })
 
         // 暂停态、开关关闭或占位提示词立即回退 INACTIVE（还原仪表原歌名+歌手）
         assertEquals(
@@ -208,7 +243,7 @@ class Phase1SmartCockpitTest {
     }
 
     @Test
-    fun clusterLyric_strictlyExcludesPodcastsAndAvoidsDuplicateArtistSuffix() {
+    fun clusterLyric_strictlyExcludesPodcastsAndFitsSevenCharSubtitleBudget() {
         val timeline = LyricTimeline(listOf(LyricLine(0L, "播客单句字幕")))
         val pod = samplePodcast(playing = true)
 
@@ -222,9 +257,63 @@ class Phase1SmartCockpitTest {
         assertEquals(ClusterLyricOverlay.INACTIVE, podOverlay)
         assertFalse(podOverlay.secondaryLine.contains("剩余"))
 
-        // 副行格式化：歌手占位词剥除 + 已含后缀防重
+        // 副行格式化：7 字预算（"百年孤寂·王菲" 完整合排；超长曲目按句平缓轮换且严格 <= 14 单位）
+        assertEquals("百年孤寂·王菲", ClusterLyricProjection.formatSubtitle("百年孤寂", "王菲"))
         assertEquals("晴天", ClusterLyricProjection.formatSubtitle("晴天", "Not Provided"))
-        assertEquals("晴天 - 周杰伦", ClusterLyricProjection.formatSubtitle("晴天 - 周杰伦", "周杰伦"))
+        assertEquals("晴天·周杰伦", ClusterLyricProjection.formatSubtitle("晴天 - 周杰伦", "周杰伦"))
+        val alt0 = ClusterLyricProjection.formatSubtitle("你那么爱她", "李圣杰/林隆璇", lyricIndex = 0)
+        val alt2 = ClusterLyricProjection.formatSubtitle("你那么爱她", "李圣杰/林隆璇", lyricIndex = 2)
+        assertEquals("你那么爱她", alt0)
+        assertEquals("李圣杰/林隆璇", alt2)
+        assertTrue(ClusterLyricProjection.visualUnits(alt2) <= ClusterLyricProjection.MAX_SECONDARY_UNITS)
+    }
+
+    @Test
+    fun bluetoothLyrics_matchesReversedDuetArtistsAndAlignsRolePrefixedLiveLine() {
+        // 1) 双歌手顺序颠倒（"李圣杰/林隆璇" vs "林隆璇、李圣杰"）必须判为完全一致 tier=2 (+70 分)，优先于单人翻唱版
+        assertEquals(
+            LyricCandidatePicker.ARTIST_EXACT,
+            LyricCandidatePicker.artistTier("李圣杰/林隆璇", "林隆璇、李圣杰"),
+        )
+        val picked = LyricCandidatePicker.pickBest(
+            wantTitle = "你那么爱她",
+            wantArtist = "李圣杰/林隆璇",
+            wantDurationMs = 266_000L,
+            candidates = listOf(
+                LyricCandidate("你那么爱她", "李圣杰", 266_000L, "solo_cover"),
+                LyricCandidate("你那么爱她", "林隆璇、李圣杰", 266_000L, "authentic_duet"),
+            ),
+        )
+        assertEquals("authentic_duet", picked?.payload)
+
+        // 2) 蓝牙 AVRCP 对唱角色前缀（"李：你那么爱她"）剥离 + 顶部演职员表 >6 行偏移时的 ±18 行精确重锚
+        val lines = listOf(
+            LyricLine(0L, "你那么爱她 - 林隆璇/李圣杰"),
+            LyricLine(1_000L, "词：林隆璇"),
+            LyricLine(2_000L, "曲：林隆璇"),
+            LyricLine(3_000L, "编曲：洪敬尧"),
+            LyricLine(4_000L, "制作人：林隆璇"),
+            LyricLine(5_000L, "吉他：倪方来"),
+            LyricLine(6_000L, "和声：林隆璇"),
+            LyricLine(7_000L, "混音：林正忠"),
+            LyricLine(8_000L, "录音室：白金录音室"),
+            LyricLine(18_000L, "直到爱消失你才懂得"),
+            LyricLine(23_000L, "去珍惜身边每个 美好风景"),
+            LyricLine(29_000L, "你那么爱她"),
+        )
+        val tl = LyricTimeline(lines)
+        assertEquals("曲林隆璇", LyricMatch.normalizeLyricSentence("曲：林隆璇"))
+        assertEquals("你那么爱她", LyricMatch.normalizeLyricSentence("李：你那么爱她"))
+        assertEquals(11, tl.alignLiveIndex(rawIndex = 2, live = "李：你那么爱她", prevIndex = 1, seekedBackward = false))
+
+        // 3) QQ 网页接口连续超时 2 次后触发 10 分钟快速熔断，成功后立即复位
+        QqWebCircuitBreaker.recordSuccess()
+        assertFalse(QqWebCircuitBreaker.isOpen(100_000L))
+        assertFalse(QqWebCircuitBreaker.recordFailure(100_000L))
+        assertTrue(QqWebCircuitBreaker.recordFailure(101_000L))
+        assertTrue(QqWebCircuitBreaker.isOpen(200_000L))
+        QqWebCircuitBreaker.recordSuccess()
+        assertFalse(QqWebCircuitBreaker.isOpen(200_000L))
     }
 
     // ------------------------------------------------------------------ 3. E03 驾驶模式 4 档收敛与个性化子项

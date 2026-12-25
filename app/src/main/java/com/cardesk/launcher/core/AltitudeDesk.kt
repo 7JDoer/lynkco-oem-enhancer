@@ -225,18 +225,23 @@ object AltitudeDesk {
             }.onFailure { Logx.w(LogTags.ALT, "NMEA 监听注册异常", it) }
         }
 
-        // 5) 网络定位：粗/精任一权限可用；没有 network provider 的机型会在下面安静失败。
-        val network = newListener("network")
-        networkListener = network
-        runCatching {
-            lm.requestLocationUpdates(
-                LocationManager.NETWORK_PROVIDER,
-                NETWORK_INTERVAL_MS,
-                NETWORK_MIN_DISTANCE_M,
-                network,
-                mainHandler.looper,
-            )
-        }.onFailure { Logx.w(LogTags.ALT, "订阅网络定位失败", it) }
+        // 5) 网络定位：先核验系统是否装有 network provider（E03 原厂固件仅内置 passive/gps，前置校验避免抛 IllegalArgumentException）。
+        val allProviders = runCatching { lm.allProviders }.getOrNull().orEmpty()
+        if (LocationManager.NETWORK_PROVIDER in allProviders) {
+            val network = newListener("network")
+            networkListener = network
+            runCatching {
+                lm.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    NETWORK_INTERVAL_MS,
+                    NETWORK_MIN_DISTANCE_M,
+                    network,
+                    mainHandler.looper,
+                )
+            }.onFailure { Logx.w(LogTags.ALT, "订阅网络定位失败", it) }
+        } else {
+            Logx.d(LogTags.ALT, "当前车机无 network 定位源，仅使用 GPS + NMEA 采集海拔")
+        }
 
         // 6) 看门狗
         mainHandler.postDelayed(watchdog, WATCHDOG_TICK_MS)
@@ -332,9 +337,10 @@ object AltitudeDesk {
 
     /** 用系统缓存的上次定位兜一次（只在值还新鲜时采用）。 */
     private fun seedFromLastKnown(lm: LocationManager, fine: Boolean) {
+        val supported = runCatching { lm.allProviders }.getOrNull().orEmpty()
         val providers = ArrayList<String>(2)
-        if (fine) providers.add(LocationManager.GPS_PROVIDER)
-        providers.add(LocationManager.NETWORK_PROVIDER)
+        if (fine && LocationManager.GPS_PROVIDER in supported) providers.add(LocationManager.GPS_PROVIDER)
+        if (LocationManager.NETWORK_PROVIDER in supported) providers.add(LocationManager.NETWORK_PROVIDER)
         val now = System.currentTimeMillis()
         for (provider in providers) {
             val location = runCatching { lm.getLastKnownLocation(provider) }.getOrNull() ?: continue

@@ -164,7 +164,7 @@ class WindowOffAlertDialog(
             oemAttachTactilePress(this)
             setOnClickListener {
                 if (closingInFlight) return@setOnClickListener
-                setClosingFeedback(inFlight = true, statusText = "已下发四窗与天窗全闭指令，正在关窗…")
+                setClosingFeedback(inFlight = true, statusText = "已下发四窗、天窗与遮光板全闭指令，正在关窗…")
                 onCloseWindows?.invoke()
             }
         }

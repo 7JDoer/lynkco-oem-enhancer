@@ -99,12 +99,18 @@ object CoverArtSearch {
         var best: Candidate? = null
         for (raw in list) {
             val item = raw as? Map<String, Any?> ?: continue
-            val singer = (item["singer"] as? List<*>)?.firstOrNull() as? Map<String, Any?>
+            val singers = item["singer"] as? List<*>
+            val singerNames = singers
+                ?.mapNotNull { entry ->
+                    (entry as? Map<String, Any?>)?.let { JsonLite.str(it, "name").trim() }?.takeIf { it.isNotEmpty() }
+                }
+                ?.joinToString("/")
+                .orEmpty()
             val mid = JsonLite.str(item, "albummid")
             if (mid.isEmpty()) continue
             val cand = Candidate(
                 title = JsonLite.str(item, "songname"),
-                artist = singer?.let { JsonLite.str(it, "name") }.orEmpty(),
+                artist = singerNames,
                 durationMs = JsonLite.int(item, "interval").toLong() * 1000L,
                 imageUrl = qqCoverUrl(mid),
                 score = 0,
@@ -287,24 +293,38 @@ object CoverArtSearch {
             }
         }
         val kw = keyword(title.trim(), artist.trim())
-        // ① QQ 音乐
-        try {
-            val body = http(String.format(QQ_SEARCH, enc(kw)), QQ_REFERER)
-            val hit = pickQq(JsonLite.parseObject(body), title, artist, durationMs)
-            if (hit != null) {
-                Logx.i(
-                    LogTags.MEDIA, "封面搜索命中（QQ 音乐）",
-                    "score" to hit.score, "imageUrl" to hit.imageUrl,
-                    "gotTitle" to hit.title, "gotArtist" to hit.artist,
+        // ① QQ 音乐（车载 4G 连续超时时自动熔断跳过，避免每次切歌白等 3s 拖慢酷狗封面加载）
+        if (!QqWebCircuitBreaker.isOpen()) {
+            try {
+                val body = http(
+                    url = String.format(QQ_SEARCH, enc(kw)),
+                    referer = QQ_REFERER,
+                    connectMs = QqWebCircuitBreaker.QQ_CONNECT_TIMEOUT_MS,
+                    readMs = QqWebCircuitBreaker.QQ_READ_TIMEOUT_MS,
                 )
-                return hit.imageUrl
+                QqWebCircuitBreaker.recordSuccess()
+                val hit = pickQq(JsonLite.parseObject(body), title, artist, durationMs)
+                if (hit != null) {
+                    Logx.i(
+                        LogTags.MEDIA, "封面搜索命中（QQ 音乐）",
+                        "score" to hit.score, "imageUrl" to hit.imageUrl,
+                        "gotTitle" to hit.title, "gotArtist" to hit.artist,
+                    )
+                    return hit.imageUrl
+                }
+                Logx.i(
+                    LogTags.MEDIA, "封面搜索未命中（QQ 音乐）",
+                    "minScore" to MIN_SCORE, "title" to title, "artist" to artist,
+                )
+            } catch (t: Throwable) {
+                val tripped = QqWebCircuitBreaker.recordFailure()
+                Logx.w(
+                    LogTags.MEDIA,
+                    if (tripped) "QQ 音乐封面搜索连续异常，已熔断退避 10 分钟直连酷狗" else "QQ 音乐封面搜索异常",
+                    "title" to title,
+                    "reason" to "${t.javaClass.simpleName}: ${t.message ?: "timeout"}",
+                )
             }
-            Logx.i(
-                LogTags.MEDIA, "封面搜索未命中（QQ 音乐）",
-                "minScore" to MIN_SCORE, "title" to title, "artist" to artist,
-            )
-        } catch (t: Throwable) {
-            Logx.w(LogTags.MEDIA, "QQ 音乐封面搜索异常", t, "title" to title)
         }
         // ② 酷狗
         return try {
@@ -332,11 +352,16 @@ object CoverArtSearch {
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
-    /** 2.5s 连接 / 3s 读超时 + UA + Referer。 */
-    private fun http(url: String, referer: String): String {
+    /** 默认 2.5s 连接 / 3s 读超时 + UA + Referer。 */
+    private fun http(
+        url: String,
+        referer: String,
+        connectMs: Int = CONNECT_MS,
+        readMs: Int = READ_MS,
+    ): String {
         val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = CONNECT_MS
-        conn.readTimeout = READ_MS
+        conn.connectTimeout = connectMs
+        conn.readTimeout = readMs
         conn.instanceFollowRedirects = true
         conn.setRequestProperty("User-Agent", UA)
         conn.setRequestProperty("Accept", "application/json,text/plain,*/*")

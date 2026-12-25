@@ -277,28 +277,26 @@ object OfficialMediaBridge {
     @Volatile
     private var clusterLyricOverlay: ClusterLyricOverlay = ClusterLyricOverlay.INACTIVE
 
-    private fun isClusterLyricActiveFor(s: Sample, ov: ClusterLyricOverlay): Boolean =
-        ov.active && s.available && s.playing && s.source == ov.sourcePkg && ov.primaryLine.isNotEmpty()
-
-    private fun effectiveTitle(s: Sample): String {
-        val ov = clusterLyricOverlay
-        return if (isClusterLyricActiveFor(s, ov)) ov.primaryLine else s.title
-    }
-
-    private fun effectiveArtist(s: Sample): String {
-        val ov = clusterLyricOverlay
-        return if (isClusterLyricActiveFor(s, ov)) ov.secondaryLine.ifEmpty { s.artist } else s.artist
-    }
+    private fun effectiveAlbum(s: Sample): String =
+        s.album.replace('/', ' ').trim()
 
     /**
-     * 更新全液晶仪表盘实时歌词覆盖行（幂等：内容未变时 0 开销直接返回，仅换行事件触发一次异步同步）。
+     * 上报给原车 `MediaCenter` 的曲目标题与歌手保持真实原曲信息（去除 `'/'` 斜杠防止原车 `DimImageLoader` 误建空子目录）：
+     * - 保证小咔 AI 语音（「这首歌叫什么」）与原车媒体状态读取到真实歌名；
+     * - 避免 `MediaCenter` 在仪表 6 字歌词水平滑窗期间每步重复解码落盘 `<album>-<title>-<artist>.jpg` 造成封面闪烁；
+     * - 全液晶仪表盘的 6 字滑窗滚动歌词与锁定封面统一由 [OemDimClusterBridge] 直通 `DimInteraction` 零闪烁投射。
+     */
+    private fun effectiveTitle(s: Sample): String =
+        s.title.replace('/', ' ').trim()
+
+    private fun effectiveArtist(s: Sample): String =
+        s.artist.replace('/', ' ').trim()
+
+    /**
+     * 记录全液晶仪表盘实时歌词覆盖行状态（供诊断快照查看；仪表盘直通渲染由 [OemDimClusterBridge] 执行）。
      */
     fun updateClusterLyric(overlay: ClusterLyricOverlay) {
-        if (overlay == clusterLyricOverlay) return
         clusterLyricOverlay = overlay
-        if (running) {
-            worker.execute { publish(sample) }
-        }
     }
 
     /**
@@ -351,6 +349,7 @@ object OfficialMediaBridge {
         )
 
     private val launchIntentCache = java.util.concurrent.ConcurrentHashMap<String, PendingIntent>()
+    private val latestBakedKeyByPkg = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /**
      * 缓存里的一条封面：Uri + 烘焙时那张图的尺寸。
@@ -467,6 +466,7 @@ object OfficialMediaBridge {
         clusterLyricOverlay = ClusterLyricOverlay.INACTIVE
         artworkCache.clear()
         launchIntentCache.clear()
+        latestBakedKeyByPkg.clear()
         sessionUpdateSeq++
         pendingArtwork = null
         worker.execute {
@@ -583,6 +583,7 @@ object OfficialMediaBridge {
     }
 
     fun setNativeSourcePlaying(playing: Boolean) {
+        OemDimClusterBridge.setNativeSourcePlaying(playing)
         if (playing == nativeSourcePlaying) return
         nativeSourcePlaying = playing
         Logx.i(LogTags.MEDIA, "OEM 媒体桥车机自带音源播放态已更新", "playing" to playing)
@@ -710,13 +711,17 @@ object OfficialMediaBridge {
         if (uri.isEmpty()) return
         val prev = artworkCache[key]
         artworkCache[key] = ArtworkEntry(uri, bitmap.width, bitmap.height)
+        if (pkg.isNotEmpty()) {
+            latestBakedKeyByPkg[pkg] = key
+        }
+        OemDimClusterBridge.cacheCoverForSong(ctx, key, bitmap)
         // 只在**真的变了**的时候记（限频：会话每 200ms~2.5s 推一次 metadata）
         if (prev == null || prev.uri != uri) {
             Logx.i(
                 LogTags.MEDIA, "封面已转成仪表可读的 Uri",
                 "key" to key, "uri" to uri,
                 "w" to bitmap.width, "h" to bitmap.height,
-                "current" to sample.songKey, "命中" to (key == sample.songKey),
+                "current" to sample.songKey, "命中" to (key == sample.songKey || latestBakedKeyByPkg[sample.source] == key),
             )
         }
         applySample()
@@ -731,7 +736,10 @@ object OfficialMediaBridge {
     private fun withExternalArtwork(s: Sample): Sample {
         if (!s.available) return s
         if (s.artwork.isNotEmpty()) return s
-        val ext = artworkCache[s.songKey]?.uri ?: return s
+        // 先按精确 songKey 命中，再对开启了手机蓝牙 AVRCP 实时歌词的会话按「同包名最新烘焙封面」兜底匹配（解决 rawTitle=歌词句导致命中=false）。
+        val ext = artworkCache[s.songKey]?.uri
+            ?: latestBakedKeyByPkg[s.source]?.let { artworkCache[it]?.uri }
+            ?: return s
         if (ext.isEmpty()) return s
         return s.copy(artwork = ext)
     }
@@ -1312,7 +1320,7 @@ object OfficialMediaBridge {
         return when (method.name) {
             "getTitle" -> effectiveTitle(s)
             "getArtist" -> effectiveArtist(s)
-            "getAlbum" -> s.album
+            "getAlbum" -> effectiveAlbum(s)
             "getDuration" -> s.duration
             "getPlayingItemPositionInQueue" -> 0
             "getSourceType" -> ONLINE
@@ -1528,7 +1536,7 @@ object OfficialMediaBridge {
                     }
                     2 -> reply?.writeString(effectiveTitle(s))
                     3 -> reply?.writeString(effectiveArtist(s))
-                    4 -> reply?.writeString(s.album)
+                    4 -> reply?.writeString(effectiveAlbum(s))
                     5, 6, 12, 14, 24, 25, 26 -> reply?.writeString("")
                     7 -> reply?.writeLong(s.duration)
                     8 -> reply?.writeInt(0)
