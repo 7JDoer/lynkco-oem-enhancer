@@ -71,6 +71,7 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
     var onOpenBluetooth: (() -> Unit)? = null
     var onOpenOem: (() -> Unit)? = null
     var onOpenDiagnostics: (() -> Unit)? = null
+    var onOpenNightCruise: (() -> Unit)? = null
 
     private var downX = 0f
     private var downY = 0f
@@ -110,7 +111,7 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
             Ui.frame(panelW, panelH, Gravity.TOP or Gravity.CENTER_HORIZONTAL, 0, 132),
         )
 
-        // 顶栏：纯净主标题（去掉冗余副标题）+ 右上大热区 × 关闭键帽
+        // 顶栏：纯净主标题 + 「极暗夜航 · 息屏伴听」快捷胶囊 + 右上大热区 × 关闭键帽
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -119,6 +120,28 @@ class VehiclePage(context: Context, private val pal: Palette) : FrameLayout(cont
             Ui.text(context, "监测与快捷", 30f, gp.textMain, bold = true),
             Ui.linear(0, -2, 1f),
         )
+
+        val nightCruiseBtn = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setPadding(22, 0, 24, 0)
+            background = oemTitaniumKeyBg(context, gp, primary = false, radiusDp = 18)
+            oemAttachTactilePress(this)
+            setOnClickListener { onOpenNightCruise?.invoke() }
+            addView(
+                View(context).apply {
+                    background = oemPillBg(gp.accent, oemDp(context, 99))
+                },
+                Ui.linear(7, 7).apply { rightMargin = 10 },
+            )
+            addView(
+                Ui.text(context, "极暗夜航 · 息屏伴听", 18.5f, gp.textMain, bold = true),
+                Ui.linear(-2, -2),
+            )
+        }
+        header.addView(nightCruiseBtn, Ui.linear(-2, 54).apply { rightMargin = 12 })
 
         val closeVisual = Ui.text(context, "×", 31f, gp.textSub).apply {
             gravity = Gravity.CENTER

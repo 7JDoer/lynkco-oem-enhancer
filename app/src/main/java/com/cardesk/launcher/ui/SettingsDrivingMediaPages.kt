@@ -9,6 +9,7 @@ import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MediaSources
 import com.cardesk.launcher.core.media.MusicController
+import com.cardesk.launcher.core.media.ReversePodcastController
 import com.cardesk.launcher.oem.OemCardEnhancer
 import com.cardesk.launcher.oem.widgets.oemAttachTactilePress
 import com.cardesk.launcher.vehicle.BluetoothVoiceRouteController
@@ -83,6 +84,33 @@ internal fun SettingsOverlay.pageMedia() {
         val from = prefs.autoLaunchMediaApp
         prefs.autoLaunchMediaApp = on
         logSetting("auto_launch_media_app", "启动后自动播放", from, on)
+    }
+
+    section("驾驶感知与跨屏伴听")
+    switchRow(
+        "倒车播客自动暂停与续播",
+        prefs.reversePodcastAutoPauseEnabled,
+        "挂 R 档倒车自动暂停正在播放的播客与有声书，回 D 档稳定 1.5 秒后自动续播（听歌或原本暂停时不误触）",
+    ) { on ->
+        val from = prefs.reversePodcastAutoPauseEnabled
+        prefs.reversePodcastAutoPauseEnabled = on
+        logSetting(Prefs.KEY_REVERSE_PODCAST_AUTOPAUSE_ENABLED, "倒车播客自动暂停与续播", from, on, LogTags.MEDIA)
+        ReversePodcastController.onSettingChanged(context, on)
+    }
+
+    switchRow(
+        "仪表盘实时滚动歌词",
+        prefs.clusterLyricProjectionEnabled,
+        "播放歌曲命中时间轴歌词时将当前句同步至全液晶仪表，全屏导航或 CarPlay 时低头即可看词（播客保持原节目名）",
+    ) { on ->
+        val from = prefs.clusterLyricProjectionEnabled
+        prefs.clusterLyricProjectionEnabled = on
+        logSetting(Prefs.KEY_CLUSTER_LYRIC_PROJECTION_ENABLED, "仪表盘实时滚动歌词", from, on, LogTags.MEDIA)
+        if (on && !prefs.flag(SettingsOverlay.KEY_BRIDGE_ENABLED)) {
+            prefs.setFlag(SettingsOverlay.KEY_BRIDGE_ENABLED, true)
+            MusicController.get().syncBridgePreference()
+        }
+        MusicController.get().setClusterLyricProjectionEnabled(on)
     }
 
     section("蓝牙连接与麦克风")

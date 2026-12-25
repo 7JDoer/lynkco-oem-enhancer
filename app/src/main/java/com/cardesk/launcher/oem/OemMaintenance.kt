@@ -19,8 +19,10 @@ import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SystemOps
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
+import com.cardesk.launcher.core.media.ClusterLyricOverlay
 import com.cardesk.launcher.core.media.MediaNotificationListener
 import com.cardesk.launcher.core.media.OfficialMediaBridge
+import com.cardesk.launcher.core.media.ReversePodcastController
 import com.cardesk.launcher.core.media.VoiceMediaBridge
 import com.cardesk.launcher.ui.OemKeyRegistry
 import com.cardesk.launcher.ui.SettingsOverlay
@@ -90,7 +92,10 @@ object OemMaintenance {
      */
     fun clearEnhancerData(context: Context): Long {
         val appCtx = context.applicationContext
-        // 清空增强配置前先将已停用的原厂后台组件恢复默认，避免配置清空后残留禁用态
+        // 清空增强配置前先将极暗夜航保存的背光与已停用的原厂后台组件恢复默认，避免配置清空后残留低背光或禁用态
+        runCatching { NightCruiseController.exitAndRestoreSync(appCtx, "clear-data") }
+            .onFailure { Logx.w(LogTags.SYS, "清理配置前恢复极暗夜航背光异常", it) }
+        runCatching { ReversePodcastController.resetAndCancel() }
         runCatching { OemMemoryOptimizer.restoreAllToStockSync(appCtx) }
             .onFailure { Logx.w(LogTags.SYS, "清理配置前恢复后台组件状态异常", it) }
         var freed = clearCache(appCtx)
@@ -140,6 +145,10 @@ object OemMaintenance {
     fun restoreKeyAndSystemFeatures(context: Context) {
         val appCtx = context.applicationContext
         val prefs = Prefs(appCtx)
+        runCatching { NightCruiseController.exitAndRestoreSync(appCtx, "restore-oem") }
+            .onFailure { Logx.w(LogTags.SYS, "复原极暗夜航背光默认状态失败", it) }
+        runCatching { ReversePodcastController.resetAndCancel() }
+        runCatching { OfficialMediaBridge.updateClusterLyric(ClusterLyricOverlay.INACTIVE) }
         runCatching { OemMemoryOptimizer.restoreAllToStockSync(appCtx) }
             .onFailure { Logx.w(LogTags.SYS, "复原原厂后台组件默认启用状态失败", it) }
         runCatching {

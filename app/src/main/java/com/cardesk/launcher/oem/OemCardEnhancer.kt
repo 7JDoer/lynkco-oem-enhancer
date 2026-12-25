@@ -43,6 +43,7 @@ import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MediaAppLauncher
 import com.cardesk.launcher.core.media.MediaSources
 import com.cardesk.launcher.core.media.MusicController
+import com.cardesk.launcher.core.media.ReversePodcastController
 import com.cardesk.launcher.core.update.AppUpdate
 import com.cardesk.launcher.oem.widgets.NeonDualStageModel
 import com.cardesk.launcher.oem.widgets.OemDualStagePrimaryView
@@ -51,6 +52,7 @@ import com.cardesk.launcher.oem.widgets.OemGlassPalette
 import com.cardesk.launcher.oem.widgets.OemThemeConfig
 import com.cardesk.launcher.ui.OemKeyRegistry
 import com.cardesk.launcher.ui.dialogs.DialogSheet
+import com.cardesk.launcher.ui.dialogs.DriveModeDialog
 import com.cardesk.launcher.ui.dialogs.HarmanAudioDialog
 import com.cardesk.launcher.ui.dialogs.WindowOffAlertDialog
 import com.cardesk.launcher.ui.embed.HostTaskMigration
@@ -93,6 +95,7 @@ object OemCardEnhancer {
 
     private const val TAG_VEHICLE_PAGE_OVERLAY = "cardesk_oem_vehicle_detail_page"
     private const val TAG_HARMAN_AUDIO_OVERLAY = "cardesk_oem_harman_audio_dialog"
+    private const val TAG_DRIVE_MODE_OVERLAY = "cardesk_oem_drive_mode_dialog"
     private const val TAG_WINDOW_OFF_ALERT_OVERLAY = "cardesk_oem_window_off_alert_dialog"
     private const val LYNK_DASHCAM_PKG = "cn.anc.aonicardv.lingke"
     private const val LYNK_DASHCAM_ACTIVITY = "cn.anc.aonicardv.module.ui.StartActivity"
@@ -111,6 +114,7 @@ object OemCardEnhancer {
     private var activeSecondaryStageRef: WeakReference<OemDualStageSecondaryView>? = null
     private var activeVehiclePageRef: WeakReference<VehiclePage>? = null
     private var activeHarmanDialogRef: WeakReference<HarmanAudioDialog>? = null
+    private var activeDriveModeDialogRef: WeakReference<DriveModeDialog>? = null
 
     private val windowOffAlertTracker = WindowOffAlert.Tracker()
     private var activeWindowAlertRef: WeakReference<WindowOffAlertDialog>? = null
@@ -162,6 +166,10 @@ object OemCardEnhancer {
         backendContext?.let { appCtx ->
             runCatching { syncWindowOffAlert(appCtx, info) }
                 .onFailure { Log.w(TAG, "syncWindowOffAlert failed", it) }
+            runCatching { ReversePodcastController.onVehicleSnapshot(appCtx, info) }
+                .onFailure { Log.w(TAG, "ReversePodcastController.onVehicleSnapshot failed", it) }
+            runCatching { NightCruiseController.onVehicleSnapshot(appCtx, info) }
+                .onFailure { Log.w(TAG, "NightCruiseController.onVehicleSnapshot failed", it) }
         }
         if (!HomeForeground.isForeground) return
         val activity = launcherActivityRef?.get() ?: return
@@ -480,6 +488,7 @@ object OemCardEnhancer {
             sceneMountAttempt = 0
             runCatching { closeVehicleDetail() }
             runCatching { closeHarmanAudioDrawer() }
+            runCatching { closeDriveModeDrawer() }
             if (!activeWindowAlertUsesWm) {
                 runCatching { closeWindowOffAlert() }
             }
@@ -511,10 +520,12 @@ object OemCardEnhancer {
         }
     }
 
-    /** 一键卸载或重启前在主线程撤掉画中画，避免残留虚拟屏窗口。 */
+    /** 一键卸载或重启前在主线程撤掉画中画与夜航覆盖层，避免残留窗口或锁低背光。 */
     @JvmStatic
     fun releaseOverlaysForUninstall() {
         mainHandler.post {
+            runCatching { NightCruiseController.exit(backendContext, "oem_uninstall") }
+            runCatching { ReversePodcastController.resetAndCancel() }
             runCatching { activePipRef?.get()?.release("oem_uninstall") }
         }
     }
@@ -528,12 +539,16 @@ object OemCardEnhancer {
     @JvmStatic
     fun prepareForSelfUpdate() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCatching { NightCruiseController.exit(backendContext, "oem_self_update") }
+            runCatching { ReversePodcastController.resetAndCancel() }
             runCatching { activePipRef?.get()?.release("oem_self_update") }
             activePipRef = null
         } else {
             val latch = CountDownLatch(1)
             mainHandler.post {
                 try {
+                    runCatching { NightCruiseController.exit(backendContext, "oem_self_update") }
+                    runCatching { ReversePodcastController.resetAndCancel() }
                     runCatching { activePipRef?.get()?.release("oem_self_update") }
                     activePipRef = null
                 } finally {
@@ -784,6 +799,7 @@ object OemCardEnhancer {
                 onOpenNeonSettings = { openEnhancedSettings(activity) },
                 onOpenMonitorModal = { openVehicleDetail(activity) },
                 onOpenHarmanDrawer = { openHarmanAudioDrawer(activity) },
+                onOpenDriveModeDrawer = { openDriveModeDrawer(activity) },
             )
             addMethod.invoke(cell0, primaryView, 0, 0, lp0, true)
         }
@@ -1064,6 +1080,7 @@ object OemCardEnhancer {
         runCatching {
             val prefs = Prefs(appCtx)
             VehicleController.init(appCtx, prefs)
+            NightCruiseController.recoverSavedBacklightIfStranded(appCtx)
             VehicleSignalSampler.onSnapshotUpdated = { info ->
                 mainHandler.post { pushVehicleInfoIfChanged(info) }
             }
@@ -1459,6 +1476,10 @@ object OemCardEnhancer {
                     closeVehicleDetail()
                     openEnhancedSettings(activity, OemSettingsActivity.DIALOG_DIAGNOSTICS)
                 }
+                onOpenNightCruise = {
+                    closeVehicleDetail()
+                    NightCruiseController.enter(activity, activity)
+                }
             }
             val info = VehicleSignalSampler.snapshot() ?: VehicleSignalSampler.ensureSnapshot()
             page.bind(info)
@@ -1527,6 +1548,44 @@ object OemCardEnhancer {
             (dialog.parent as? ViewGroup)?.removeView(dialog)
         }
         activeHarmanDialogRef = null
+    }
+
+    @JvmStatic
+    fun openDriveModeDrawer(ctx: Context) {
+        val activity = (ctx as? Activity) ?: launcherActivityRef?.get() ?: return
+        if (activity.isFinishing || activity.isDestroyed) return
+        val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+        val existing = activeDriveModeDialogRef?.get()
+        if (existing != null && existing.isAttachedToWindow && existing.parent === content) return
+        closeDriveModeDrawer()
+
+        runCatching {
+            val dialog = DriveModeDialog(activity).apply {
+                tag = TAG_DRIVE_MODE_OVERLAY
+                onClose = { closeDriveModeDrawer() }
+            }
+            content.addView(
+                dialog,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            dialog.post { runCatching { dialog.requestFocus() } }
+            activeDriveModeDialogRef = WeakReference(dialog)
+        }.onFailure {
+            Log.e(TAG, "openDriveModeDrawer failed", it)
+            Toast.makeText(ctx, "打开驾驶模式面板失败", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @JvmStatic
+    fun closeDriveModeDrawer() {
+        val dialog = activeDriveModeDialogRef?.get()
+        if (dialog != null) {
+            (dialog.parent as? ViewGroup)?.removeView(dialog)
+        }
+        activeDriveModeDialogRef = null
     }
 
     private fun openLynkDashcam(ctx: Context) {

@@ -69,6 +69,7 @@ class OemDualStagePrimaryView(
     private val onOpenNeonSettings: () -> Unit,
     private val onOpenMonitorModal: () -> Unit,
     private val onOpenHarmanDrawer: () -> Unit = {},
+    private val onOpenDriveModeDrawer: () -> Unit = {},
 ) : FrameLayout(context),
     MusicController.Listener,
     MusicController.ActionStateListener,
@@ -610,18 +611,28 @@ class OemDualStagePrimaryView(
         }
 
         driveModeDotView = View(context)
-        driveModeTv = oemText(context, "舒适模式", 20f, bold = true).apply {
+        driveModeTv = oemText(context, "舒适模式", 18.5f, bold = true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         driveModeWrap = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            visibility = View.INVISIBLE
+            setPadding(oemDpInt(context, 14), 0, oemDpInt(context, 16), 0)
+            isClickable = true
+            isFocusable = true
+            oemAttachTactilePress(this)
+            setOnTouchListener { v, ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                false
+            }
+            setOnClickListener { onOpenDriveModeDrawer() }
             addView(driveModeDotView, LinearLayout.LayoutParams(oemDpInt(context, 6), oemDpInt(context, 6)))
             addView(driveModeTv, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = oemDpInt(context, 8) })
         }
-        vehicleTopRow.addView(driveModeWrap, LinearLayout.LayoutParams(-2, -2))
+        vehicleTopRow.addView(driveModeWrap, LinearLayout.LayoutParams(-2, oemDpInt(context, 42)))
         vehicleTopRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
 
         val weatherWrap = LinearLayout(context).apply {
@@ -935,6 +946,7 @@ class OemDualStagePrimaryView(
         playActiveLaserBar.background = oemPillBg(p.accent, oemDp(context, 99))
 
         // 车况微中枢配色
+        driveModeWrap.background = oemCardBg(context, 0xFF121722.toInt(), 0x1AFFFFFF, oemDp(context, 999))
         driveModeTv.setTextColor(p.textMain)
         tempValueTv.setTextColor(p.textMain)
         weatherSkyTv.setTextColor(p.textSub)
@@ -1265,16 +1277,19 @@ class OemDualStagePrimaryView(
         val p = OemGlassPalette.NIGHT
         val spd = info.speedKmh.coerceAtLeast(0)
 
-        // 1) 左上驾驶模式（与右上气温天气平衡对称）+ 右上气温与天气
+        // 1) 左上驾驶模式胶囊（可点击打开驾驶模式与个性化调校抽屉；与右上气温天气平衡对称）+ 右上气温与天气
         val modeHeader = NeonDualStageModel.formatDriveModeHeader(info.driveModeRaw, info.driveModeLabel)
         if (modeHeader != null) {
             driveModeTv.text = modeHeader
+            driveModeTv.setTextColor(p.textMain)
             val isSport = NeonDualStageModel.isSportDriveMode(info.driveModeRaw, info.driveModeLabel)
             driveModeDotView.background = oemPillBg(if (isSport) p.warm else p.accent, oemDp(context, 99))
-            driveModeWrap.visibility = View.VISIBLE
         } else {
-            driveModeWrap.visibility = View.INVISIBLE
+            driveModeTv.text = "驾驶模式"
+            driveModeTv.setTextColor(p.textSub)
+            driveModeDotView.background = oemPillBg(p.accent, oemDp(context, 99))
         }
+        driveModeWrap.visibility = View.VISIBLE
         renderWeatherHeader(info)
 
         // 3) 四轮胎压无红框微提示 + 轮位局部微光

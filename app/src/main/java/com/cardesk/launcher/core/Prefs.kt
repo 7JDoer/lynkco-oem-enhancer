@@ -1663,11 +1663,49 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_WECARFLOW_BT_FOCUS_TAINTED, true)
         set(v) = sp.edit().putBoolean(KEY_WECARFLOW_BT_FOCUS_TAINTED, v).apply()
 
+    /**
+     * 挂 `R` 档倒车时「播客自动暂停 + 回 `D` 档稳定 1.5s 自动续播」开关（默认开启 `true`）：
+     * 仅对正在播放的播客/有声长音频生效；听音乐歌曲或进 `R` 档前已手动暂停的音频绝不误触。
+     */
+    var reversePodcastAutoPauseEnabled: Boolean
+        get() = sp.getBoolean(KEY_REVERSE_PODCAST_AUTOPAUSE_ENABLED, true)
+        set(v) = sp.edit().putBoolean(KEY_REVERSE_PODCAST_AUTOPAUSE_ENABLED, v).apply()
+
+    /**
+     * 全液晶仪表盘「实时滚动歌词」投射开关（默认开启 `true`）：
+     * 播放音乐歌曲且命中时间轴歌词时，仅在歌词换行事件点将当前句投射至仪表主行、副行显示 `歌名 - 歌手`；
+     * 播客或无歌词曲目保持标准标题与节目名，绝不在仪表追加「剩余 xx 分钟」。
+     */
+    var clusterLyricProjectionEnabled: Boolean
+        get() = sp.getBoolean(KEY_CLUSTER_LYRIC_PROJECTION_ENABLED, true)
+        set(v) = sp.edit().putBoolean(KEY_CLUSTER_LYRIC_PROJECTION_ENABLED, v).apply()
+
+    /**
+     * 极暗夜航模式进入前保存的硬件背光原始值（`-1` = 当前无挂起恢复值）。
+     * 采用 `commit()` 同步落盘，确保异常断电或进程重启后下次冷启动也能 100% 恢复原背光。
+     */
+    var nightCruiseSavedBacklight: Int
+        get() = intValue(KEY_NIGHT_CRUISE_SAVED_BACKLIGHT, -1)
+        set(v) {
+            sp.edit().putInt(KEY_NIGHT_CRUISE_SAVED_BACKLIGHT, v).commit()
+        }
+
+    /** 极暗夜航模式进入前保存的 Android 系统屏幕亮度原始值（`-1` = 无挂起恢复值）。 */
+    var nightCruiseSavedSysBrightness: Int
+        get() = intValue(KEY_NIGHT_CRUISE_SAVED_SYS_BRIGHTNESS, -1)
+        set(v) {
+            sp.edit().putInt(KEY_NIGHT_CRUISE_SAVED_SYS_BRIGHTNESS, v).commit()
+        }
+
     companion object {
         const val KEY_WINDOW_OFF_ALERT_ENABLED = "vehicle_window_off_alert_enabled"
         const val KEY_BT_PHONE_MIC_PREFERRED = "bt_phone_mic_preferred_v1"
         const val KEY_BT_HFP_MUTED_MACS = "bt_hfp_muted_macs_v1"
         const val KEY_WECARFLOW_BT_FOCUS_TAINTED = "wecarflow_bt_focus_tainted_v1"
+        const val KEY_REVERSE_PODCAST_AUTOPAUSE_ENABLED = "reverse_podcast_autopause_enabled_v1"
+        const val KEY_CLUSTER_LYRIC_PROJECTION_ENABLED = "cluster_lyric_projection_enabled_v1"
+        const val KEY_NIGHT_CRUISE_SAVED_BACKLIGHT = "night_cruise_saved_hw_backlight_v1"
+        const val KEY_NIGHT_CRUISE_SAVED_SYS_BRIGHTNESS = "night_cruise_saved_sys_brightness_v1"
         /** 引擎 = 新版（V2，感知色空间 + 二阶限速）。 */
         const val ENGINE_V2 = 0
 

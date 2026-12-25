@@ -273,6 +273,34 @@ object OfficialMediaBridge {
     @Volatile
     private var actionState = ActionState.EMPTY
 
+    /** 仪表盘实时滚动歌词覆盖快照（仅歌曲播放且命中有效时间轴行时激活；播客恒为 INACTIVE）。 */
+    @Volatile
+    private var clusterLyricOverlay: ClusterLyricOverlay = ClusterLyricOverlay.INACTIVE
+
+    private fun isClusterLyricActiveFor(s: Sample, ov: ClusterLyricOverlay): Boolean =
+        ov.active && s.available && s.playing && s.source == ov.sourcePkg && ov.primaryLine.isNotEmpty()
+
+    private fun effectiveTitle(s: Sample): String {
+        val ov = clusterLyricOverlay
+        return if (isClusterLyricActiveFor(s, ov)) ov.primaryLine else s.title
+    }
+
+    private fun effectiveArtist(s: Sample): String {
+        val ov = clusterLyricOverlay
+        return if (isClusterLyricActiveFor(s, ov)) ov.secondaryLine.ifEmpty { s.artist } else s.artist
+    }
+
+    /**
+     * 更新全液晶仪表盘实时歌词覆盖行（幂等：内容未变时 0 开销直接返回，仅换行事件触发一次异步同步）。
+     */
+    fun updateClusterLyric(overlay: ClusterLyricOverlay) {
+        if (overlay == clusterLyricOverlay) return
+        clusterLyricOverlay = overlay
+        if (running) {
+            worker.execute { publish(sample) }
+        }
+    }
+
     /**
      * **会话**来源的采样（桥有两个来源了）。
      *
@@ -436,6 +464,7 @@ object OfficialMediaBridge {
         sample = Sample.EMPTY
         sessionSample = Sample.EMPTY
         broadcastSample = Sample.EMPTY
+        clusterLyricOverlay = ClusterLyricOverlay.INACTIVE
         artworkCache.clear()
         launchIntentCache.clear()
         sessionUpdateSeq++
@@ -800,6 +829,7 @@ object OfficialMediaBridge {
         },
         "source" to sample.source,
         "title" to sample.title,
+        "clusterLyricActive" to clusterLyricOverlay.active,
         // 封面（仪表有没有图）—— 真车排障第一眼要看的就是这两行。
         "artwork" to sample.artwork.take(96),
         "artworkSource" to artworkSourceOf(),
@@ -1167,9 +1197,11 @@ object OfficialMediaBridge {
                     StockBluetoothGuard.markWecarflowTainted(context, "acquire:${next.source}")
                 }
             }
-            // 指纹里**必须含封面**：封面是异步到手的（先有歌名，几百毫秒后图才下载完），
-            // 不含封面的话 `trackChanged` 一直是 false，那张图永远推不出去。
-            val track = next.source + "\n" + next.title + "\n" + next.artist + "\n" +
+            // 指纹里**必须含封面**与当前对仪表生效的主/副行文本（歌曲滚动歌词换行时触发平滑更新，
+            // 同时 `next.artwork` 与 `next.songKey` 保持原曲不变，确保仪表专辑封面零重绘、零闪烁）。
+            val displayTitle = effectiveTitle(next)
+            val displayArtist = effectiveArtist(next)
+            val track = next.source + "\n" + displayTitle + "\n" + displayArtist + "\n" +
                 next.duration + "\n" + next.artwork
             val trackChanged = track != lastTrack
             if (trackChanged) {
@@ -1278,8 +1310,8 @@ object OfficialMediaBridge {
             }
         }
         return when (method.name) {
-            "getTitle" -> s.title
-            "getArtist" -> s.artist
+            "getTitle" -> effectiveTitle(s)
+            "getArtist" -> effectiveArtist(s)
             "getAlbum" -> s.album
             "getDuration" -> s.duration
             "getPlayingItemPositionInQueue" -> 0
@@ -1494,8 +1526,8 @@ object OfficialMediaBridge {
                             reply?.writeInt(0)
                         }
                     }
-                    2 -> reply?.writeString(s.title)
-                    3 -> reply?.writeString(s.artist)
+                    2 -> reply?.writeString(effectiveTitle(s))
+                    3 -> reply?.writeString(effectiveArtist(s))
                     4 -> reply?.writeString(s.album)
                     5, 6, 12, 14, 24, 25, 26 -> reply?.writeString("")
                     7 -> reply?.writeLong(s.duration)

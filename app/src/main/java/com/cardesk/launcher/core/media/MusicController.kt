@@ -893,6 +893,7 @@ class MusicController private constructor() {
             val p = com.cardesk.launcher.core.Prefs(app)
             prefs = p
             lyricTimeOffsetMs = p.lyricTimeOffsetMs.toLong()
+            clusterLyricEnabledCache = p.clusterLyricProjectionEnabled
         }
         restoreLastSongState()
         MusicSessionTracker.get().addListener(trackerListener)
@@ -942,6 +943,7 @@ class MusicController private constructor() {
         track?.let { persistTrack(it, force = true) }
         started = false
         tickerRunning = false
+        syncClusterLyricOverlay(forceInactive = true)
         Logx.i(LogTags.MEDIA, "媒体总控停止", "title" to (track?.title ?: ""))
         main.removeCallbacksAndMessages(null)
         MusicSessionTracker.get().removeListener(trackerListener)
@@ -1074,6 +1076,7 @@ class MusicController private constructor() {
             }
             // 元数据变了 → 立刻落盘
             persistTrack(t, force = changed)
+            syncClusterLyricOverlay()
             if (changed) {
                 // 换歌 → 收藏态复位成「不知道」。
                 //
@@ -1127,6 +1130,9 @@ class MusicController private constructor() {
             if (playStateFlipped || nowMs - lastPositionPushAt >= POSITION_PUSH_MS) {
                 lastPositionPushAt = nowMs
                 listeners.forEach { it.onMediaChanged(track) }
+            }
+            if (playStateFlipped) {
+                syncClusterLyricOverlay()
             }
             // 进度同样要落盘；刚进入播放态时强制同步一次记忆音源槽位
             persistTrack(track ?: return, force = playStateFlipped && playing)
@@ -1571,6 +1577,7 @@ class MusicController private constructor() {
         listeners.forEach {
             it.onLyricChanged(if (keep.keepLyric) lyric else null, lyricIndex, lyricWipe)
         }
+        syncClusterLyricOverlay()
     }
 
     /**
@@ -1766,6 +1773,7 @@ class MusicController private constructor() {
             )
             lyricState = LYRIC_NONE
             listeners.forEach { it.onLyricChanged(null, -1, 0f) }
+            syncClusterLyricOverlay()
             return
         }
         // 2.5) 播客 / 有声书 / 长音频（≥ 15 分钟或命中期数/播客栏目特征，无播放器内嵌歌词）：
@@ -1777,6 +1785,7 @@ class MusicController private constructor() {
             )
             lyricState = LYRIC_PODCAST
             listeners.forEach { it.onLyricChanged(null, -1, 0f) }
+            syncClusterLyricOverlay()
             return
         }
         // 3) 在线竞速（QQ / 网易 / 酷狗并行）
@@ -1921,6 +1930,7 @@ class MusicController private constructor() {
         lastFallbackState = ""
         lyricState = LYRIC_LOADING
         listeners.forEach { it.onLyricChanged(null, -1, 0f) }
+        syncClusterLyricOverlay()
         val gen = ++lyricLoadingGeneration
         main.postDelayed({
             if (gen != lyricLoadingGeneration) return@postDelayed
@@ -1992,6 +2002,36 @@ class MusicController private constructor() {
             "key" to key, "cooldownMs" to LYRIC_FAIL_COOLDOWN_MS,
         )
         listeners.forEach { it.onLyricChanged(null, -1, 0f) }
+        syncClusterLyricOverlay()
+    }
+
+    @Volatile
+    private var clusterLyricEnabledCache: Boolean = true
+
+    /** 设置页切换「仪表盘实时滚动歌词投射」开关后即时生效（关闭时立即还原仪表歌名与歌手）。 */
+    fun setClusterLyricProjectionEnabled(enabled: Boolean) {
+        clusterLyricEnabledCache = enabled
+        prefs?.clusterLyricProjectionEnabled = enabled
+        syncClusterLyricOverlay(forceInactive = !enabled)
+    }
+
+    private fun syncClusterLyricOverlay(
+        displayOverride: LyricTimeline? = null,
+        indexOverride: Int = lyricIndex,
+        forceInactive: Boolean = false,
+    ) {
+        if (forceInactive || !started) {
+            OfficialMediaBridge.updateClusterLyric(ClusterLyricOverlay.INACTIVE)
+            return
+        }
+        val tl = displayOverride ?: lyric
+        val overlay = ClusterLyricProjection.evaluate(
+            enabled = clusterLyricEnabledCache,
+            track = track,
+            timeline = tl,
+            lyricIndex = indexOverride,
+        )
+        OfficialMediaBridge.updateClusterLyric(overlay)
     }
 
     /** 用户手动微调的歌词时间偏移（毫秒，正值 = 歌词提前；BUG-20261205-01）。 */
@@ -2025,6 +2065,7 @@ class MusicController private constructor() {
                     val single = LyricTimeline(listOf(LyricLine(0L, liveOnly)))
                     lyricLiveText = liveOnly
                     listeners.forEach { it.onLyricChanged(single, 0, 0f) }
+                    syncClusterLyricOverlay(displayOverride = single, indexOverride = 0)
                 }
                 return
             }
@@ -2033,6 +2074,7 @@ class MusicController private constructor() {
                     lastFallbackLiveLine = ""
                     lastFallbackState = lyricState
                     listeners.forEach { it.onLyricChanged(null, -1, 0f) }
+                    syncClusterLyricOverlay()
                 }
             }
             return
@@ -2091,6 +2133,9 @@ class MusicController private constructor() {
                 timeline.withLineText(index, live)
             } else {
                 timeline
+            }
+            if (indexChanged || liveChanged) {
+                syncClusterLyricOverlay(displayOverride = display, indexOverride = index)
             }
             listeners.forEach { it.onLyricChanged(display, index, wipe) }
         }
@@ -2234,6 +2279,7 @@ class MusicController private constructor() {
                     broadcastTrack = updated
                     listeners.forEach { it.onMediaChanged(track) }
                     recomputeLyric()
+                    syncClusterLyricOverlay()
                 }
             }
         }
@@ -2516,6 +2562,7 @@ class MusicController private constructor() {
                 broadcastTrack = updated
                 listeners.forEach { it.onMediaChanged(track) }
                 recomputeLyric()
+                syncClusterLyricOverlay()
             }
             return
         }
@@ -3313,6 +3360,48 @@ class MusicController private constructor() {
      * 乐观 UI 由 [MusicSessionTracker] 内部统一处理，这里**不再**重复加一层。
      */
     fun setPlaying(desired: Boolean): Boolean = MusicSessionTracker.get().setPlaying(desired)
+
+    /**
+     * 供系统级智能联动（如倒车播客自动暂停 / 回 `D` 档自动续播）幂等控制播放态：
+     * - 蓝牙音源：暂停前登记主动暂停意图防止误触发 850ms 抢断自愈，恢复前确保蓝牙焦点就绪；
+     * - 标准会话音源：走 [setPlaying] 绝对语义控制；
+     * - QQ 车机无会话纯广播曲目：兜底走 [sendQqControl] 下发 `play / pause`。
+     */
+    fun setPlayingFromAutomation(desired: Boolean, reason: String): Boolean {
+        val ctx = context
+        val cur = track
+        if (cur?.pkg == "com.android.bluetooth") {
+            if (!desired) {
+                StockBluetoothGuard.noteIntentionalBluetoothPause()
+            } else if (ctx != null) {
+                val tracker = MusicSessionTracker.get()
+                StockBluetoothGuard.ensureReadyForBluetooth(
+                    context = ctx,
+                    reason = reason,
+                    bluetoothAlreadyPlaying = tracker.isBluetoothActivelyPlaying(),
+                    wecarflowActivelyPlaying = tracker.isPackageActivelyPlaying(StockBluetoothGuard.WECARFLOW_PKG),
+                )
+            }
+        }
+        val tracker = MusicSessionTracker.get()
+        if (tracker.boundController() != null) {
+            return tracker.setPlaying(desired)
+        }
+        val curBt = broadcastTrack
+        if (ctx != null && curBt != null && isQqProcessRunning(ctx, System.currentTimeMillis(), force = true)) {
+            if (curBt.playing == desired) return false
+            val sent = sendQqControl(if (desired) "play" else "pause")
+            if (sent) {
+                anchorBroadcastPosition(liveBroadcastTrack()?.positionMs ?: curBt.positionMs)
+                broadcastTrack = curBt.copy(playing = desired)
+                listeners.forEach { it.onMediaChanged(track) }
+                recomputeLyric()
+                syncClusterLyricOverlay()
+            }
+            return sent
+        }
+        return tracker.setPlaying(desired)
+    }
 
     fun next() = MusicSessionTracker.get().next()
     fun previous() = MusicSessionTracker.get().previous()
