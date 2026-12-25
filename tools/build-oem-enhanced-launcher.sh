@@ -22,6 +22,7 @@ export ANDROID_HOME="${ANDROID_HOME:-$TOOLCHAIN/sdk}"
 export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$ROOT_DIR/.gradle-home}"
 GRADLE="${CARDESK_GRADLE:-$TOOLCHAIN/gradle-8.7/bin/gradle}"
 BUILD_TOOLS="$TOOLCHAIN/sdk/build-tools/34.0.0"
+export PATH="$TOOLCHAIN/bin:$BUILD_TOOLS:$PATH"
 
 TARGET="e03"
 OEM_APK_ARG=""
@@ -243,6 +244,9 @@ extra_perms = [
     "android.permission.REBOOT",
     "android.permission.INJECT_EVENTS",
     "android.permission.SET_APPOP",
+    "android.permission.FORCE_STOP_PACKAGES",
+    "android.permission.GET_TASKS",
+    "android.permission.REAL_GET_TASKS",
 ]
 
 app_el = root.find("application")

@@ -1651,10 +1651,23 @@ class Prefs(context: Context) {
             .putString(KEY_BT_HFP_MUTED_MACS, v.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(","))
             .apply()
 
+    /**
+     * E03 原车 `com.tencent.wecarflow` 蓝牙焦点污染标记（默认 true，首次升级即自检保护）：
+     * - 当车机三方播放器（如 QQ 音乐）接管原车 MediaCenter 焦点时，`wecarflow` 收到 `onMediaCenterFocusChanged`
+     *   会将其 `APP_SP.xml` 中的 `CUR_FOCUS_MEDIA_COMP_NAME` 覆写为空串 `""`；
+     * - 此后（含次日点火重启）只要 `wecarflow` 主进程在后台启动，其 `BTMusicManager` 判定 `isBtExternal == false`
+     *   会在手机蓝牙刚起播 3~7ms 内反向发送 AVRCP PAUSE 掐断播放；
+     * - 标记为 true 时，切回蓝牙或冷启动处于蓝牙槽位时静默清理后台非活跃的 `wecarflow` 主进程；蓝牙稳定连续播放后自动清零。
+     */
+    var wecarflowBtFocusTainted: Boolean
+        get() = sp.getBoolean(KEY_WECARFLOW_BT_FOCUS_TAINTED, true)
+        set(v) = sp.edit().putBoolean(KEY_WECARFLOW_BT_FOCUS_TAINTED, v).apply()
+
     companion object {
         const val KEY_WINDOW_OFF_ALERT_ENABLED = "vehicle_window_off_alert_enabled"
         const val KEY_BT_PHONE_MIC_PREFERRED = "bt_phone_mic_preferred_v1"
         const val KEY_BT_HFP_MUTED_MACS = "bt_hfp_muted_macs_v1"
+        const val KEY_WECARFLOW_BT_FOCUS_TAINTED = "wecarflow_bt_focus_tainted_v1"
         /** 引擎 = 新版（V2，感知色空间 + 二阶限速）。 */
         const val ENGINE_V2 = 0
 

@@ -525,10 +525,24 @@ object OfficialMediaBridge {
     fun noteSelfBridgedFocus(pkg: String?) {
         val p = pkg?.trim().orEmpty()
         if (p.isEmpty() || !MediaBridgePolicy.isSelfBridged(p)) return
+        StockBluetoothGuard.markWecarflowTainted(context, "self-bridged:$p")
         if (selfBridgedFocusOwner != p) {
             selfBridgedFocusOwner = p
             Logx.i(LogTags.MEDIA, "OEM 媒体桥：记录自桥接音源已持有原车焦点", "owner" to p)
         }
+    }
+
+    /** 切回蓝牙/外部只转报音源时，清理此前三方在线播放器的焦点持有标记与广播残留。 */
+    fun clearClaimForRelaySource(reason: String) {
+        clearSelfBridgedFocus(reason)
+        controlTarget = ""
+        broadcastSample = Sample.EMPTY
+        if (claimTarget.isNotEmpty() || playClaimed) {
+            Logx.i(LogTags.MEDIA, "OEM 媒体桥：切回外部只转报音源，释放三方 claim 目标", "prevClaim" to claimTarget, "reason" to reason)
+            claimTarget = ""
+            playClaimed = false
+        }
+        applySample()
     }
 
     /** 清除自桥接三方播放器的焦点持有标记（会话销毁或切去其它可桥接音源时调用）。 */
@@ -1067,6 +1081,7 @@ object OfficialMediaBridge {
             runCatching { invoke("updateCurrentSourceType", token, ONLINE) }
             playClaimed = true
             claimTarget = target
+            StockBluetoothGuard.markWecarflowTainted(context, "claim:$target")
         }
         Logx.i(
             LogTags.MEDIA,
@@ -1149,6 +1164,7 @@ object OfficialMediaBridge {
                     playClaimed = true
                     claimTarget = next.source
                     invoke("updateCurrentSourceType", token, ONLINE)
+                    StockBluetoothGuard.markWecarflowTainted(context, "acquire:${next.source}")
                 }
             }
             // 指纹里**必须含封面**：封面是异步到手的（先有歌名，几百毫秒后图才下载完），
@@ -1396,6 +1412,9 @@ object OfficialMediaBridge {
             Logx.i(LogTags.MEDIA, "OEM 媒体桥：焦点被其他音源接管", "owner" to owner)
             claimTarget = ""
             playClaimed = false
+            if (owner != StockBluetoothGuard.WECARFLOW_PKG) {
+                StockBluetoothGuard.markWecarflowTainted(context, "focus:$owner")
+            }
             if (MediaBridgePolicy.isSelfBridged(owner)) {
                 noteSelfBridgedFocus(owner)
             }

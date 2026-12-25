@@ -547,6 +547,24 @@ class MusicSessionTracker private constructor() {
                     }
                     updateState(state)
                     touch()
+                    if (MediaBridgePolicy.isBluetoothSource(pkg)) {
+                        if (!wasPlaying && st == PlaybackState.STATE_PLAYING) {
+                            StockBluetoothGuard.onBluetoothPlayStarted(appContext)
+                        } else if (wasPlaying && (st == PlaybackState.STATE_PAUSED || st == PlaybackState.STATE_STOPPED)) {
+                            val btPreferred = runCatching {
+                                appContext?.let { Prefs(it).musicSource == MediaSources.BLUETOOTH_ID } ?: false
+                            }.getOrDefault(false)
+                            StockBluetoothGuard.onBluetoothPausedAfterPlay(
+                                context = appContext,
+                                controller = controller,
+                                userPauseRequested = userPauseRequested,
+                                bluetoothPreferred = btPreferred,
+                                wecarflowActivelyPlaying = isPackageActivelyPlaying(StockBluetoothGuard.WECARFLOW_PKG),
+                            )
+                        }
+                    } else if (wasPlaying && (st == PlaybackState.STATE_PAUSED || st == PlaybackState.STATE_STOPPED)) {
+                        runCatching { onNonBluetoothPlaybackStopped?.invoke(pkg) }
+                    }
                     if (!wasPlaying &&
                         st == PlaybackState.STATE_PLAYING &&
                         !SessionChooser.isMediaCenter(pkg) &&
@@ -1097,6 +1115,22 @@ class MusicSessionTracker private constructor() {
     fun hasActiveSessionFor(pkg: String): Boolean =
         records.values.any { it.pkg == pkg }
 
+    /** 指定包名当前是否存在处于 PLAYING/BUFFERING 的活跃会话。 */
+    fun isPackageActivelyPlaying(pkg: String): Boolean =
+        records.values.any { rec ->
+            rec.pkg == pkg && TransportIntent.isObservedPlaying(rec.state?.state ?: rec.controller.playbackState?.state ?: PlaybackState.STATE_NONE)
+        }
+
+    /** 系统蓝牙媒体会话当前是否正在稳定播放（STATE_PLAYING）。 */
+    fun isBluetoothActivelyPlaying(): Boolean =
+        records.values.any { rec ->
+            MediaBridgePolicy.isBluetoothSource(rec.pkg) &&
+                (rec.state?.state ?: rec.controller.playbackState?.state) == PlaybackState.STATE_PLAYING
+        }
+
+    /** 非蓝牙音源停止播放时的回调（供 MusicController 在蓝牙待命槽位下自动补回 A2DP Sink 音频焦点）。 */
+    var onNonBluetoothPlaybackStopped: ((String) -> Unit)? = null
+
     /**
      * 多音源同时存活时，「后出声音源」主动开播后的抢占与礼让闭环：
      * 1. 若此前 `lockedPkg` 锁在另一路音源上，将锁定自动迁移至当前新起播的 [winnerPkg]；
@@ -1141,6 +1175,9 @@ class MusicSessionTracker private constructor() {
         val st = rec.state?.state ?: rec.controller.playbackState?.state
         if (st != PlaybackState.STATE_PLAYING && st != PlaybackState.STATE_BUFFERING) {
             rec.userPauseRequested = false
+            if (MediaBridgePolicy.isBluetoothSource(pkg)) {
+                runCatching { rec.controller.transportControls.prepare() }
+            }
             runCatching { rec.controller.transportControls.play() }
             Logx.i(LogTags.MEDIA, "音源切换恢复目标会话播放", "pkg" to pkg, "prevState" to (st ?: -1))
         }
@@ -4195,6 +4232,9 @@ class MusicSessionTracker private constructor() {
      */
     private fun pauseTransport(c: MediaController) {
         val pkg = c.packageName
+        if (MediaBridgePolicy.isBluetoothSource(pkg)) {
+            StockBluetoothGuard.noteIntentionalBluetoothPause()
+        }
         if (MediaButtonTransport.shouldDispatchMediaButton(
                 pkg, MediaButtonTransport.canMediaButtons(controllerFlags(c)),
             )

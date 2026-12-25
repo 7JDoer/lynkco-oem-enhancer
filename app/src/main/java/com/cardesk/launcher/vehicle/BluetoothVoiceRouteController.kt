@@ -287,7 +287,7 @@ object BluetoothVoiceRouteController {
         val prioOk = setHfpAutoConnect(hfp, device, enabled = false)
         var scoDisconnected = false
         var hfpDisconnected = false
-        if (state == BluetoothProfile.STATE_CONNECTED || state == BluetoothProfile.STATE_CONNECTING) {
+        if (state == BluetoothProfile.STATE_CONNECTED) {
             scoDisconnected = invokeDeviceBool(hfp, "disconnectAudio", device)
             hfpDisconnected = invokeDeviceBool(hfp, "disconnect", device)
         }

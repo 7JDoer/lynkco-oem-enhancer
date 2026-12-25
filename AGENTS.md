@@ -2,7 +2,7 @@
 
 本项目为 **领克 03 · E03（`e03_high_arm64`，Android 10 / API 29，固件 `512` · `20.01.01.233740.240512`，`1920×1080 @ 240dpi`）专属分支**，基于 [Bigcaibird/lynkco-oem-enhancer](https://github.com/Bigcaibird/lynkco-oem-enhancer) 二次开发，对外应用名称为 **Neon**，包名保持 `ecarx.launcher3`（AOSP `platform` 证书签名覆盖原厂桌面）。
 
-当前架构基线：**`v2.2.1`（`versionCode = 4447`）纯夜固定双屏座舱架构**（已移除 820A 分支、日间模式、旧四屏与旧桌面 AppWidget 卡片、动态视频壁纸、后台 FFT 频谱、云端应用/插件中心、小咔 AI 联动及 `preview` 预览版通道）。
+当前架构基线：**`v2.2.1`（`versionCode = 4448`）纯夜固定双屏座舱架构**（已移除 820A 分支、日间模式、旧四屏与旧桌面 AppWidget 卡片、动态视频壁纸、后台 FFT 频谱、云端应用/插件中心、小咔 AI 联动及 `preview` 预览版通道；完整音源方案见 [docs/audio-source-scheme.md](docs/audio-source-scheme.md)）。
 
 ---
 
@@ -51,7 +51,8 @@ bash tools/pull_diag_logs.sh
    - 全车四门与前机盖走 `car_signal` + `PA_McuLog_Panic (0x21708302)` 事件流，后备箱走 `car_signal`，四窗与天窗走 `AdaptapiBody` / `OemWindowController`；
    - 室外温度优先采用联网实时气温与天气，地库无网时回落 `CarSignalManager.getAmbTIndcd() (0x7351..0x7353)` / `VHAL 0x21407351`（屏蔽恒返 `25.0°C` 的模拟 `0x11600703`）。
 5. **蓝牙路由与媒体联动**：
-   - 「蓝牙语音输入走手机」（`BluetoothVoiceRouteController`）仅控制 `HeadsetClient (profile=16)` 的连接与自动重连优先级，严禁触碰 `A2dpSink (11)` 与 `AvrcpController`，关闭开关时必须完整恢复 `PRIORITY_AUTO_CONNECT (1000)` 并主动重连车载 HFP；
+   - 「蓝牙语音输入走手机」（`BluetoothVoiceRouteController`）仅控制 `HeadsetClient (profile=16)` 的自动重连优先级并在 `STATE_CONNECTED` 时断开，严禁触碰 `A2dpSink (11)` 与 `AvrcpController`，关闭开关时必须完整恢复 `PRIORITY_AUTO_CONNECT (1000)` 并主动重连车载 HFP；
+   - 原车 `com.tencent.wecarflow` 在三方播放器抢占 MediaCenter 焦点后会清空 `CUR_FOCUS_MEDIA_COMP_NAME` 并在后台以 3ms 延迟反向掐断蓝牙播放，须通过 `StockBluetoothGuard` 在非前台/非活跃播放收音机或爱趣听时静默清理并配合 `prepare()` 恢复 `A2dpSinkStreamHandler` 音频焦点，切回蓝牙严禁拉起全屏原车多媒体界面；
    - 多行 LRC 命中时采用 `LyricTimeline.alignLiveIndex` 归一化对齐 + 单调前进锁，严禁用蓝牙单句篡改完整 LRC 行文本。
 6. **纯净删除与原厂 100% 还原铁律**：执行「恢复原厂桌面」时必须完整还原底栏 RRO、自动日夜策略、方控/系统栏与 `launcher.db.oem.bak`（若历史存在），卸载后车机与原厂状态 100% 一致。
 7. **敏感信息与开源合规**：`../diag-upload.secret`、`oem-apks/`、`dist/`、个人常去地址/电话及服务器公网 IP/私钥严禁入库；完整保留根目录 [LICENSE](LICENSE) 与 `Bigcaibird` 上游来源声明。

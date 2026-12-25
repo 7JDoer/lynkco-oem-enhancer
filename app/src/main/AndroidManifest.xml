@@ -76,6 +76,10 @@
     <uses-permission android:name="android.permission.STATUS_BAR_SERVICE" />
     <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.MODIFY_DAY_NIGHT_MODE" />
+    <!-- uid=1000 平台签名桌面：在原车多媒体（com.tencent.wecarflow）丢失焦点后静默清理其残留的 3ms 蓝牙抢断监听 -->
+    <uses-permission android:name="android.permission.FORCE_STOP_PACKAGES" />
+    <uses-permission android:name="android.permission.GET_TASKS" />
+    <uses-permission android:name="android.permission.REAL_GET_TASKS" />
 
     <application
         android:allowBackup="false"

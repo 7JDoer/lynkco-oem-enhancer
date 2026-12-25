@@ -10,7 +10,7 @@
 
 | Target ID | 车型 / 系统 | 正式版单通道 OTA 清单 | 状态 |
 |---|---|---|---|
-| `e03` | 领克 03 · E03（`512` · Android 10 / API 29） | `https://ota.jdoer.com/oem-enhancer/e03/latest.json` | ✅ 主力维护（**`v2.2.1 / 4447`** · 纯夜固定双屏架构） |
+| `e03` | 领克 03 · E03（`512` · Android 10 / API 29） | `https://ota.jdoer.com/oem-enhancer/e03/latest.json` | ✅ 主力维护（**`v2.2.1 / 4448`** · 纯夜固定双屏架构） |
 
 > 注：已彻底移除 820A 分支、`preview` 预览版通道及云端应用清单，统一收敛为 E03 单通道正式版 OTA。
 
