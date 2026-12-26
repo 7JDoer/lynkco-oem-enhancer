@@ -1697,6 +1697,62 @@ class Prefs(context: Context) {
             sp.edit().putInt(KEY_NIGHT_CRUISE_SAVED_SYS_BRIGHTNESS, v).commit()
         }
 
+    // ------------------------------------------------------------------ Neon Cloud · 云端驻车哨兵
+
+    /** 云端驻车哨兵总开关（默认关闭 `false`，用户开启或扫码配对后才激活云端上报）。 */
+    var parkingSentinelEnabled: Boolean
+        get() = sp.getBoolean(KEY_PARKING_SENTINEL_ENABLED, false)
+        set(v) = sp.edit().putBoolean(KEY_PARKING_SENTINEL_ENABLED, v).apply()
+
+    /** 单车随机云端标识（12 位小写字母数字，不含车架号 VIN 与车牌）。 */
+    var neonCloudVid: String
+        get() = stringValue(KEY_NEON_CLOUD_VID, "").trim()
+        set(v) = setStringValue(KEY_NEON_CLOUD_VID, v.trim())
+
+    /** 车机端上报专用 HMAC 签名密钥（仅保存在本机与服务端哈希校验）。 */
+    var neonCloudWriteSecret: String
+        get() = stringValue(KEY_NEON_CLOUD_WRITE_SECRET, "").trim()
+        set(v) = setStringValue(KEY_NEON_CLOUD_WRITE_SECRET, v.trim())
+
+    /** iPhone 小组件与寻车页只读访问令牌。 */
+    var neonCloudReadToken: String
+        get() = stringValue(KEY_NEON_CLOUD_READ_TOKEN, "").trim()
+        set(v) = setStringValue(KEY_NEON_CLOUD_READ_TOKEN, v.trim())
+
+    /** 车机屏幕扫码配对用推送配置令牌（供车主扫码后在手机端免打字绑定 Bark URL）。 */
+    var neonCloudConfigToken: String
+        get() = stringValue(KEY_NEON_CLOUD_CONFIG_TOKEN, "").trim()
+        set(v) = setStringValue(KEY_NEON_CLOUD_CONFIG_TOKEN, v.trim())
+
+    /** 当前随机密钥是否已在 `ota.jdoer.com` 完成注册配对。 */
+    var neonCloudPaired: Boolean
+        get() = sp.getBoolean(KEY_NEON_CLOUD_PAIRED, false)
+        set(v) = sp.edit().putBoolean(KEY_NEON_CLOUD_PAIRED, v).apply()
+
+    /** 云端是否已绑定 Bark / Webhook 推送通道（最近一次同步回显）。 */
+    var neonCloudPushBound: Boolean
+        get() = sp.getBoolean(KEY_NEON_CLOUD_PUSH_BOUND, false)
+        set(v) = sp.edit().putBoolean(KEY_NEON_CLOUD_PUSH_BOUND, v).apply()
+
+    /** 最近一次成功同步车况至云端的毫秒时间戳（0 = 尚未同步）。 */
+    var neonCloudLastSyncAtMs: Long
+        get() = sp.getLong(KEY_NEON_CLOUD_LAST_SYNC_AT, 0L)
+        set(v) = sp.edit().putLong(KEY_NEON_CLOUD_LAST_SYNC_AT, v).apply()
+
+    /** 同步清空本地全部云端驻车哨兵密钥与状态（供重置配对与一键恢复原厂桌面调用）。 */
+    fun clearNeonCloudState() {
+        sp.edit()
+            .remove(KEY_PARKING_SENTINEL_ENABLED)
+            .remove(KEY_NEON_CLOUD_VID)
+            .remove(KEY_NEON_CLOUD_WRITE_SECRET)
+            .remove(KEY_NEON_CLOUD_READ_TOKEN)
+            .remove(KEY_NEON_CLOUD_CONFIG_TOKEN)
+            .remove(KEY_NEON_CLOUD_PAIRED)
+            .remove(KEY_NEON_CLOUD_PUSH_BOUND)
+            .remove(KEY_NEON_CLOUD_LAST_SYNC_AT)
+            .commit()
+    }
+
     companion object {
         const val KEY_WINDOW_OFF_ALERT_ENABLED = "vehicle_window_off_alert_enabled"
         const val KEY_BT_PHONE_MIC_PREFERRED = "bt_phone_mic_preferred_v1"
@@ -1706,6 +1762,14 @@ class Prefs(context: Context) {
         const val KEY_CLUSTER_LYRIC_PROJECTION_ENABLED = "cluster_lyric_projection_enabled_v1"
         const val KEY_NIGHT_CRUISE_SAVED_BACKLIGHT = "night_cruise_saved_hw_backlight_v1"
         const val KEY_NIGHT_CRUISE_SAVED_SYS_BRIGHTNESS = "night_cruise_saved_sys_brightness_v1"
+        const val KEY_PARKING_SENTINEL_ENABLED = "neon_parking_sentinel_enabled_v1"
+        const val KEY_NEON_CLOUD_VID = "neon_cloud_vid_v1"
+        const val KEY_NEON_CLOUD_WRITE_SECRET = "neon_cloud_write_secret_v1"
+        const val KEY_NEON_CLOUD_READ_TOKEN = "neon_cloud_read_token_v1"
+        const val KEY_NEON_CLOUD_CONFIG_TOKEN = "neon_cloud_config_token_v1"
+        const val KEY_NEON_CLOUD_PAIRED = "neon_cloud_paired_v1"
+        const val KEY_NEON_CLOUD_PUSH_BOUND = "neon_cloud_push_bound_v1"
+        const val KEY_NEON_CLOUD_LAST_SYNC_AT = "neon_cloud_last_sync_at_v1"
         /** 引擎 = 新版（V2，感知色空间 + 二阶限速）。 */
         const val ENGINE_V2 = 0
 

@@ -97,6 +97,17 @@ object EcarxSignals {
     var onBodySignalChanged: (() -> Unit)? = null
 
     /**
+     * 全车中控锁止状态（`LockgCenStsLockSt` `0x21407273` / `29299`）翻转回调：
+     * 车外按遥控钥匙或触碰门把手锁车后，车机将在 `1~3s` 内进入 STR 休眠，
+     * 此回调供驻车哨兵在 `< 15ms` 内第一时间捕获 `locked = true` 并抢在休眠断网前瞬发终态快照。
+     */
+    @Volatile
+    var onCentralLockChanged: ((Boolean) -> Unit)? = null
+
+    @Volatile
+    private var lastNotifiedCentralLock: Boolean? = null
+
+    /**
      * 挡位信号变化回调（`car_signal` 通道的 [SIG_GEAR]）。
      *
      * 只在这个信号**真的变了**的时候触发，参数是归一化后的挡位字符
@@ -114,6 +125,13 @@ object EcarxSignals {
     const val SIG_HOOD = 29222
     const val SIG_TRUNK = 29268
     const val SIG_SUNROOF_POS = 557871695 // 0x2140724F SunRoofPosnSts (area=0x20000000, 0=全关, >0=开启/翘起)
+    const val SIG_DOOR_DRVR_LOCK_RE = 29204
+    const val SIG_DOOR_DRVR_LOCK = 29205
+    const val SIG_DOOR_PASS_LOCK_RE = 29208
+    const val SIG_DOOR_PASS_LOCK = 29209
+    const val SIG_LOCKG_CEN_STS = 29299 // 0x7273 LockgCenStsLockSt (LockSt2: 1=Opend, 2=Clsd, 3=Lockd, 4=Safe)
+    const val SIG_POSN_LAT_SATLT = 29628 // 0x73BC PosnLatInPosnFromSatlt
+    const val SIG_POSN_LGT_SATLT = 29629 // 0x73BD PosnLgtInPosnFromSatlt
     const val SIG_AMB_T_INDCD = 29521
     const val SIG_AMB_T_INDCD_QF = 29522
     const val SIG_AMB_T_INDCD_UNIT = 29523
@@ -127,11 +145,20 @@ object EcarxSignals {
     private const val VHAL_PROP_AMB_T_INDCD = 0x21407351
     private const val VHAL_PROP_AMB_T_INDCD_QF = 0x21407352
     private const val VHAL_PROP_AMB_T_INDCD_UNIT = 0x21407353
+    private const val VHAL_PROP_LOCKG_CEN_STS = 0x21407273
     private const val VHAL_AREA_CEM = 0x20000000
+
+    private val LOCK_SIGNAL_IDS = setOf(
+        SIG_LOCKG_CEN_STS,
+        SIG_DOOR_DRVR_LOCK, SIG_DOOR_PASS_LOCK,
+        SIG_DOOR_DRVR_LOCK_RE, SIG_DOOR_PASS_LOCK_RE,
+    )
 
     private val BODY_SIGNAL_IDS = setOf(
         SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
         SIG_HOOD, SIG_TRUNK, SIG_SUNROOF_POS,
+        SIG_LOCKG_CEN_STS, SIG_DOOR_DRVR_LOCK, SIG_DOOR_PASS_LOCK,
+        SIG_DOOR_DRVR_LOCK_RE, SIG_DOOR_PASS_LOCK_RE,
     )
 
     /** 电瓶电压信号 id = 29386（`car_signal` 通道，单位 V）。 */
@@ -602,7 +629,10 @@ object EcarxSignals {
                 ?: filterCls.getMethod("add", Integer.TYPE)
             for (id in intArrayOf(
                 SIG_DOOR_DRVR, SIG_DOOR_PASS, SIG_DOOR_DRVR_RE, SIG_DOOR_PASS_RE,
-                SIG_HOOD, SIG_TRUNK, SIG_SUNROOF_POS, SIG_AMB_T_INDCD, SIG_AMB_T_INDCD_QF,
+                SIG_HOOD, SIG_TRUNK, SIG_SUNROOF_POS,
+                SIG_LOCKG_CEN_STS, SIG_DOOR_DRVR_LOCK, SIG_DOOR_PASS_LOCK,
+                SIG_DOOR_DRVR_LOCK_RE, SIG_DOOR_PASS_LOCK_RE,
+                SIG_AMB_T_INDCD, SIG_AMB_T_INDCD_QF,
                 SIG_DST_TO_EMPTY, SIG_SCR_DST_TO_EMPTY,
                 SIG_FU_CNS_AVG, SIG_FU_CNS_AVG_UNIT,
                 SIG_BATTERY_VOLTAGE, SIG_GEAR, SIG_GEAR_INDCN, SIG_VOICE,
@@ -618,6 +648,9 @@ object EcarxSignals {
                 when (method.name) {
                     "onChangeEvent" -> {
                         val propId = extractEventPropertyId(args)
+                        if (propId == null || propId in LOCK_SIGNAL_IDS) {
+                            notifyCentralLockChangedFromCallback()
+                        }
                         if (propId == null || propId in BODY_SIGNAL_IDS) {
                             Logx.d(LogTags.SIGNAL, "car_signal 车身变化回调", "propId" to propId)
                             runCatching { onBodySignalChanged?.invoke() }
@@ -723,6 +756,80 @@ object EcarxSignals {
         lastGearSignal = null
         gearSignalSeen = false
         lastGearProbeAt = 0L
+        lastNotifiedCentralLock = null
+    }
+
+    /**
+     * 解码 E03 `ecarx.car.hardware.annotation.LockSt2` 枚举：
+     * - `3 (Lockd)` / `4 (Safe)` -> `true`（已上锁）
+     * - `1 (Opend)` / `2 (Clsd)` -> `false`（未上锁）
+     * - `0 (Undefd)` 或其它未知值 -> `null`（读不到，绝不误判）
+     */
+    fun decodeLockSt2(raw: Int?): Boolean? = when (raw) {
+        3, 4 -> true
+        1, 2 -> false
+        else -> null
+    }
+
+    private fun notifyCentralLockChangedFromCallback() {
+        val current = centralLocked() ?: return
+        if (current == lastNotifiedCentralLock) return
+        val prev = lastNotifiedCentralLock
+        lastNotifiedCentralLock = current
+        Logx.i(LogTags.SIGNAL, "全车中控锁状态变化", "from" to (prev?.toString() ?: "未知"), "locked" to current)
+        runCatching { onCentralLockChanged?.invoke(current) }
+    }
+
+    /**
+     * 读取全车中控锁止状态（`true` = 已上锁，`false` = 未上锁，`null` = 暂不可读）：
+     * 1. 优先读 `CarSignalManager.getLockgCenStsLockSt()`（SignalId `29299`）；
+     * 2. 次选读 VHAL `0x21407273`（`LockgCenStsLockSt`）；
+     * 3. 兜底聚合四门独立门锁 `getDoorDrvrLockSts / getDoorPassLockSts / getDoorDrvrLockReSts / getDoorPassLockReSts`。
+     */
+    fun centralLocked(): Boolean? {
+        val sm = signalManager
+        if (sm != null) {
+            val cenRaw = invokeNoArgInt(sm, "getLockgCenStsLockSt") ?: readInt(sm, SIG_LOCKG_CEN_STS)
+            decodeLockSt2(cenRaw)?.let { return it }
+        }
+        if (CarProperties.isAvailable()) {
+            for (area in intArrayOf(0, VHAL_AREA_CEM, PA_AREA_GLOBAL)) {
+                val vRaw = CarProperties.readInt(VHAL_PROP_LOCKG_CEN_STS, area)
+                decodeLockSt2(vRaw)?.let { return it }
+            }
+        }
+        if (sm != null) {
+            val doorGetters = arrayOf(
+                "getDoorDrvrLockSts" to SIG_DOOR_DRVR_LOCK,
+                "getDoorPassLockSts" to SIG_DOOR_PASS_LOCK,
+                "getDoorDrvrLockReSts" to SIG_DOOR_DRVR_LOCK_RE,
+                "getDoorPassLockReSts" to SIG_DOOR_PASS_LOCK_RE,
+            )
+            var validCount = 0
+            var anyUnlocked = false
+            for ((getter, sigId) in doorGetters) {
+                val raw = invokeNoArgInt(sm, getter) ?: readInt(sm, sigId)
+                val locked = decodeLockSt2(raw) ?: continue
+                validCount++
+                if (!locked) anyUnlocked = true
+            }
+            if (validCount > 0) {
+                return !anyUnlocked
+            }
+        }
+        return null
+    }
+
+    /**
+     * 读取车身总线卫星经纬度（`PosnLatInPosnFromSatlt` / `PosnLgtInPosnFromSatlt`，`WGS-84` 坐标系），作为高德与系统 GNSS 的三级兜底。
+     */
+    fun satellitePositionWgs84(): Pair<Double, Double>? {
+        val sm = signalManager
+        val rawLat = sm?.let { invokeNoArgInt(it, "getPosnLatInPosnFromSatlt") ?: readInt(it, SIG_POSN_LAT_SATLT) }
+            ?: if (CarProperties.isAvailable()) CarProperties.readInt(0x214073BC, 0) else null
+        val rawLon = sm?.let { invokeNoArgInt(it, "getPosnLgtInPosnFromSatlt") ?: readInt(it, SIG_POSN_LGT_SATLT) }
+            ?: if (CarProperties.isAvailable()) CarProperties.readInt(0x214073BD, 0) else null
+        return com.cardesk.launcher.core.cloud.Gcj02Converter.decodeBusIntCoord(rawLat, rawLon)
     }
 
     private var rangeFailNextTryAt = 0L

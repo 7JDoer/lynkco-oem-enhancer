@@ -17,6 +17,8 @@ import android.provider.Settings
 import com.cardesk.launcher.core.OemRecentsSuppressor
 import com.cardesk.launcher.core.Prefs
 import com.cardesk.launcher.core.SystemOps
+import com.cardesk.launcher.core.cloud.NeonCloudClient
+import com.cardesk.launcher.core.cloud.ParkingSentinelController
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.ClusterLyricOverlay
@@ -97,6 +99,9 @@ object OemMaintenance {
         runCatching { NightCruiseController.exitAndRestoreSync(appCtx, "clear-data") }
             .onFailure { Logx.w(LogTags.SYS, "清理配置前恢复极暗夜航背光异常", it) }
         runCatching { ReversePodcastController.resetAndCancel() }
+        runCatching { ParkingSentinelController.stopAndReset(appCtx) }
+        runCatching { NeonCloudClient.wipeCloudAndLocalSync(appCtx) }
+            .onFailure { Logx.w(LogTags.SYS, "清理配置前销毁云端驻车哨兵数据异常", it) }
         runCatching { OemMemoryOptimizer.restoreAllToStockSync(appCtx) }
             .onFailure { Logx.w(LogTags.SYS, "清理配置前恢复后台组件状态异常", it) }
         var freed = clearCache(appCtx)
@@ -149,6 +154,9 @@ object OemMaintenance {
         runCatching { NightCruiseController.exitAndRestoreSync(appCtx, "restore-oem") }
             .onFailure { Logx.w(LogTags.SYS, "复原极暗夜航背光默认状态失败", it) }
         runCatching { ReversePodcastController.resetAndCancel() }
+        runCatching { ParkingSentinelController.stopAndReset(appCtx) }
+        runCatching { NeonCloudClient.wipeCloudAndLocalSync(appCtx) }
+            .onFailure { Logx.w(LogTags.SYS, "复原原厂前销毁云端驻车哨兵数据失败", it) }
         runCatching { OfficialMediaBridge.updateClusterLyric(ClusterLyricOverlay.INACTIVE) }
         runCatching { OemDimClusterBridge.stop() }
         runCatching { OemMemoryOptimizer.restoreAllToStockSync(appCtx) }

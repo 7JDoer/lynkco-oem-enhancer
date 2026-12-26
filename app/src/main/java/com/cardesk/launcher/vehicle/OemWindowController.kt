@@ -57,6 +57,19 @@ object OemWindowController {
     private val main = Handler(Looper.getMainLooper())
     private val sunshadeFollowupGen = AtomicInteger(0)
 
+    /** 车窗/天窗电机最近一次动作后的预计带载窗口截止时刻（elapsedRealtime ms），供驻车哨兵避开 20A+ 电机瞬态压降。 */
+    @Volatile
+    private var windowMotorBusyUntilElapsedMs: Long = 0L
+
+    private const val WINDOW_MOTOR_SETTLE_WINDOW_MS = 6_000L
+
+    fun markWindowMotorActuated(nowElapsedMs: Long = android.os.SystemClock.elapsedRealtime()) {
+        windowMotorBusyUntilElapsedMs = nowElapsedMs + WINDOW_MOTOR_SETTLE_WINDOW_MS
+    }
+
+    fun isWindowMotorSettling(nowElapsedMs: Long = android.os.SystemClock.elapsedRealtime()): Boolean =
+        nowElapsedMs < windowMotorBusyUntilElapsedMs
+
     /** 与 [WINDOW_ZONES] 顺序一一对应的 Vfmisc 单窗百分比直控方法（FL / FR / RL / RR）。 */
     private val TARGET_APIS = arrayOf(
         "CB_Speech_TargetWinCtrlFrntLe",
@@ -83,6 +96,7 @@ object OemWindowController {
      * 设置四扇侧窗的开度百分比（不含天窗）。
      */
     fun setAllWindows(context: Context, percent: Int): Boolean {
+        markWindowMotorActuated()
         val p = percent.coerceIn(0, 100)
         Logx.event(
             LogTags.WINDOW,
@@ -102,6 +116,7 @@ object OemWindowController {
      * **一键全车关窗（四扇侧窗 + 天窗 + 天窗遮光板全关）**。
      */
     fun closeAllWindowsAndSunroof(@Suppress("UNUSED_PARAMETER") context: Context): Boolean {
+        markWindowMotorActuated()
         Logx.event(LogTags.WINDOW, "一键全关（四窗+天窗+遮光板）")
         if (writeCloseAllAndSunroof()) {
             Logx.i(LogTags.WINDOW, "四窗+天窗+遮光板全关下发成功")

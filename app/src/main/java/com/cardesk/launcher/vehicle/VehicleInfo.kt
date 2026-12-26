@@ -53,6 +53,8 @@ data class VehicleInfo(
     val doorsAllClosed: Boolean? = null,
     val hoodClosed: Boolean? = null,
     val trunkClosed: Boolean? = null,
+    /** 全车中控锁状态（`true` = 已上锁，`false` = 未上锁，`null` = 暂不可读）。 */
+    val centralLocked: Boolean? = null,
     /**
      * 四扇车窗是否**打开**（左前/右前/左后/右后）；真车读不到时为 null。
      *
@@ -142,6 +144,7 @@ data class VehicleInfo(
             doorsAllClosed == other.doorsAllClosed &&
             hoodClosed == other.hoodClosed &&
             trunkClosed == other.trunkClosed &&
+            centralLocked == other.centralLocked &&
             boolArraySame(windowsOpen, other.windowsOpen) &&
             windowsAllClosed == other.windowsAllClosed &&
             sunroofOpen == other.sunroofOpen &&
@@ -274,6 +277,7 @@ fun currentVehicleInfo(): VehicleInfo {
             sunroofOpen = gw.simSunroofOpen,
             hoodClosed = gw.simHoodClosed,
             trunkClosed = gw.simTrunkClosed,
+            centralLocked = false,
             driveModeLabel = driveModeRaw?.let { DriveMode.currentShortLabel(it) },
             driveModeRaw = driveModeRaw,
         )
@@ -400,6 +404,7 @@ fun currentVehicleInfo(): VehicleInfo {
                 doorsAllClosed = if (body.valid) body.allClosed else null,
                 hoodClosed = body.hood,
                 trunkClosed = body.trunk,
+                centralLocked = EcarxSignals.centralLocked(),
                 windowsOpen = windows.open,
                 windowsAllClosed = windows.allClosed,
                 sunroofOpen = WindowState.resolveSunroofOpen(gw, signalsReady),

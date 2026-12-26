@@ -1,10 +1,20 @@
 package com.cardesk.launcher.ui
 
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
 import com.cardesk.launcher.core.OemKeyProtocol
 import com.cardesk.launcher.core.Prefs
+import com.cardesk.launcher.core.cloud.NeonCloudClient
+import com.cardesk.launcher.core.cloud.ParkingSentinelController
+import com.cardesk.launcher.core.cloud.QrCodeMatrix
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MediaSources
@@ -16,6 +26,9 @@ import com.cardesk.launcher.vehicle.BluetoothVoiceRouteController
 import com.cardesk.launcher.vehicle.DriveMode
 import com.cardesk.launcher.vehicle.HarmanAudioController
 import com.cardesk.launcher.vehicle.VehicleController
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 音频与驾驶模块（`音源与驾驶`）：
@@ -247,6 +260,184 @@ internal fun SettingsOverlay.pageKeys() {
             OemCardEnhancer.dismissWindowOffAlert()
         }
     }
+
+    val uiHandler = Handler(Looper.getMainLooper())
+    val sentinelBox = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+    fun formatSyncTime(epochMs: Long): String {
+        if (epochMs <= 0L) return "尚未同步"
+        return runCatching {
+            SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date(epochMs))
+        }.getOrDefault("刚刚")
+    }
+
+    fun renderSentinelPanel() {
+        sentinelBox.removeAllViews()
+        if (!prefs.parkingSentinelEnabled) {
+            sentinelBox.visibility = View.GONE
+            return
+        }
+        sentinelBox.visibility = View.VISIBLE
+        val creds = NeonCloudClient.ensureCredentials(prefs)
+        val qrUrl = NeonCloudClient.buildPairingQrUrl(prefs)
+        val qrMatrix = QrCodeMatrix.encode(qrUrl)
+
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = settingsSurfaceBg(glassPal.softBg, glassPal.border, styleRowRadius())
+            setPadding(22, 18, 22, 18)
+        }
+
+        val qrView = object : View(context) {
+            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF8FAFC.toInt() }
+            private val darkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF080B0F.toInt() }
+            private val bgRect = RectF()
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                bgRect.set(0f, 0f, w, h)
+                canvas.drawRoundRect(bgRect, 14f, 14f, bgPaint)
+                val m = qrMatrix ?: return
+                val quiet = 3
+                val totalModules = m.size + quiet * 2
+                val cell = minOf(w, h) / totalModules.toFloat()
+                val ox = (w - cell * totalModules) * 0.5f + quiet * cell
+                val oy = (h - cell * totalModules) * 0.5f + quiet * cell
+                for (r in 0 until m.size) {
+                    val top = oy + r * cell
+                    val bot = top + cell + 0.35f
+                    for (c in 0 until m.size) {
+                        if (m.get(r, c)) {
+                            val left = ox + c * cell
+                            canvas.drawRect(left, top, left + cell + 0.35f, bot, darkPaint)
+                        }
+                    }
+                }
+            }
+        }
+        card.addView(qrView, LinearLayout.LayoutParams(196, 196).also { it.rightMargin = 22 })
+
+        val rightCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val titleLine = Ui.text(
+            context,
+            "iPhone 相机扫码配对 · 寻车与桌面小组件",
+            SettingsOverlay.ROW_TITLE,
+            glassPal.textMain,
+            bold = true,
+        )
+        rightCol.addView(titleLine, LinearLayout.LayoutParams(-1, -2))
+
+        val statusView = Ui.text(
+            context,
+            buildString {
+                append("车辆标识：").append(creds.vid)
+                append("  ·  ")
+                append(if (prefs.neonCloudPushBound) "已绑定 Bark 强提醒" else if (prefs.neonCloudPaired) "云端已就绪（待手机扫码填 Bark）" else "正在注册云端配对…")
+                append("  ·  最近同步：").append(formatSyncTime(prefs.neonCloudLastSyncAtMs))
+            },
+            SettingsOverlay.ROW_SUB,
+            if (prefs.neonCloudPushBound) glassPal.accent else glassPal.textSub,
+        )
+        rightCol.addView(statusView, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 6 })
+
+        val guideView = Ui.text(
+            context,
+            "扫码在 iPhone 打开控制台：1) 粘贴 Bark 地址开启未关窗 / 离车 3 分钟未锁门 / <11.8V 亏电 / 胎压异常强提醒；2) 一键复制黑曜石桌面小组件脚本与高德步行寻车。",
+            SettingsOverlay.ROW_SUB,
+            glassPal.textMuted,
+        )
+        rightCol.addView(guideView, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 6 })
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        fun makeActionPill(label: String, tint: Int, onClick: (TextView) -> Unit): TextView {
+            val pill = pillTag(label, tint).apply {
+                isClickable = true
+                setPadding(20, 0, 20, 0)
+                oemAttachTactilePress(this) { glassPal.uiStyle }
+            }
+            pill.setOnClickListener { onClick(pill) }
+            return pill
+        }
+
+        val syncBtn = makeActionPill("立即同步", glassPal.accent) { btn ->
+            btn.text = "同步中…"
+            ParkingSentinelController.syncManualNowAsync(context, uiHandler) { ok, msg ->
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                renderSentinelPanel()
+                if (!ok) btn.text = "立即同步"
+            }
+        }
+        btnRow.addView(syncBtn, LinearLayout.LayoutParams(-2, SettingsOverlay.PILL_TAG_H).also { it.rightMargin = 12 })
+
+        val pushTestBtn = makeActionPill("测试推送", glassPal.accent) { btn ->
+            btn.text = "发送中…"
+            Thread({
+                val (ok, msg) = NeonCloudClient.sendTestPushSync(prefs)
+                uiHandler.post {
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    renderSentinelPanel()
+                    if (!ok) btn.text = "测试推送"
+                }
+            }, "neon-cloud-test-push").apply { isDaemon = true }.start()
+        }
+        btnRow.addView(pushTestBtn, LinearLayout.LayoutParams(-2, SettingsOverlay.PILL_TAG_H).also { it.rightMargin = 12 })
+
+        val refreshBtn = makeActionPill("刷新状态", glassPal.textSub) { btn ->
+            btn.text = "查询中…"
+            Thread({
+                val st = NeonCloudClient.fetchCloudStatusSync(prefs)
+                uiHandler.post {
+                    Toast.makeText(context, st.message, Toast.LENGTH_SHORT).show()
+                    renderSentinelPanel()
+                }
+            }, "neon-cloud-status").apply { isDaemon = true }.start()
+        }
+        btnRow.addView(refreshBtn, LinearLayout.LayoutParams(-2, SettingsOverlay.PILL_TAG_H).also { it.rightMargin = 12 })
+
+        val resetBtn = makeActionPill("重置密钥并清除云端", glassPal.danger) { btn ->
+            btn.text = "清理中…"
+            Thread({
+                NeonCloudClient.wipeCloudAndLocalSync(context)
+                prefs.parkingSentinelEnabled = true
+                NeonCloudClient.ensureCredentials(prefs)
+                NeonCloudClient.ensurePairedSync(prefs)
+                uiHandler.post {
+                    Toast.makeText(context, "已清除旧云端记录并生成全新配对二维码", Toast.LENGTH_SHORT).show()
+                    renderSentinelPanel()
+                }
+            }, "neon-cloud-rotate").apply { isDaemon = true }.start()
+        }
+        btnRow.addView(resetBtn, LinearLayout.LayoutParams(-2, SettingsOverlay.PILL_TAG_H))
+
+        rightCol.addView(btnRow, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 14 })
+        card.addView(rightCol, LinearLayout.LayoutParams(0, -2, 1f))
+        sentinelBox.addView(card, LinearLayout.LayoutParams(-1, -2).also { it.topMargin = 6; it.bottomMargin = 12 })
+    }
+
+    switchRow(
+        "云端驻车哨兵与 iPhone 强提醒",
+        prefs.parkingSentinelEnabled,
+        "熄火离车瞬时上报终态车况快照；未关窗（含天窗）、门盖未关严、离车 3 分钟未锁门、胎压异常或 12V 电瓶 < 11.8V 秒推 iPhone 强提醒，配套桌面小组件与步行寻车",
+        height = SettingsOverlay.KEY_SWITCH_ROW_H,
+    ) { on ->
+        val from = prefs.parkingSentinelEnabled
+        prefs.parkingSentinelEnabled = on
+        logSetting(Prefs.KEY_PARKING_SENTINEL_ENABLED, "云端驻车哨兵与 iPhone 强提醒", from, on, LogTags.SETTING)
+        ParkingSentinelController.onSettingChanged(context, on, uiHandler)
+        renderSentinelPanel()
+        if (on) {
+            uiHandler.postDelayed({ renderSentinelPanel() }, 1_800L)
+        }
+    }
+    hostCol.addView(sentinelBox, LinearLayout.LayoutParams(-1, -2))
+    renderSentinelPanel()
 }
 
 private fun SettingsOverlay.keySlot(

@@ -38,6 +38,7 @@ import com.cardesk.launcher.core.WallpaperCarousel
 import com.cardesk.launcher.core.Wallpapers
 import com.cardesk.launcher.core.WindowOffAlert
 import com.cardesk.launcher.core.car3d.Car3dAssets
+import com.cardesk.launcher.core.cloud.ParkingSentinelController
 import com.cardesk.launcher.core.log.LogTags
 import com.cardesk.launcher.core.log.Logx
 import com.cardesk.launcher.core.media.MediaAppLauncher
@@ -171,6 +172,8 @@ object OemCardEnhancer {
                 .onFailure { Log.w(TAG, "ReversePodcastController.onVehicleSnapshot failed", it) }
             runCatching { NightCruiseController.onVehicleSnapshot(appCtx, info) }
                 .onFailure { Log.w(TAG, "NightCruiseController.onVehicleSnapshot failed", it) }
+            runCatching { ParkingSentinelController.onVehicleSnapshot(appCtx, info) }
+                .onFailure { Log.w(TAG, "ParkingSentinelController.onVehicleSnapshot failed", it) }
         }
         if (!HomeForeground.isForeground) return
         val activity = launcherActivityRef?.get() ?: return
@@ -527,6 +530,7 @@ object OemCardEnhancer {
         mainHandler.post {
             runCatching { NightCruiseController.exit(backendContext, "oem_uninstall") }
             runCatching { ReversePodcastController.resetAndCancel() }
+            runCatching { ParkingSentinelController.stopAndReset(backendContext) }
             runCatching { activePipRef?.get()?.release("oem_uninstall") }
         }
     }
@@ -1161,6 +1165,10 @@ object OemCardEnhancer {
                             sourceId = prefs.defaultMusicSource,
                         )
                     }.onFailure { Logx.w(LogTags.MEDIA, "启动后唤起媒体 App 失败", it) }
+                }
+                if (prefs.parkingSentinelEnabled) {
+                    runCatching { ParkingSentinelController.start(appCtx) }
+                        .onFailure { Logx.w(LogTags.SYS, "云端驻车哨兵启动失败", it) }
                 }
                 ensureNotificationListenerEnabled(appCtx)
                 refreshDockOverlayState(appCtx)

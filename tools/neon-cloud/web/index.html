@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="领克 03">
+<meta name="theme-color" content="#080B0F">
+<title>LYNK &amp; CO 03 · Neon 驻车哨兵</title>
+<style>
+  :root {
+    --bg: #080B0F;
+    --card: #0E131A;
+    --card-soft: #131A24;
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #F1F5F9;
+    --sub: #94A3B8;
+    --muted: #64748B;
+    --neon: #34D399;
+    --neon-bg: rgba(52, 211, 153, 0.12);
+    --amber: #FBBF24;
+    --amber-bg: rgba(251, 191, 36, 0.13);
+    --danger: #FB7185;
+    --danger-bg: rgba(251, 113, 133, 0.14);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    padding: calc(env(safe-area-inset-top, 16px) + 14px) 16px calc(env(safe-area-inset-bottom, 20px) + 24px);
+    background: radial-gradient(120% 60% at 50% 0%, rgba(52, 211, 153, 0.09) 0%, rgba(8, 11, 15, 0) 60%), var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 460px; margin: 0 auto; }
+  .card {
+    background: linear-gradient(180deg, rgba(20, 27, 37, 0.92) 0%, rgba(12, 17, 24, 0.96) 100%);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 18px;
+    margin-bottom: 14px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  }
+  .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .brand { font-size: 13px; font-weight: 700; letter-spacing: 1.4px; color: var(--sub); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 600; padding: 5px 11px; border-radius: 999px;
+    background: var(--neon-bg); color: var(--neon); border: 1px solid rgba(52, 211, 153, 0.28);
+  }
+  .badge.warn { background: var(--amber-bg); color: var(--amber); border-color: rgba(251, 191, 36, 0.3); }
+  .badge.danger { background: var(--danger-bg); color: var(--danger); border-color: rgba(251, 113, 133, 0.35); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+  .hero-main { margin-top: 14px; display: flex; justify-content: space-between; align-items: baseline; }
+  .car-title { font-size: 22px; font-weight: 700; letter-spacing: 0.3px; }
+  .sync-time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .alert-banner {
+    margin-top: 12px; padding: 10px 12px; border-radius: 12px;
+    background: var(--danger-bg); border: 1px solid rgba(251, 113, 133, 0.32);
+    color: #FECDD3; font-size: 13px; line-height: 1.45; display: none;
+  }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+  .metric-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 15px;
+  }
+  .m-label { font-size: 12px; color: var(--sub); margin-bottom: 6px; }
+  .m-val { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.4px; }
+  .m-unit { font-size: 14px; font-weight: 500; color: var(--sub); margin-left: 3px; }
+  .m-sub { font-size: 12px; color: var(--muted); margin-top: 5px; font-variant-numeric: tabular-nums; }
+  .tire-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+  .tire-cell {
+    background: var(--card-soft); border: 1px solid rgba(255,255,255,0.05);
+    border-radius: 12px; padding: 10px 12px; display: flex; justify-content: space-between; align-items: center;
+  }
+  .t-pos { font-size: 12px; color: var(--sub); }
+  .t-val { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .section-title { font-size: 13px; font-weight: 600; color: var(--sub); display: flex; justify-content: space-between; align-items: center; }
+  .nav-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  .btn {
+    appearance: none; border: 1px solid rgba(52, 211, 153, 0.32); background: var(--neon-bg);
+    color: var(--neon); font-size: 14px; font-weight: 600; padding: 12px 14px;
+    border-radius: 13px; cursor: pointer; text-align: center; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: transform 0.12s ease, opacity 0.12s ease;
+  }
+  .btn:active { transform: scale(0.97); opacity: 0.85; }
+  .btn.secondary {
+    background: var(--card-soft); color: var(--text); border-color: var(--border);
+  }
+  .btn.full { width: 100%; margin-top: 10px; }
+  .input {
+    width: 100%; margin-top: 10px; padding: 11px 13px; border-radius: 12px;
+    border: 1px solid var(--border); background: #070A0E; color: var(--text);
+    font-size: 13px; outline: none;
+  }
+  .input:focus { border-color: var(--neon); }
+  .hint { font-size: 12px; color: var(--muted); line-height: 1.5; margin-top: 8px; }
+  .toast {
+    position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%);
+    background: rgba(15, 23, 32, 0.96); border: 1px solid rgba(52, 211, 153, 0.4);
+    color: var(--text); padding: 10px 18px; border-radius: 999px; font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.5); display: none; z-index: 99; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="hero-top">
+      <span class="brand">LYNK &amp; CO 03 · NEON</span>
+      <span id="securityBadge" class="badge"><span class="dot"></span><span id="securityText">连接中…</span></span>
+    </div>
+    <div class="hero-main">
+      <div class="car-title" id="areaTitle">驻车哨兵</div>
+      <div class="sync-time" id="syncTime">--</div>
+    </div>
+    <div id="alertBanner" class="alert-banner"></div>
+  </div>
+
+  <div class="grid-2">
+    <div class="metric-card">
+      <div class="m-label">剩余油量 · 续航</div>
+      <div class="m-val"><span id="fuelVal">--</span><span class="m-unit">L</span></div>
+      <div class="m-sub" id="rangeSub">表显续航 -- km</div>
+    </div>
+    <div class="metric-card">
+      <div class="m-label">12V 蓄电池</div>
+      <div class="m-val" id="battValWrap"><span id="battVal">--</span><span class="m-unit">V</span></div>
+      <div class="m-sub" id="battSub">静态电压检测</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">
+      <span>四轮胎压监测 (kPa)</span>
+      <span id="odoText" style="font-weight:400;color:var(--muted);font-size:12px;">总里程 -- km</span>
+    </div>
+    <div class="tire-grid">
+      <div class="tire-cell"><span class="t-pos">左前 FL</span><span class="t-val" id="t0">--</span></div>
+      <div class="tire-cell"><span class="t-pos">右前 FR</span><span class="t-val" id="t1">--</span></div>
+      <div class="tire-cell"><span class="t-pos">左后 RL</span><span class="t-val" id="t2">--</span></div>
+      <div class="tire-cell"><span class="t-pos">右后 RR</span><span class="t-val" id="t3">--</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">
+      <span>GPS 一键步行寻车</span>
+      <span id="coordSub" style="font-weight:400;color:var(--muted);font-size:12px;">GCJ-02 零偏移</span>
+    </div>
+    <div class="nav-btns">
+      <button class="btn" id="amapBtn" type="button">高德步行寻车 ↗</button>
+      <a class="btn secondary" id="appleMapBtn" href="#">Apple 地图 ↗</a>
+    </div>
+    <div class="hint" id="locHint">驻车熄火时自动捕获高德精准坐标（含驶入地下车库坡道入口位置）。</div>
+  </div>
+
+  <div class="card" id="pushConfigCard" style="display:none;">
+    <div class="section-title">
+      <span>iPhone 异常强提醒 (Bark)</span>
+      <span id="pushStatusTag" style="font-size:12px;color:var(--muted);">未绑定</span>
+    </div>
+    <input class="input" id="barkInput" type="url" placeholder="粘贴 Bark Key 或 https://api.day.app/你的Key">
+    <button class="btn full" id="saveBarkBtn" type="button">保存并发送测试强提醒</button>
+    <div class="hint">App Store 搜索安装免费开源应用 <b>Bark</b>，复制其中的推送地址粘贴到上方；未关窗、门盖虚掩、离车 3 分钟未锁门、胎压异常及 &lt;11.8V 亏电将秒推时效性强提醒。</div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">
+      <span>iOS 黑曜石桌面小组件 (Scriptable)</span>
+      <span style="font-size:12px;color:var(--neon);">免输密钥</span>
+    </div>
+    <button class="btn secondary full" id="copyWidgetBtn" type="button">一键复制已配好密钥的 Scriptable 脚本</button>
+    <div class="hint">安装免费应用 <b>Scriptable</b> → 右上角 <code>+</code> 新建脚本并粘贴 → 在 iPhone 桌面添加中号/小号 Scriptable 小组件并选中该脚本即可。</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function() {
+  const LS_KEY = "neon_e03_sentinel_creds_v1";
+  const hashParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(LS_KEY) || "{}"); } catch (_) {}
+
+  const vid = hashParams.get("v") || hashParams.get("vid") || saved.vid || "";
+  const rt = hashParams.get("r") || hashParams.get("rt") || saved.rt || "";
+  const ct = hashParams.get("c") || hashParams.get("ct") || saved.ct || "";
+
+  if (vid && rt) {
+    localStorage.setItem(LS_KEY, JSON.stringify({ vid, rt, ct }));
+  }
+
+  const toastEl = document.getElementById("toast");
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.style.display = "block";
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => { toastEl.style.display = "none"; }, 2600);
+  }
+
+  if (ct) {
+    document.getElementById("pushConfigCard").style.display = "block";
+  }
+
+  let currentLoc = null;
+
+  function relTime(sec) {
+    if (!sec) return "--";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - sec);
+    if (diff < 60) return "刚刚更新";
+    if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+    if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+    const d = new Date(sec * 1000);
+    return (d.getMonth() + 1) + "-" + String(d.getDate()).padStart(2, "0") + " " +
+      String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+
+  function renderSnapshot(data) {
+    const pushTag = document.getElementById("pushStatusTag");
+    if (data.pushConfigured) {
+      pushTag.textContent = "已激活 " + (data.pushChannel || "Bark");
+      pushTag.style.color = "var(--neon)";
+    } else {
+      pushTag.textContent = "待绑定";
+      pushTag.style.color = "var(--amber)";
+    }
+
+    const s = data.snapshot;
+    const badge = document.getElementById("securityBadge");
+    const secText = document.getElementById("securityText");
+    const banner = document.getElementById("alertBanner");
+
+    if (!s) {
+      badge.className = "badge warn";
+      secText.textContent = "等待车机首次上报";
+      document.getElementById("areaTitle").textContent = "领克 03 (" + vid + ")";
+      document.getElementById("syncTime").textContent = "可在车机设置点「立即同步」";
+      return;
+    }
+
+    document.getElementById("syncTime").textContent = relTime(s.capturedAt);
+    const loc = s.loc || null;
+    currentLoc = loc;
+    document.getElementById("areaTitle").textContent = (loc && loc.area) ? loc.area : "领克 03 驻车点";
+
+    const openItems = Array.isArray(s.openItems) ? s.openItems : [];
+    const anomalies = Array.isArray(s.anomalies) ? s.anomalies : [];
+
+    if (openItems.length > 0) {
+      badge.className = "badge danger";
+      secText.textContent = openItems[0] + (openItems.length > 1 ? " 等未关" : " 未关");
+    } else if (s.locked === false && s.stage === "UNLOCKED_TIMEOUT") {
+      badge.className = "badge danger";
+      secText.textContent = "离车未锁门";
+    } else if (s.locked === true) {
+      badge.className = "badge";
+      secText.textContent = "已锁车 · 门窗全关";
+    } else {
+      badge.className = "badge warn";
+      secText.textContent = s.windowsAllClosed === false ? "车窗未全闭" : "驻车待命";
+    }
+
+    if (anomalies.length > 0) {
+      banner.style.display = "block";
+      banner.innerHTML = anomalies.map(a => "⚠️ <b>" + a.title + "</b>：" + a.body).join("<br>");
+    } else {
+      banner.style.display = "none";
+    }
+
+    document.getElementById("fuelVal").textContent = (s.fuelLiters != null) ? Number(s.fuelLiters).toFixed(1) : "--";
+    const pctStr = (s.fuelPercent != null) ? " (" + s.fuelPercent + "%)" : "";
+    document.getElementById("rangeSub").textContent = "续航 " + (s.rangeKm != null ? s.rangeKm : "--") + " km" + pctStr;
+
+    const bv = s.batteryV;
+    const battWrap = document.getElementById("battValWrap");
+    document.getElementById("battVal").textContent = (bv != null) ? Number(bv).toFixed(2) : "--";
+    if (s.batteryState === "LOW" || (bv != null && bv < 11.8)) {
+      battWrap.style.color = "var(--danger)";
+      document.getElementById("battSub").textContent = "▲ 亏电预警 (< 11.8V)";
+      document.getElementById("battSub").style.color = "var(--danger)";
+    } else if (s.batteryState === "WARN" || (bv != null && bv < 12.2)) {
+      battWrap.style.color = "var(--amber)";
+      document.getElementById("battSub").textContent = "● 电压偏低关注";
+      document.getElementById("battSub").style.color = "var(--amber)";
+    } else {
+      battWrap.style.color = "var(--neon)";
+      document.getElementById("battSub").textContent = "● 静态电压健康";
+      document.getElementById("battSub").style.color = "var(--neon)";
+    }
+
+    const tires = Array.isArray(s.tiresKpa) ? s.tiresKpa : [null, null, null, null];
+    for (let i = 0; i < 4; i++) {
+      const el = document.getElementById("t" + i);
+      const p = tires[i];
+      el.textContent = (p != null) ? (p + " kPa") : "--";
+      el.style.color = (p != null && (p < 195 || p > 310)) ? "var(--danger)" : "var(--text)";
+    }
+
+    const odoParts = [];
+    if (s.odometerKm != null) odoParts.push("总里程 " + s.odometerKm + " km");
+    if (s.maintenanceKm != null) odoParts.push("距保养 " + s.maintenanceKm + " km");
+    if (s.ambientTempC != null) odoParts.push(s.ambientTempC + "°C");
+    document.getElementById("odoText").textContent = odoParts.join(" · ") || "实时车况";
+
+    const appleBtn = document.getElementById("appleMapBtn");
+    if (loc && loc.gcjLat && loc.gcjLon) {
+      document.getElementById("coordSub").textContent = loc.gcjLat.toFixed(5) + ", " + loc.gcjLon.toFixed(5);
+      appleBtn.href = "https://maps.apple.com/?daddr=" + loc.gcjLat + "," + loc.gcjLon + "&dirflg=w&q=%E9%A2%86%E5%85%8B03";
+    } else {
+      document.getElementById("coordSub").textContent = "暂无定位缓存";
+      appleBtn.href = "#";
+    }
+  }
+
+  async function loadLatest() {
+    if (!vid || !rt) {
+      document.getElementById("securityBadge").className = "badge warn";
+      document.getElementById("securityText").textContent = "请用相机扫描车机二维码";
+      return;
+    }
+    try {
+      const resp = await fetch("/api/v1/sentinel/latest?vid=" + encodeURIComponent(vid), {
+        headers: { "Authorization": "Bearer " + (ct || rt) }
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        document.getElementById("securityBadge").className = "badge danger";
+        document.getElementById("securityText").textContent = data.message || "加载失败";
+        return;
+      }
+      renderSnapshot(data);
+    } catch (e) {
+      document.getElementById("securityBadge").className = "badge warn";
+      document.getElementById("securityText").textContent = "网络离线";
+    }
+  }
+
+  document.getElementById("amapBtn").addEventListener("click", function() {
+    if (!currentLoc || !currentLoc.gcjLat) {
+      showToast("当前尚无可用驻车定位");
+      return;
+    }
+    const lat = currentLoc.gcjLat;
+    const lon = currentLoc.gcjLon;
+    const scheme = "iosamap://path?sourceApplication=NeonCloud&dlat=" + lat + "&dlon=" + lon + "&dname=%E9%A2%86%E5%85%8B03%E9%A9%BB%E8%BD%A6%E4%BD%8D%E7%BD%AE&dev=0&t=2";
+    const webFallback = "https://uri.amap.com/navigation?to=" + lon + "," + lat + ",%E9%A2%86%E5%85%8B03&mode=walk&coordinate=gaode&callnative=1";
+    const t0 = Date.now();
+    window.location.href = scheme;
+    setTimeout(function() {
+      if (Date.now() - t0 < 1800 && !document.hidden) {
+        window.location.href = webFallback;
+      }
+    }, 1200);
+  });
+
+  document.getElementById("saveBarkBtn").addEventListener("click", async function() {
+    const val = document.getElementById("barkInput").value.trim();
+    if (!val) {
+      showToast("请先粘贴 Bark 推送地址或 Key");
+      return;
+    }
+    const btn = this;
+    btn.textContent = "正在绑定并推送测试…";
+    try {
+      const resp = await fetch("/api/v1/sentinel/config-push", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + ct
+        },
+        body: JSON.stringify({ vid: vid, barkUrl: val, sendTest: true })
+      });
+      const data = await resp.json();
+      showToast(data.message || (data.ok ? "绑定成功" : "绑定失败"));
+      loadLatest();
+    } catch (e) {
+      showToast("网络请求失败");
+    } finally {
+      btn.textContent = "保存并发送测试强提醒";
+    }
+  });
+
+  function buildScriptableCode() {
+    const base = location.origin;
+    return `// Variables used by Scriptable.
+// icon-color: deep-gray; icon-glyph: car;
+// LYNK & CO 03 · Neon Obsidian Desktop Widget (Auto-paired)
+const BASE_URL = "${base}";
+const VID = "${vid}";
+const READ_TOKEN = "${rt}";
+
+const fm = FileManager.local();
+const cachePath = fm.joinPath(fm.documentsDirectory(), "neon_e03_" + VID + ".json");
+
+async function fetchState() {
+  try {
+    const req = new Request(BASE_URL + "/api/v1/sentinel/latest?vid=" + encodeURIComponent(VID));
+    req.headers = { "Authorization": "Bearer " + READ_TOKEN };
+    req.timeoutInterval = 6;
+    const res = await req.loadJSON();
+    if (res && res.ok && res.snapshot) {
+      fm.writeString(cachePath, JSON.stringify(res.snapshot));
+      return res.snapshot;
+    }
+  } catch (_) {}
+  if (fm.fileExists(cachePath)) {
+    try { return JSON.parse(fm.readString(cachePath)); } catch (_) {}
+  }
+  return null;
+}
+
+function relAge(sec) {
+  if (!sec) return "--";
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - sec);
+  if (d < 60) return "刚刚";
+  if (d < 3600) return Math.floor(d / 60) + "m 前";
+  if (d < 86400) return Math.floor(d / 3600) + "h 前";
+  return Math.floor(d / 86400) + "d 前";
+}
+
+const snap = await fetchState();
+const family = config.widgetFamily || "medium";
+const w = new ListWidget();
+const grad = new LinearGradient();
+grad.locations = [0, 1];
+grad.colors = [new Color("#0D131B"), new Color("#080B0F")];
+w.backgroundGradient = grad;
+w.url = BASE_URL + "/car/#v=" + VID + "&r=" + READ_TOKEN;
+w.setPadding(14, 16, 14, 16);
+
+const NEON = new Color("#34D399");
+const AMBER = new Color("#FBBF24");
+const CORAL = new Color("#FB7185");
+const TEXT = new Color("#F1F5F9");
+const SUB = new Color("#94A3B8");
+const MUTED = new Color("#64748B");
+
+const openItems = (snap && Array.isArray(snap.openItems)) ? snap.openItems : [];
+const unlckWarn = snap && snap.locked === false && snap.stage === "UNLOCKED_TIMEOUT";
+const statusOk = snap && openItems.length === 0 && !unlckWarn && snap.locked !== false;
+const statusColor = (!snap) ? AMBER : ((openItems.length > 0 || unlckWarn) ? CORAL : (snap.locked === true ? NEON : AMBER));
+const statusLabel = (!snap) ? "待同步" : (openItems.length > 0 ? ("▲ " + openItems[0] + "未关") : (unlckWarn ? "▲ 未锁门" : (snap.locked === true ? "● 已锁车·窗全关" : "● 驻车待命")));
+
+const top = w.addStack();
+top.layoutHorizontally();
+top.centerAlignContent();
+const brand = top.addText("LYNK & CO 03");
+brand.font = Font.boldSystemFont(11);
+brand.textColor = SUB;
+top.addSpacer();
+const pill = top.addText(statusLabel);
+pill.font = Font.semiboldSystemFont(11);
+pill.textColor = statusColor;
+
+w.addSpacer(10);
+
+if (family === "small") {
+  const fuelTxt = w.addText((snap && snap.fuelLiters != null ? Number(snap.fuelLiters).toFixed(1) : "--") + " L");
+  fuelTxt.font = Font.boldRoundedSystemFont(22);
+  fuelTxt.textColor = TEXT;
+  const sub1 = w.addText("续航 " + (snap && snap.rangeKm != null ? snap.rangeKm : "--") + " km");
+  sub1.font = Font.systemFont(11);
+  sub1.textColor = SUB;
+  w.addSpacer(6);
+  const bv = snap ? snap.batteryV : null;
+  const bTxt = w.addText("电瓶 " + (bv != null ? Number(bv).toFixed(2) + "V" : "--"));
+  bTxt.font = Font.semiboldSystemFont(12);
+  bTxt.textColor = (bv != null && bv < 11.8) ? CORAL : NEON;
+  w.addSpacer();
+  const foot = w.addText((snap && snap.loc && snap.loc.area ? snap.loc.area : "点击寻车") + " · " + relAge(snap ? snap.capturedAt : 0));
+  foot.font = Font.systemFont(10);
+  foot.textColor = MUTED;
+} else {
+  const mid = w.addStack();
+  mid.layoutHorizontally();
+
+  const c1 = mid.addStack();
+  c1.layoutVertically();
+  const l1 = c1.addText("剩余油量 · 续航");
+  l1.font = Font.systemFont(10); l1.textColor = SUB;
+  c1.addSpacer(3);
+  const v1 = c1.addText((snap && snap.fuelLiters != null ? Number(snap.fuelLiters).toFixed(1) : "--") + " L");
+  v1.font = Font.boldRoundedSystemFont(21); v1.textColor = TEXT;
+  const s1 = c1.addText((snap && snap.rangeKm != null ? snap.rangeKm : "--") + " km" + (snap && snap.fuelPercent != null ? " (" + snap.fuelPercent + "%)" : ""));
+  s1.font = Font.systemFont(11); s1.textColor = MUTED;
+
+  mid.addSpacer();
+
+  const c2 = mid.addStack();
+  c2.layoutVertically();
+  const l2 = c2.addText("12V 蓄电池");
+  l2.font = Font.systemFont(10); l2.textColor = SUB;
+  c2.addSpacer(3);
+  const bv = snap ? snap.batteryV : null;
+  const bCol = (bv != null && bv < 11.8) ? CORAL : ((bv != null && bv < 12.2) ? AMBER : NEON);
+  const v2 = c2.addText((bv != null ? Number(bv).toFixed(2) : "--") + " V");
+  v2.font = Font.boldRoundedSystemFont(21); v2.textColor = bCol;
+  const s2 = c2.addText((bv != null && bv < 11.8) ? "▲ 亏电预警" : "● 静态健康");
+  s2.font = Font.systemFont(11); s2.textColor = bCol;
+
+  mid.addSpacer();
+
+  const c3 = mid.addStack();
+  c3.layoutVertically();
+  const l3 = c3.addText("四轮胎压 kPa");
+  l3.font = Font.systemFont(10); l3.textColor = SUB;
+  c3.addSpacer(4);
+  const t = (snap && Array.isArray(snap.tiresKpa)) ? snap.tiresKpa : [null, null, null, null];
+  const r1 = c3.addText("FL " + (t[0] || "--") + "   FR " + (t[1] || "--"));
+  r1.font = Font.mediumMonospacedSystemFont(11); r1.textColor = TEXT;
+  c3.addSpacer(3);
+  const r2 = c3.addText("RL " + (t[2] || "--") + "   RR " + (t[3] || "--"));
+  r2.font = Font.mediumMonospacedSystemFont(11); r2.textColor = TEXT;
+
+  w.addSpacer();
+
+  const bot = w.addStack();
+  bot.layoutHorizontally();
+  bot.centerAlignContent();
+  const locStr = (snap && snap.loc && snap.loc.area) ? ("📍 " + snap.loc.area) : "📍 点击开启步行寻车";
+  const locTxt = bot.addText(locStr);
+  locTxt.font = Font.systemFont(11); locTxt.textColor = SUB;
+  bot.addSpacer();
+  const ageTxt = bot.addText("驻车 " + relAge(snap ? snap.capturedAt : 0) + "  寻车 ↗");
+  ageTxt.font = Font.semiboldSystemFont(11); ageTxt.textColor = NEON;
+}
+
+if (config.runsInWidget) {
+  Script.setWidget(w);
+} else {
+  await w.presentMedium();
+}
+Script.complete();`;
+  }
+
+  document.getElementById("copyWidgetBtn").addEventListener("click", async function() {
+    if (!vid || !rt) {
+      showToast("请先扫描车机配对二维码");
+      return;
+    }
+    const code = buildScriptableCode();
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast("已复制 Scriptable 小组件代码（已内嵌本车密钥）");
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = code;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      showToast("已复制 Scriptable 小组件代码");
+    }
+  });
+
+  loadLatest();
+})();
+</script>
+</body>
+</html>
