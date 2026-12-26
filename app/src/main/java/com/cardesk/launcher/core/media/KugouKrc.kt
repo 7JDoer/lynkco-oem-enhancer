@@ -160,7 +160,7 @@ object KugouKrc {
         if (parsed.isEmpty()) return emptyList()
         // KRC 的行本身就是按时间递增的，但**不假设** —— 排序后再做时间窗自检。
         val sorted = parsed.sortedBy { it.timeMs }
-        return applyWindowCheck(sorted)
+        return LyricContentCleaner.stripCreditsAndNotices(applyWindowCheck(sorted))
     }
 
     /**

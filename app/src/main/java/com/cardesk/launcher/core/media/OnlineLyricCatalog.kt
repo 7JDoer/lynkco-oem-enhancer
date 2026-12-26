@@ -243,6 +243,7 @@ object OnlineLyricCatalog {
                 // 换一份就等于换了个分段版式 —— 那是另一个改动，不该顺手做。
                 var fallback: Hit? = null
                 var fallbackTier: MatchTier? = null
+                var fallbackQuality = Int.MIN_VALUE
                 for (item in ordered) {
                     if (tried >= MAX_FETCH_TRY) break
                     if (System.currentTimeMillis() - fetchStart > FETCH_BUDGET_MS) {
@@ -257,23 +258,27 @@ object OnlineLyricCatalog {
                     perProvider[item.provider.name] = used + 1
                     tried++
                     val c = item.scored.candidate
-                    val lrc = try {
-                        item.provider.fetchLyric(c)
+                    val tagged = try {
+                        item.provider.fetchLyricTagged(c)
                     } catch (t: Throwable) {
                         logLyricProviderError("歌词渠道取词失败", item.provider.name, title, t)
                         null
                     }
-                    if (lrc == null || lrc.isEmpty) {
+                    val lrc = tagged?.first
+                    val actualProvider = tagged?.second ?: item.provider.name
+                    if (lrc == null || lrc.isEmpty || !LyricMatch.isUsableLyric(lrc.lines)) {
                         Logx.i(
-                            LogTags.MEDIA, "歌词渠道候选无歌词，换下一条",
-                            "provider" to item.provider.name, "gotTitle" to c.title,
+                            LogTags.MEDIA, "歌词渠道候选无可用歌词，换下一条",
+                            "provider" to actualProvider, "gotTitle" to c.title,
                             "gotArtist" to c.artist, "score" to item.scored.score,
                         )
                         continue
                     }
+                    val candQuality = LyricQualityEvaluator.qualityScore(lrc, durationMs)
                     Logx.i(
                         LogTags.MEDIA, "歌词渠道命中",
-                        "provider" to item.provider.name, "score" to item.scored.score,
+                        "provider" to actualProvider, "score" to item.scored.score,
+                        "quality" to candQuality,
                         // 层级（歌名 → 歌手 → 时长），越大越匹配
                         "tierTitle" to item.scored.tier.title,
                         "tierArtist" to item.scored.tier.artist,
@@ -285,36 +290,56 @@ object OnlineLyricCatalog {
                         "wordTiming" to lrc.hasWordTiming,
                     )
                     val hit = Hit(
-                        item.provider.name, c.title, c.artist, c.durationMs, lrc, item.scored.score,
+                        actualProvider, c.title, c.artist, c.durationMs, lrc, item.scored.score,
                     )
                     if (fallback == null) {
                         fallback = hit
                         fallbackTier = item.scored.tier
-                        if (lrc.hasWordTiming) {
+                        fallbackQuality = candQuality
+                        if (lrc.hasWordTiming && candQuality >= 10) {
                             main.post { deliver(hit) }
                             return@execute
                         }
                         continue
                     }
-                    // 已经有第一份了：只在**同一层级**（同一个版本）里补逐字，
-                    // 且只问**能给逐字**的渠道（别把请求浪费在给不出的渠道上）。
-                    if (item.scored.tier != fallbackTier) break
-                    if (!item.provider.canProvideWordTiming) continue
-                    if (!lrc.hasWordTiming) continue
-                    val merged = LyricTimeline(LyricWordTiming.mergeWords(fallback.lrc.lines, lrc.lines))
-                    if (!merged.hasWordTiming) continue
-                    Logx.i(
-                        LogTags.MEDIA, "歌词补上逐字时间",
-                        "baseProvider" to fallback.provider,
-                        "wordProvider" to item.provider.name,
-                        "wordLines" to merged.lines.count { it.words.isNotEmpty() },
-                    )
-                    val mergedHit = Hit(
-                        fallback.provider, fallback.title, fallback.artist, fallback.durationMs,
-                        merged, fallback.score,
-                    )
-                    main.post { deliver(mergedHit) }
-                    return@execute
+                    // 已经有第一份了：若第一份本身时间轴健康，仅在同一版本层级内补逐字或择优升级
+                    if (item.scored.tier != fallbackTier && fallbackQuality >= 0) break
+                    if (lrc.hasWordTiming && !fallback.lrc.hasWordTiming) {
+                        val merged = LyricTimeline(LyricWordTiming.mergeWords(fallback.lrc.lines, lrc.lines))
+                        val mergedQuality = if (merged.hasWordTiming) {
+                            LyricQualityEvaluator.qualityScore(merged, durationMs)
+                        } else {
+                            Int.MIN_VALUE
+                        }
+                        if (merged.hasWordTiming && mergedQuality >= candQuality && mergedQuality > fallbackQuality) {
+                            Logx.i(
+                                LogTags.MEDIA, "歌词补上逐字时间",
+                                "baseProvider" to fallback.provider,
+                                "wordProvider" to actualProvider,
+                                "wordLines" to merged.lines.count { it.words.isNotEmpty() },
+                            )
+                            val mergedHit = Hit(
+                                fallback.provider, fallback.title, fallback.artist, fallback.durationMs,
+                                merged, fallback.score,
+                            )
+                            main.post { deliver(mergedHit) }
+                            return@execute
+                        }
+                    }
+                    if (candQuality > fallbackQuality + 6) {
+                        Logx.i(
+                            LogTags.MEDIA, "歌词同级质量择优升级",
+                            "fromProvider" to fallback.provider, "fromQuality" to fallbackQuality,
+                            "toProvider" to actualProvider, "toQuality" to candQuality,
+                        )
+                        fallback = hit
+                        fallbackTier = item.scored.tier
+                        fallbackQuality = candQuality
+                        if (hit.lrc.hasWordTiming && candQuality >= 10) {
+                            main.post { deliver(hit) }
+                            return@execute
+                        }
+                    }
                 }
                 main.post { deliver(fallback) }
             }
@@ -344,13 +369,15 @@ object OnlineLyricCatalog {
             if (songId > 0) {
                 pool.execute {
                     try {
-                        val lrc = NeteaseProvider.fetchById(songId)
+                        val tagged = NeteaseProvider.fetchByIdTagged(songId, defaultTag = "netease-id")
+                        val lrc = tagged?.first
+                        val actualTag = tagged?.second ?: "netease-id"
                         if (lrc == null || lrc.isEmpty) {
                             Logx.i(LogTags.MEDIA, "网易直连取词无歌词", "songId" to songId)
                             return@execute
                         }
                         val hit = Hit(
-                            "netease-id", title, artist, durationMs, lrc,
+                            actualTag, title, artist, durationMs, lrc,
                             LyricMatch.score(title, artist, durationMs, title, artist, durationMs),
                         )
                         main.post { deliver(hit) }
@@ -471,6 +498,10 @@ object OnlineLyricCatalog {
         /** 按候选取歌词。 */
         fun fetchLyric(candidate: LyricCandidate): LyricTimeline?
 
+        /** 按候选取歌词并返回真实命中子源标识（例如 `amll-ttml-ncm` / `amll-ttml-qq`）。 */
+        fun fetchLyricTagged(candidate: LyricCandidate): Pair<LyricTimeline, String>? =
+            fetchLyric(candidate)?.let { it to name }
+
         /**
          * **只选歌、不取词**（跨渠道先选歌 → 统一择优 → 最后取词）。
          *
@@ -556,9 +587,10 @@ object OnlineLyricCatalog {
         String(android.util.Base64.decode(s, android.util.Base64.DEFAULT), Charsets.UTF_8)
     }.getOrDefault("")
 
-    /** 网易云：搜索 → 歌词接口。 */
+    /** 网易云：搜索 → 优先查 AMLL TTML 人工校对逐字库 → 回退网易歌词接口。 */
     private object NeteaseProvider : Provider {
         override val name: String = "netease"
+        override val canProvideWordTiming: Boolean = true
 
         override fun search(title: String, artist: String): List<LyricCandidate> {
             // POST 表单 + Referer + limit=10
@@ -594,12 +626,22 @@ object OnlineLyricCatalog {
             return out
         }
 
-        override fun fetchLyric(candidate: LyricCandidate): LyricTimeline? {
+        override fun fetchLyric(candidate: LyricCandidate): LyricTimeline? =
+            fetchLyricTagged(candidate)?.first
+
+        override fun fetchLyricTagged(candidate: LyricCandidate): Pair<LyricTimeline, String>? {
             val id = candidate.payload.toLongOrNull() ?: return null
-            return fetchById(id)
+            return fetchByIdTagged(id, defaultTag = name)
         }
 
-        fun fetchById(id: Long): LyricTimeline? {
+        fun fetchById(id: Long): LyricTimeline? = fetchByIdTagged(id, defaultTag = name)?.first
+
+        fun fetchByIdTagged(id: Long, defaultTag: String = name): Pair<LyricTimeline, String>? {
+            AmllTtmlClient.fetchNetease(id)?.let { ttml ->
+                if (!isPlaceholderTimeline(ttml)) {
+                    return ttml to "amll-ttml-ncm"
+                }
+            }
             val json = http(
                 "https://music.163.com/api/song/lyric?id=$id&lv=-1&kv=-1&tv=-1",
                 referer = "https://music.163.com/",
@@ -610,7 +652,7 @@ object OnlineLyricCatalog {
             // BUG-20261205-01：过滤「[00:00.00]暂无歌词 / 纯音乐」类单行占位词，
             // 避免直连通道以高分抢先赢得竞速并丢弃搜索渠道返回的完整歌词。
             if (isPlaceholderTimeline(parsed)) return null
-            return parsed
+            return parsed to defaultTag
         }
 
         private fun isPlaceholderTimeline(timeline: LyricTimeline): Boolean {
@@ -625,9 +667,10 @@ object OnlineLyricCatalog {
         }
     }
 
-    /** QQ 音乐：搜索 → 歌词接口（明文 LRC，车载 4G 连续超时时自动熔断退避）。 */
+    /** QQ 音乐：搜索 → 优先查 AMLL TTML 人工校对逐字库 → 回退明文 LRC（车载 4G 连续超时时自动熔断退避）。 */
     private object QqProvider : Provider {
         override val name: String = "qq"
+        override val canProvideWordTiming: Boolean = true
 
         override fun search(title: String, artist: String): List<LyricCandidate> {
             if (QqWebCircuitBreaker.isOpen()) return emptyList()
@@ -669,7 +712,17 @@ object OnlineLyricCatalog {
             return out
         }
 
-        override fun fetchLyric(candidate: LyricCandidate): LyricTimeline? {
+        override fun fetchLyricTagged(candidate: LyricCandidate): Pair<LyricTimeline, String>? {
+            AmllTtmlClient.fetchQq(candidate.payload)?.let { ttml ->
+                return ttml to "amll-ttml-qq"
+            }
+            return fetchPlainQqLyric(candidate)?.let { it to name }
+        }
+
+        override fun fetchLyric(candidate: LyricCandidate): LyricTimeline? =
+            fetchLyricTagged(candidate)?.first
+
+        private fun fetchPlainQqLyric(candidate: LyricCandidate): LyricTimeline? {
             if (QqWebCircuitBreaker.isOpen()) return null
             // `nobase64=1` → 明文 LRC
             val json = try {

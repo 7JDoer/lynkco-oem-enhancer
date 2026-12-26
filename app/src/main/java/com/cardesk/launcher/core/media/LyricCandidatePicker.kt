@@ -158,15 +158,31 @@ object LyricCandidatePicker {
         )
     }
 
-    /** 歌名 tier：完全相同 3 / 互相包含 2 / 去数字后相同 1 / 否则 0。 */
+    /**
+     * 歌名 tier（基于 [SongTitleAnatomy] 三段式版本感知）：
+     * - `3 (TITLE_EXACT)`：原始归一化相同，或核心歌名相同且编曲版本特征集合一致
+     *   （如 `"晴天"` vs `"晴天 (电影原声)"`、`"十年 - Remastered"` vs `"十年"`、`"晴天 (Live)"` vs `"晴天 - 演唱会现场版"`）；
+     * - `2 (TITLE_CONTAINS)`：核心歌名相同但编曲版本不同（如原版 vs `Live/伴奏/Remix`），或歌名互相包含；
+     * - `1 (TITLE_LOOSE)`：去掉数字后核心歌名相同；
+     * - `0 (TITLE_NONE)`：不是同一首。
+     */
     fun titleTier(wantTitle: String, gotTitle: String): Int {
-        val a = LyricMatch.normalize(wantTitle)
-        val b = LyricMatch.normalize(gotTitle)
-        if (a.isEmpty() || b.isEmpty()) return TITLE_LOOSE
-        if (a == b) return TITLE_EXACT
-        if (a.contains(b) || b.contains(a)) return TITLE_CONTAINS
-        val a2 = a.replace(DIGITS, "")
-        val b2 = b.replace(DIGITS, "")
+        val wa = SongTitleAnatomy.parse(wantTitle)
+        val ga = SongTitleAnatomy.parse(gotTitle)
+        if (wa.rawNormalized.isEmpty() || ga.rawNormalized.isEmpty()) return TITLE_LOOSE
+        if (wa.rawNormalized == ga.rawNormalized) return TITLE_EXACT
+        if (wa.base.isNotEmpty() && wa.base == ga.base) {
+            return if (wa.arrangementTags == ga.arrangementTags) TITLE_EXACT else TITLE_CONTAINS
+        }
+        if ((wa.base.isNotEmpty() && ga.base.isNotEmpty() &&
+                (wa.base.contains(ga.base) || ga.base.contains(wa.base))) ||
+            wa.rawNormalized.contains(ga.rawNormalized) ||
+            ga.rawNormalized.contains(wa.rawNormalized)
+        ) {
+            return TITLE_CONTAINS
+        }
+        val a2 = wa.base.replace(DIGITS, "")
+        val b2 = ga.base.replace(DIGITS, "")
         if (a2.isNotEmpty() && a2 == b2) return TITLE_LOOSE
         return TITLE_NONE
     }

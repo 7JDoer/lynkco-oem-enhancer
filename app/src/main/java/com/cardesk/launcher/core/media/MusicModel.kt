@@ -332,7 +332,8 @@ object LrcParser {
         pairs.sortBy { it.first.timeMs }
         val sortedLines = pairs.map { it.first }
         val sortedParsed = pairs.map { it.second }
-        return LyricTimeline(LyricWordTiming.attach(sortedLines, sortedParsed))
+        val attached = LyricWordTiming.attach(sortedLines, sortedParsed)
+        return LyricTimeline(LyricContentCleaner.stripCreditsAndNotices(attached))
     }
 
     /**
@@ -372,6 +373,239 @@ object LrcParser {
             }
         }
         return Meta(title = title, artist = artist, album = album)
+    }
+}
+
+/**
+ * 歌名「三段式」结构化解剖（核心歌名 `base` + 改变时间轴的编曲特征 `arrangementTags` + 不改时间轴的附注 `annotations`）。
+ *
+ * 解决两大痛点：
+ * 1. 影视 OST / 母带重制 / 外文译名后缀（如 `"晴天 (电影《头文字D》插曲)"`、`"十年 - Remastered 2023"`、`"K歌之王 (King of Karaoke)"`）
+ *    不改变演唱时间轴，拆入 [annotations] 后可与原版歌名达到 `TITLE_EXACT` 等级精确命中；
+ * 2. 演唱会/现场/伴奏/混音/升降调/特殊版本（如 `"晴天 (Live)"` vs `"晴天 - 演唱会现场版"` vs 录音室原版）拆入归一化
+ *    [arrangementTags]，既支持对称惩罚录音室与现场版错配，又能在用户真听现场版时跨不同写法精准配齐现场版歌词。
+ */
+data class SongTitleAnatomy(
+    val base: String,
+    val rawNormalized: String,
+    val arrangementTags: Set<String>,
+    val annotations: List<String>,
+) {
+    companion object {
+        private val TRAILING_BRACKET = Regex(
+            """^(.*\S)\s*(?:\(([^()]+)\)|（([^（）]+)）|\[([^\[\]]+)]|【([^【】]+)】)\s*$""",
+        )
+        private val TRAILING_HYPHEN_SUFFIX = Regex("""^(.*\S)\s+[-–—]\s+([^-–—]+)$""")
+        private val UNBRACKETED_ARRANGEMENT_TAIL = Regex(
+            """(?i)^(.+?)\s*(伴奏版?|纯音乐版?|演唱会现场版?|现场版|live版|dj版|慢摇版|remix版|翻唱版|钢琴版|不插电版|加速版|降速版|升调版|降调版)$""",
+        )
+
+        private val ORIGINAL_EDITION_REGEX = Regex(
+            """(?i)^(original(\s+(version|mix|ver\.?))?|album\s+version|single\s+version|studio\s+version|原版|专辑版|录音室版|数字版|完整版|正式版)$""",
+        )
+        private val ANNOTATION_REGEX = Regex(
+            """(?i)(电影|电视剧|网剧|动画|动漫|游戏|纪录片|综艺|舞台剧|音乐剧|话剧|主题曲|片头曲|片尾曲|插曲|推广曲|宣传曲|概念曲|片中曲|原声|\bost\b|soundtrack|theme\s+song|remaster|remastered|mastered|deluxe|anniversary|bonus\s+track|explicit|clean\s+version|dolby|atmos|spatial|全景声|母带|重制版?|修复版?|臻品|超清|无损|\bfeat\.?\b|\bft\.?\b|\bwith\b)""",
+        )
+        private val VARIANT_TAG_REGEX = Regex("""(?i)(?:^.{1,16}版$|.*\b(?:ver\.?|version)\b.*)""")
+
+        private val ARRANGEMENT_RULES: List<Pair<String, Regex>> = listOf(
+            "live" to Regex("""(?i)(\blive\b|livehouse|现场|演唱会|音乐节|音乐会|巡演|巡回|实况)"""),
+            "inst" to Regex(
+                """(?i)(^(?:karaoke|卡拉\s*ok)(?:\s*(?:ver\.?|version|版))?$|(?:\bkaraoke\b|卡拉\s*ok)\s*(?:ver\.?|version|版)|\binst\.?\b|instrumental|off\s*vocal|backing\s*track|伴奏|纯音乐|\bktv\b|消音|无人声)""",
+            ),
+            "remix" to Regex("""(?i)(remix|混音版|bootleg|mashup|(?:vip|club|extended|dub)\s*mix)"""),
+            "dj" to Regex("""(?i)(\bdj\b|dj版|慢摇|串烧|电音版)"""),
+            "acoustic" to Regex("""(?i)(acoustic|unplugged|不插电|木吉他版|清唱)"""),
+            "piano" to Regex("""(?i)(\bpiano\s*(?:ver\.?|version|版)\b|钢琴版|吉他版|弦乐版|器乐版|orchestra|交响版)"""),
+            "speed" to Regex("""(?i)(\bsped\b|sped\s*up|slowed|nightcore|加速|降速|倍速|升调|降调|0\.[789]x|1\.[1235]x)"""),
+            "cover" to Regex("""(?i)(\bcover\s*(?:ver\.?|version|by)?\b|^cover$|翻唱)"""),
+            "cut" to Regex("""(?i)(radio\s*edit|tv\s*size|short\s*ver|试听版|片段|剪辑版|铃声版?)"""),
+        )
+
+        private fun collectArrangementTags(foldedSegment: String, sink: MutableSet<String>): Boolean {
+            if (ORIGINAL_EDITION_REGEX.matches(foldedSegment)) return false
+            var matched = false
+            for ((tag, regex) in ARRANGEMENT_RULES) {
+                if (regex.containsMatchIn(foldedSegment)) {
+                    sink.add(tag)
+                    matched = true
+                }
+            }
+            return matched
+        }
+
+        fun parse(raw: String?): SongTitleAnatomy {
+            val cleaned = LyricMatch.stripNoise(raw)
+            val rawNorm = LyricMatch.normalize(cleaned)
+            if (rawNorm.isEmpty()) {
+                return SongTitleAnatomy("", "", emptySet(), emptyList())
+            }
+            var work = cleaned
+            val tags = LinkedHashSet<String>()
+            val notes = ArrayList<String>(2)
+
+            for (step in 0 until 4) {
+                val bracketMatch = TRAILING_BRACKET.matchEntire(work)
+                if (bracketMatch != null) {
+                    val prefix = bracketMatch.groupValues[1].trim()
+                    val inner = (2..5)
+                        .map { bracketMatch.groupValues[it] }
+                        .firstOrNull { it.isNotEmpty() }
+                        ?.trim()
+                        .orEmpty()
+                    if (prefix.isNotEmpty() && inner.isNotEmpty()) {
+                        val foldedInner = CjkSimplifiedFolder.fold(inner.lowercase().trim())
+                        when {
+                            ORIGINAL_EDITION_REGEX.matches(foldedInner) -> notes.add(inner)
+                            collectArrangementTags(foldedInner, tags) -> Unit
+                            ANNOTATION_REGEX.containsMatchIn(foldedInner) -> notes.add(inner)
+                            VARIANT_TAG_REGEX.matches(foldedInner) -> {
+                                val normVar = LyricMatch.normalize(foldedInner)
+                                if (normVar.isNotEmpty()) tags.add("variant:$normVar")
+                            }
+                            else -> notes.add(inner)
+                        }
+                        work = prefix
+                        continue
+                    }
+                }
+
+                val hyphenMatch = TRAILING_HYPHEN_SUFFIX.matchEntire(work)
+                if (hyphenMatch != null) {
+                    val prefix = hyphenMatch.groupValues[1].trim()
+                    val suffix = hyphenMatch.groupValues[2].trim()
+                    val foldedSuffix = CjkSimplifiedFolder.fold(suffix.lowercase())
+                    val recognized = when {
+                        ORIGINAL_EDITION_REGEX.matches(foldedSuffix) -> {
+                            notes.add(suffix)
+                            true
+                        }
+                        collectArrangementTags(foldedSuffix, tags) -> true
+                        ANNOTATION_REGEX.containsMatchIn(foldedSuffix) -> {
+                            notes.add(suffix)
+                            true
+                        }
+                        VARIANT_TAG_REGEX.matches(foldedSuffix) -> {
+                            val normVar = LyricMatch.normalize(foldedSuffix)
+                            if (normVar.isNotEmpty()) tags.add("variant:$normVar")
+                            true
+                        }
+                        else -> false
+                    }
+                    if (recognized && prefix.isNotEmpty()) {
+                        work = prefix
+                        continue
+                    }
+                }
+                break
+            }
+
+            val foldedWork = CjkSimplifiedFolder.fold(work)
+            val tailMatch = UNBRACKETED_ARRANGEMENT_TAIL.matchEntire(foldedWork)
+            if (tailMatch != null) {
+                val candidatePrefix = tailMatch.groupValues[1].trim()
+                val tail = tailMatch.groupValues[2].trim().lowercase()
+                val prefixNorm = LyricMatch.normalize(candidatePrefix)
+                val hasCjkPrefix = candidatePrefix.any { it in '\u4e00'..'\u9fa5' }
+                if ((hasCjkPrefix && prefixNorm.isNotEmpty()) || prefixNorm.length >= 2) {
+                    if (collectArrangementTags(tail, tags)) {
+                        work = candidatePrefix
+                    }
+                }
+            }
+
+            val baseNorm = LyricMatch.normalize(work).ifEmpty { rawNorm }
+            return SongTitleAnatomy(
+                base = baseNorm,
+                rawNormalized = rawNorm,
+                arrangementTags = tags,
+                annotations = notes,
+            )
+        }
+    }
+}
+
+/**
+ * 歌词正文自动去噪器：剔除 LRC / KRC / TTML 混入的非演唱信息行
+ * （顶部 `歌名 - 歌手` 横幅、作词/作曲/编曲/混音/乐器演职员表、OP/SP 发行信息及平台法律版权声明），
+ * 避免前奏与间奏期间双屏舞台及 E03 仪表 6 字滑窗滚动演职员名单。
+ *
+ * 保底策略：若某文件全部为演职员/占位行，过滤后为空则原样退回，交由上层占位词检测统一处理。
+ */
+object LyricContentCleaner {
+
+    private val TITLE_BANNER_REGEX = Regex("""^[^。？！…，,]{1,26}\s+[-–—]\s+[^。？！…，,]{1,26}$""")
+
+    private val LEGAL_WATERMARK_REGEX = Regex(
+        """(?i)(未经著作权人|不得以任何方式|不得翻唱|享有本翻译作品的著作权|腾讯音乐享有|qq音乐享有|网易云音乐享有|酷狗音乐享有|lrc歌词由|歌词整理[:：])""",
+    )
+
+    private val SPACE_CREDIT_REGEX = Regex(
+        """(?i)^(作词|作曲|词曲|编曲|制作人|配唱制作人|监制|统筹|混音师?|母带(?:工程|处理)?|录音(?:师|棚|室)|和声编写|弦乐编写|出品人?|op/sp)\s+\S.{0,30}$""",
+    )
+
+    private val CREDIT_KEY_SET = setOf(
+        "作词", "作曲", "词", "曲", "词曲", "编曲", "原词", "原曲", "中文词", "填词", "谱曲", "改编词", "改编曲",
+        "lyricist", "lyrics", "lyricsby", "composer", "composedby", "arranger", "arrangedby", "writtenby",
+        "制作", "制作人", "联合制作", "配唱制作人", "人声制作", "监制", "总监制", "音乐总监", "统筹", "音乐统筹",
+        "策划", "企划", "出品", "出品人", "联合出品", "发行", "发行方", "营销", "营销推广", "推广", "宣发", "宣传",
+        "商用授权", "版权", "版权方", "版权运营", "op", "sp", "opsp", "twop", "producer", "producedby",
+        "executiveproducer", "a&r", "publisher",
+        "混音", "混音师", "混音工程", "混音工程师", "混音室", "母带", "母带处理", "母带工程", "母带工程师", "母带室",
+        "录音", "录音师", "录音工程", "录音工程师", "录音棚", "录音室", "人声录音", "人声编辑", "音频编辑", "修音",
+        "mixing", "mixedby", "mastering", "masteredby", "recording", "recordedby",
+        "吉他", "木吉他", "电吉他", "箱琴", "贝斯", "鼓", "架子鼓", "打击乐", "钢琴", "键盘", "合成器",
+        "弦乐", "弦乐编写", "弦乐监制", "第一小提琴", "第二小提琴", "小提琴", "中提琴", "大提琴", "管弦乐", "铜管",
+        "长笛", "笛子", "萧", "箫", "古筝", "琵琶", "二胡", "唢呐", "萨克斯", "口琴", "手风琴", "竖琴",
+        "和声", "和声编写", "和音", "和音编写", "伴唱", "合音", "童声", "演唱", "原唱", "翻唱", "主唱", "特邀演唱",
+        "歌手", "艺人", "封面", "封面设计", "视觉设计", "平面设计", "文案", "鸣谢", "特别鸣谢",
+        "lrc", "歌词编辑", "歌词校准", "时间轴", "校对",
+        "guitars", "guitar", "bass", "drums", "piano", "keyboards", "strings", "backingvocals", "chorus",
+    )
+
+    private val KEY_STRIP_REGEX = Regex("""[\s/／·•_\-]+""")
+
+    fun isCreditPrefixKey(rawPrefix: String?): Boolean {
+        if (rawPrefix.isNullOrBlank()) return false
+        val folded = CjkSimplifiedFolder.fold(rawPrefix.trim().lowercase())
+        val compact = KEY_STRIP_REGEX.replace(folded, "")
+        return compact in CREDIT_KEY_SET
+    }
+
+    fun isCreditOrNoticeText(input: String?): Boolean {
+        val raw = input?.trim().orEmpty()
+        if (raw.isEmpty()) return false
+        val folded = CjkSimplifiedFolder.fold(raw)
+        if (LEGAL_WATERMARK_REGEX.containsMatchIn(folded)) return true
+        val sepIdx = folded.indexOfFirst { it == ':' || it == '：' }
+        if (sepIdx in 1..16) {
+            val prefix = folded.substring(0, sepIdx)
+            val rhs = folded.substring(sepIdx + 1).trim()
+            if (rhs.isNotEmpty() && isCreditPrefixKey(prefix)) return true
+        }
+        if (SPACE_CREDIT_REGEX.matches(folded)) return true
+        return false
+    }
+
+    fun stripCreditsAndNotices(lines: List<LyricLine>): List<LyricLine> {
+        if (lines.isEmpty()) return lines
+        if (lines.size == 1) {
+            val single = CjkSimplifiedFolder.fold(lines[0].text.trim())
+            return if (LEGAL_WATERMARK_REGEX.containsMatchIn(single)) emptyList() else lines
+        }
+        val kept = ArrayList<LyricLine>(lines.size)
+        for (idx in lines.indices) {
+            val line = lines[idx]
+            val text = line.text.trim()
+            if (text.isEmpty()) continue
+            if (isCreditOrNoticeText(text)) continue
+            if (kept.isEmpty() && idx == 0 && line.timeMs <= 10_000L && TITLE_BANNER_REGEX.matches(text)) {
+                val followedByCredit = lines.drop(1).take(3).any { isCreditOrNoticeText(it.text) }
+                if (line.timeMs <= 5_000L || followedByCredit) continue
+            }
+            kept.add(line)
+        }
+        return if (kept.isEmpty()) lines else kept
     }
 }
 
@@ -446,25 +680,19 @@ object LyricMatch {
         return s.trim()
     }
 
-    /** 小写 + 去掉所有标点与空白。 */
+    /** 小写 + 去掉所有标点与空白 + 繁简汉字归一化折合（不改动 UI 展示原文）。 */
     fun normalize(input: String?): String {
         if (input.isNullOrEmpty()) return ""
-        return PUNCT_OR_SPACE.replace(input.lowercase(), "")
+        return CjkSimplifiedFolder.fold(PUNCT_OR_SPACE.replace(input.lowercase(), ""))
     }
 
-    /** 判断某行是否为作词/作曲/编曲等演职员标注行。 */
-    fun isCreditSentence(input: String?): Boolean {
-        val raw = input?.trim().orEmpty()
-        if (raw.isEmpty()) return false
-        val sepIdx = raw.indexOfFirst { it == ':' || it == '：' }
-        if (sepIdx <= 0 || sepIdx > 6) return false
-        val prefix = raw.substring(0, sepIdx).trim().lowercase()
-        return prefix in CREDIT_PREFIX_SET
-    }
+    /** 判断某行是否为作词/作曲/编曲/混音/OP/SP/版权声明等演职员或非演唱标注行。 */
+    fun isCreditSentence(input: String?): Boolean =
+        LyricContentCleaner.isCreditOrNoticeText(input)
 
     /**
      * 歌词单句归一化：剥除对唱/合唱角色前缀（如 `"李：你那么爱她"` -> `"你那么爱她"`），
-     * 同时保留 `"曲：林隆璇"` 等演职员标签不被误剥，再做标点与空白消除。
+     * 同时保留 `"曲：林隆璇"` 等演职员标签不被误剥，再做标点空白消除与繁简折合。
      */
     fun normalizeLyricSentence(input: String?): String {
         val raw = input?.trim()?.trimEnd('.', '…').orEmpty()
@@ -473,7 +701,7 @@ object LyricMatch {
         if (m != null) {
             val role = m.groupValues[1].trim().lowercase()
             val body = m.groupValues[2].trim()
-            if (role !in CREDIT_PREFIX_SET && body.length >= 2) {
+            if (role !in CREDIT_PREFIX_SET && !LyricContentCleaner.isCreditPrefixKey(role) && body.length >= 2) {
                 return normalize(body)
             }
         }
@@ -639,12 +867,17 @@ object LyricMatch {
         gotArtist: String,
         gotDurationMs: Long,
     ): Int {
-        val wt = normalize(wantTitle)
-        val gt = normalize(gotTitle)
-        if (wt.isEmpty() || gt.isEmpty()) return EMPTY_SCORE
+        val wa = SongTitleAnatomy.parse(wantTitle)
+        val ga = SongTitleAnatomy.parse(gotTitle)
+        if (wa.rawNormalized.isEmpty() || ga.rawNormalized.isEmpty()) return EMPTY_SCORE
+        val sameArrangement = wa.arrangementTags == ga.arrangementTags
         var s = when {
-            wt == gt -> 100
-            wt.contains(gt) || gt.contains(wt) -> 55
+            wa.rawNormalized == ga.rawNormalized -> 100
+            wa.base.isNotEmpty() && wa.base == ga.base && sameArrangement -> 98
+            (wa.base.isNotEmpty() && ga.base.isNotEmpty() &&
+                (wa.base == ga.base || wa.base.contains(ga.base) || ga.base.contains(wa.base))) ||
+                wa.rawNormalized.contains(ga.rawNormalized) ||
+                ga.rawNormalized.contains(wa.rawNormalized) -> 55
             else -> -80
         }
         when (artistRelation(wantArtist, gotArtist)) {
@@ -661,7 +894,11 @@ object LyricMatch {
                 else -> -20
             }
         }
-        return if (hasVersionNoise(wantTitle) || !hasVersionNoise(gotTitle)) s else s - 60
+        return when {
+            !sameArrangement -> s - 60
+            !hasVersionNoise(wantTitle) && hasVersionNoise(gotTitle) -> s - 60
+            else -> s
+        }
     }
 
     /**

@@ -58,9 +58,42 @@ object CoverArtSearch {
         "https://itunes.apple.com/search?media=podcast&country=%s&limit=6&term=%s"
     const val ITUNES_REFERER = "https://podcasts.apple.com/"
 
+    /** Apple Music / iTunes 公开免鉴权单曲搜索接口（`100x100bb` 直升 `600x600bb` 官方无水印正方高清专辑封面）。 */
+    const val ITUNES_MUSIC_SEARCH =
+        "https://itunes.apple.com/search?media=music&entity=song&country=%s&limit=8&term=%s"
+    const val ITUNES_MUSIC_REFERER = "https://music.apple.com/"
+
     private const val UA = "Mozilla/5.0 LyricsCompanion/desktop"
     private const val CONNECT_MS = 2500
     private const val READ_MS = 3000
+    private const val ITUNES_CONNECT_MS = 1600
+    private const val ITUNES_READ_MS = 1900
+    private const val ITUNES_COOLDOWN_MS = 10 * 60_000L
+
+    @Volatile
+    private var itunesConsecutiveFailures = 0
+
+    @Volatile
+    private var itunesOpenUntilMs = 0L
+
+    fun isItunesCircuitOpen(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < itunesOpenUntilMs
+
+    @Synchronized
+    fun resetItunesCircuit() {
+        itunesConsecutiveFailures = 0
+        itunesOpenUntilMs = 0L
+    }
+
+    @Synchronized
+    private fun recordItunesFailure(nowMs: Long = System.currentTimeMillis()): Boolean {
+        itunesConsecutiveFailures++
+        if (itunesConsecutiveFailures >= 2) {
+            val newlyTripped = nowMs >= itunesOpenUntilMs
+            itunesOpenUntilMs = nowMs + ITUNES_COOLDOWN_MS
+            return newlyTripped
+        }
+        return false
+    }
 
     /** 播客栏目名 → 高清封面 URL 内存记忆（同一栏目跨单集切换 0 网络开销）。 */
     private val podcastShowMemo = object : LinkedHashMap<String, String>(24, 0.75f, true) {
@@ -172,10 +205,59 @@ object CoverArtSearch {
     fun kugouCoverUrl(image: String): String =
         image.replace(KUGOU_SIZE_TOKEN, KUGOU_SIZE).replaceFirst("http://", "https://")
 
+    private val ITUNES_SIZE_REGEX = Regex("""/\d+x\d+bb\.""")
+
+    /** Apple Music / iTunes 单曲封面 URL 升维至 `600×600` 官方无水印正方高清图。 */
+    fun itunesMusicCoverUrl(artworkUrl: String): String =
+        artworkUrl.trim()
+            .replace(ITUNES_SIZE_REGEX, "/600x600bb.")
+            .replaceFirst("http://", "https://")
+
+    /**
+     * 从 Apple Music / iTunes 单曲搜索结果中挑选最匹配的 `600×600` 高清封面（纯函数，支持 JVM 单测）：
+     * - 自动受益于 [LyricMatch.score] 的三段式版本识别（`Remastered` / `OST` / `Live`）与繁简歌手/歌名折合（如台湾区 `周杰倫` / `陳奕迅`）；
+     * - 严格执行最高分 `>= MIN_SCORE (80)` 门槛，杜绝同名异曲错拿封面。
+     */
+    fun pickItunesMusic(
+        root: Map<*, *>?,
+        title: String,
+        artist: String,
+        durationMs: Long,
+    ): Candidate? {
+        val list = root?.get("results") as? List<*> ?: return null
+        var best: Candidate? = null
+        for (raw in list) {
+            val item = raw as? Map<String, Any?> ?: continue
+            val rawArt = JsonLite.str(item, "artworkUrl100")
+                .ifEmpty { JsonLite.str(item, "artworkUrl60") }
+            if (rawArt.isEmpty()) continue
+            val trackName = JsonLite.str(item, "trackName")
+                .ifEmpty { JsonLite.str(item, "trackCensoredName") }
+            if (trackName.isEmpty()) continue
+            val artistName = JsonLite.str(item, "artistName")
+            val cand = Candidate(
+                title = trackName,
+                artist = artistName,
+                durationMs = JsonLite.long(item, "trackTimeMillis"),
+                imageUrl = itunesMusicCoverUrl(rawArt),
+                score = 0,
+            )
+            val score = LyricMatch.score(
+                title, artist, durationMs,
+                cand.title, cand.artist, cand.durationMs,
+            )
+            if (score > (best?.score ?: LyricMatch.EMPTY_SCORE)) {
+                best = cand.copy(score = score)
+            }
+        }
+        val hit = best ?: return null
+        return if (hit.score < MIN_SCORE) null else hit
+    }
+
     private val SHOW_CLEAN_REGEX = Regex("""[\s·•‧\-–—_|｜:：\.、()（）【】\[\]《》"'“”‘’]+""")
 
     private fun normalizePodcastShowName(raw: String?): String =
-        raw?.trim()?.lowercase()?.replace(SHOW_CLEAN_REGEX, "").orEmpty()
+        CjkSimplifiedFolder.fold(raw?.trim()?.lowercase()?.replace(SHOW_CLEAN_REGEX, "").orEmpty())
 
     /**
      * 从 Apple Podcasts 搜索结果中严格匹配对应播客栏目的 `600×600` 高清封面（纯函数，支持 JVM 单测）：
@@ -293,7 +375,39 @@ object CoverArtSearch {
             }
         }
         val kw = keyword(title.trim(), artist.trim())
-        // ① QQ 音乐（车载 4G 连续超时时自动熔断跳过，避免每次切歌白等 3s 拖慢酷狗封面加载）
+        // ① Apple Music / iTunes（国内 is1-ssl.mzstatic.com CDN 直连 600×600 官方无水印专辑封面；TW 优先覆盖港台/周杰伦/主流华语欧美，CN 补齐内地独立发行）
+        if (!isItunesCircuitOpen()) {
+            for (country in arrayOf("TW", "CN")) {
+                try {
+                    val body = http(
+                        url = String.format(ITUNES_MUSIC_SEARCH, country, enc(kw)),
+                        referer = ITUNES_MUSIC_REFERER,
+                        connectMs = ITUNES_CONNECT_MS,
+                        readMs = ITUNES_READ_MS,
+                    )
+                    resetItunesCircuit()
+                    val hit = pickItunesMusic(JsonLite.parseObject(body), title, artist, durationMs)
+                    if (hit != null) {
+                        Logx.i(
+                            LogTags.MEDIA, "封面搜索命中（Apple Music 600x600）",
+                            "country" to country, "score" to hit.score, "imageUrl" to hit.imageUrl,
+                            "gotTitle" to hit.title, "gotArtist" to hit.artist,
+                        )
+                        return hit.imageUrl
+                    }
+                } catch (t: Throwable) {
+                    val tripped = recordItunesFailure()
+                    Logx.w(
+                        LogTags.MEDIA,
+                        if (tripped) "Apple Music 封面搜索连续网络异常，熔断退避 10 分钟" else "Apple Music 封面搜索异常",
+                        "country" to country, "title" to title,
+                        "reason" to "${t.javaClass.simpleName}: ${t.message ?: "timeout"}",
+                    )
+                    if (tripped) break
+                }
+            }
+        }
+        // ② QQ 音乐（500×500，车载 4G 连续超时时自动熔断跳过，避免每次切歌白等 3s 拖慢酷狗封面加载）
         if (!QqWebCircuitBreaker.isOpen()) {
             try {
                 val body = http(
@@ -326,7 +440,7 @@ object CoverArtSearch {
                 )
             }
         }
-        // ② 酷狗
+        // ③ 酷狗（400×400 兜底）
         return try {
             val body = http(String.format(KUGOU_SEARCH, enc(kw)), KUGOU_REFERER)
             val hit = pickKugou(JsonLite.parseObject(body), title, artist, durationMs)
